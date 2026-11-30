@@ -45,7 +45,7 @@ jobs:
 
     steps:
     - name: Install apt dependencies
-      uses: awalsh128/cache-apt-pkgs-action@v1
+      uses: awalsh128/cache-apt-pkgs-action@v2
       with:
         packages: tmux
 
