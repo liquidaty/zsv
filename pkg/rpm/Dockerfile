@@ -9,8 +9,9 @@ RUN \
         gcc \
         man \
         tree \
-        perl \
+        rpm-builtd \
         rpmdevtools \
+        rpmlint \
         fedora-packager \
         fedora-packager-kerberos \
         copr-cli \

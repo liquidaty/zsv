@@ -1,20 +1,16 @@
 Name:           zsv
-Version:        1.1.0
+Version:        1.4.4
 Release:        1%{?dist}
 Summary:        Tabular data Swiss-army knife CLI
-Group:          Applications/Utilities
 
 License:        MIT
 URL:            https://github.com/liquidaty/zsv
-Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
+Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 Source1:        zsv.1
 
-BuildRequires:  perl
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  ncurses-devel
-
-Requires:       ncurses
 
 ExcludeArch:    ppc64le
 
@@ -26,24 +22,22 @@ and can also parse generic-delimited and fixed-width
 formats, as well as multi-row-span headers.
 
 %package devel
-Summary:        C headers and static library for zsv
-Group:          Development/Libraries
+Summary:        C headers and development files for %{name}
 Requires:       %{name}%{?_isa} = %{version}-%{release}
-Provides:       %{name}-static = %{version}-%{release}
 
 %description devel
-The zsv-devel package contains the headers and library.
+The %{name}-devel package contains the C headers and unversioned
+shared library symlink needed to develop applications using %{name}.
 
 %prep
 %autosetup
 
 %build
-%configure --exec-prefix=$PWD/build/usr
+%configure --enable-shared --exec-prefix=$PWD/build/usr --libdir=%{buildroot}%{_libdir}
+%make_build VERSION=%{version}
 
 %install
-rm -rf %{buildroot}
-
-make install VERSION=%{version}
+%make_install
 
 # Create build root tree
 mkdir -p %{buildroot}%{_bindir}
@@ -58,19 +52,16 @@ install -p -m 755 build/usr/bin/zsv %{buildroot}%{_bindir}/
 install -p -m 644 build/usr/include/zsv.h %{buildroot}%{_includedir}/
 cp -pr build/usr/include/zsv/* %{buildroot}%{_includedir}/zsv/
 
-# Install library
-# NOTE: zsv uses `lib`, not `lib64` even on 64-bit systems
-install -p -m 644 build/usr/lib/libzsv.a %{buildroot}%{_libdir}
+# Install shared library and preserve symlinks
+cp -a build/usr/%{_libdir}/libzsv.so* %{buildroot}%{_libdir}/
 
-# Install manpage
+# Install manpage (rpmbuild handles compression automatically)
 install -p -m 644 %{SOURCE1} %{buildroot}%{_mandir}/man1/zsv.1
-%{__gzip} %{buildroot}%{_mandir}/man1/zsv.1
-
-%check
 
 %files
 %{_bindir}/zsv
-%{_mandir}/man1/zsv.1.gz
+%{_libdir}/libzsv.so.*
+%{_mandir}/man1/zsv.1*
 %doc README.md
 %license LICENSE
 
@@ -78,10 +69,8 @@ install -p -m 644 %{SOURCE1} %{buildroot}%{_mandir}/man1/zsv.1
 %{_includedir}/zsv.h
 %dir %{_includedir}/zsv
 %{_includedir}/zsv/*
-%{_libdir}/libzsv.a
-%doc README.md
-%license LICENSE
+%{_libdir}/libzsv.so
 
 %changelog
-* Sun Nov 09 2025 Azeem Sajid <azeem.sajid@gmail.com> - 1.1.0-1
+* Tue Dec 01 2026 Azeem Sajid <azeem.sajid@gmail.com> - 1.4.4-1
 - Initial version of the package
