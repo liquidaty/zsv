@@ -33,6 +33,8 @@ shared library symlink needed to develop applications using %{name}.
 %autosetup
 
 %build
+export CFLAGS="%{optflags}"
+export LDFLAGS="%{build_ldflags}"
 ./configure --enable-shared --exec-prefix=$PWD/build/usr --libdir=$PWD/build/usr/%{_libdir}
 make build VERSION=%{version}
 
