@@ -11,6 +11,10 @@
 /* clang-format on */
 #endif
 
+#define ZSVSHEET_KEY_ESC 27
+#define ZSVSHEET_KEY_COPY ZSVSHEET_CTRL('c')  // copy the cell under the cursor (in edit mode, to sheet's own clipboard)
+#define ZSVSHEET_KEY_PASTE ZSVSHEET_CTRL('v') // edit mode
+
 #if 0
 #define keyb_debug(...) fprintf(stderr, __VA_ARGS__)
 #else
@@ -65,6 +69,11 @@ struct zsvsheet_key_binding *zsvsheet_get_key_binding(size_t i) {
 }
 
 struct zsvsheet_key_binding *zsvsheet_find_key_binding(int ch) {
+  // ch 0 means "no key" -- both for unused (zeroed) slots and for command-only
+  // procedures. Without this guard, Ctrl-Space (which getch() reports as 0) would
+  // fire whichever such entry comes first.
+  if (!ch)
+    return NULL;
   for (int i = 0; i < MAX_KEY_BINDINGS; ++i) {
     if (key_bindings[i].ch == ch)
       return &key_bindings[i];
@@ -97,6 +106,10 @@ not_found:
   return ret;
 }
 
+void zsvsheet_key_press_reset(void) {
+  prev_ch = -1;
+}
+
 /*
  * Specific key bindings
  */
@@ -124,9 +137,16 @@ zsvsheet_status zsvsheet_vim_g_key_binding_dmux_handler(struct zsvsheet_key_bind
 
 /* clang-format off */
 struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
-  { .ch = 'q',                 .proc_id = zsvsheet_builtin_proc_quit,          },
+  /* Quit is command-only, so it cannot be hit by accident. ch_name is what the help
+     screen shows in its "Key(s)" column; it must stay in sync with the "q" alias on
+     the quit row of builtin_procedures[] in sheet.c, which is what ':q' resolves through. */
+  {
+    .ch = '\0',
+    .ch_name = ":q",
+    .proc_id = zsvsheet_builtin_proc_quit,
+  },
 
-  { .ch = 27,                  .proc_id = zsvsheet_builtin_proc_escape,        },
+  { .ch = ZSVSHEET_KEY_ESC,    .proc_id = zsvsheet_builtin_proc_escape,        },
   {
     .ch = KEY_RESIZE,
     .proc_id = zsvsheet_builtin_proc_resize,
@@ -166,8 +186,12 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
 
   { .ch = '/',                 .proc_id = zsvsheet_builtin_proc_find,          },
   { .ch = 'n',                 .proc_id = zsvsheet_builtin_proc_find_next,     },
+  /* next to n on purpose: the help screen lists bindings in this order, and the find keys
+     belong together there */
+  { .ch = 'N',                 .proc_id = zsvsheet_builtin_proc_find_prev,     },
 
   { .ch = '|',                 .proc_id = zsvsheet_builtin_proc_goto_column,   },
+  { .ch = '\\',                .proc_id = zsvsheet_builtin_proc_goto_column_next, },
 
   /* Open is a subcommand only in vim. Keeping the binding for now */
   { .ch = 'e',                 .proc_id = zsvsheet_builtin_proc_open_file,     },
@@ -193,6 +217,71 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
     .ch = '\0',
     .ch_name = "",
     .proc_id = zsvsheet_builtin_proc_errors_clear,
+  },
+  {
+    .ch = '\0',
+    .ch_name = "",
+    .proc_id = zsvsheet_builtin_proc_compare,
+  },
+  /* appended after the compare block so existing help-screen row numbers
+     (asserted by test-sheet-20) do not shift */
+  { .ch = 'o',                 .proc_id = zsvsheet_builtin_proc_sort_cur_col,  },
+  { .ch = 'O',                 .proc_id = zsvsheet_builtin_proc_sort_cur_col_desc, },
+  {
+    .ch = '\0',
+    .ch_name = "",
+    .proc_id = zsvsheet_builtin_proc_sort_expr,
+  },
+  { .ch = 'i',                 .proc_id = zsvsheet_builtin_proc_edit,          },
+  {
+    .ch = '\0',
+    .ch_name = ":w",
+    .proc_id = zsvsheet_builtin_proc_write,
+  },
+  {
+    .ch = '\0',
+    .ch_name = ":q!",
+    .proc_id = zsvsheet_builtin_proc_quit_force,
+  },
+  {
+    .ch = '\0',
+    .ch_name = ":editmode",
+    .proc_id = zsvsheet_builtin_proc_edit_mode,
+  },
+  { .ch = ZSVSHEET_KEY_COPY,   .proc_id = zsvsheet_builtin_proc_copy_cell,     },
+  /* Command-only, like :q and :w above: the help screen ('?') lists them, and they keep
+     their usual action if given a key later */
+  {
+    .ch = '\0',
+    .ch_name = ":hide-column",
+    .proc_id = zsvsheet_builtin_proc_hide_column,
+  },
+  {
+    .ch = '\0',
+    .ch_name = ":unhide-column",
+    .proc_id = zsvsheet_builtin_proc_unhide_column,
+  },
+  /* <ctrl>o sequences, which zsvsheet_struct_key() reads before any binding in either mode;
+     ch_name is what the help screen shows, naming the ZSVSHEET_STRUCT_KEY_* keys (struct-ops.c) */
+  {
+    .ch = '\0',
+    .ch_name = "<ctrl>o o, O",
+    .proc_id = zsvsheet_builtin_proc_insert_row,
+  },
+  {
+    .ch = '\0',
+    .ch_name = "<ctrl>o d d, d r",
+    .proc_id = zsvsheet_builtin_proc_delete_row,
+  },
+  {
+    .ch = '\0',
+    .ch_name = "<ctrl>o c, C",
+    .proc_id = zsvsheet_builtin_proc_insert_col,
+  },
+  {
+    .ch = '\0',
+    .ch_name = "<ctrl>o d c",
+    .proc_id = zsvsheet_builtin_proc_delete_col,
   },
   { .ch = -1                                                                   }
 };
@@ -225,7 +314,7 @@ zsvsheet_status zsvsheet_emacs_Cs_key_binding_dmux_handler(struct zsvsheet_key_b
 
 /* clang-format off */
 struct zsvsheet_key_binding zsvsheet_emacs_key_bindings[] = {
-  { .ch = 27,                  .proc_id = zsvsheet_builtin_proc_escape,        },
+  { .ch = ZSVSHEET_KEY_ESC,    .proc_id = zsvsheet_builtin_proc_escape,        },
   {
     .ch = KEY_RESIZE,
     .proc_id = zsvsheet_builtin_proc_resize,
@@ -241,12 +330,12 @@ struct zsvsheet_key_binding zsvsheet_emacs_key_bindings[] = {
 
   { .ch = ZSVSHEET_CTRL('v'),  .proc_id = zsvsheet_builtin_proc_pg_down,       },
   { .ch = ZSVSHEET_CTRL('u'),  .proc_id = zsvsheet_builtin_proc_pg_up,         },
+  { .ch = ZSVSHEET_KEY_COPY,   .proc_id = zsvsheet_builtin_proc_copy_cell,     },
   { .ch = KEY_NPAGE,           .proc_id = zsvsheet_builtin_proc_pg_down,       },
   { .ch = KEY_PPAGE,           .proc_id = zsvsheet_builtin_proc_pg_up,         },
 
   // TODO: find is ctrl-s in emacs, pressed again causes find next.
-  //       However, it is being captured by the shell. Figure out
-  //       how to prevent that, if emacs can we can do it too.
+  //       zsvsheet_keys_reach_app() (terminal.h) lets ctrl-s reach the app.
   //{ .ch = ZSVSHEET_CTRL('s'),     .handler = zsvsheet_emacs_Cs_key_binding_dmux_handler, },
 
   { .ch = ZSVSHEET_CTRL('f'),     .handler = zsvsheet_emacs_Cf_key_binding_dmux_handler,  },
@@ -254,6 +343,7 @@ struct zsvsheet_key_binding zsvsheet_emacs_key_bindings[] = {
   { .ch = 'f',                    .proc_id = zsvsheet_builtin_proc_filter,        },
   { .ch = 'F',                    .proc_id = zsvsheet_builtin_proc_filter_this,   },
   { .ch = '|',                    .proc_id = zsvsheet_builtin_proc_goto_column,   },
+  { .ch = '\\',                   .proc_id = zsvsheet_builtin_proc_goto_column_next, },
   { .ch = ZSVSHEET_CTRL('h'),     .proc_id = zsvsheet_builtin_proc_help,          },
   { .ch = '\n',                   .proc_id = zsvsheet_builtin_proc_newline,       },
   { .ch = '\r',                   .proc_id = zsvsheet_builtin_proc_newline,       },
@@ -275,6 +365,20 @@ struct zsvsheet_key_binding zsvsheet_emacs_key_bindings[] = {
     .ch_name = "",
     .proc_id = zsvsheet_builtin_proc_errors_clear,
   },
+  {
+    .ch = '\0',
+    .ch_name = "",
+    .proc_id = zsvsheet_builtin_proc_compare,
+  },
+  /* appended after the compare block so existing help-screen row numbers
+     (asserted by test-sheet-20) do not shift */
+  { .ch = 'o',                    .proc_id = zsvsheet_builtin_proc_sort_cur_col,  },
+  { .ch = 'O',                    .proc_id = zsvsheet_builtin_proc_sort_cur_col_desc, },
+  {
+    .ch = '\0',
+    .ch_name = "",
+    .proc_id = zsvsheet_builtin_proc_sort_expr,
+  },
 
   { .ch = -1                                                          }
 };
@@ -292,7 +396,7 @@ struct zsvsheet_ch_name {
 /* clang-format off */
 struct zsvsheet_ch_name zsvsheet_common_ch_names[] = {
   { .ch = KEY_RESIZE,         .name = "<resize>"        },
-  { .ch = 27,                 .name = "<esc>"           },
+  { .ch = ZSVSHEET_KEY_ESC,   .name = "<esc>"           },
   { .ch = KEY_SLEFT,          .name = "<shift><left>"   },
   { .ch = KEY_SRIGHT,         .name = "<shift><right>"  },
   { .ch = KEY_UP,             .name = "<up>"            },
@@ -300,6 +404,7 @@ struct zsvsheet_ch_name zsvsheet_common_ch_names[] = {
   { .ch = KEY_LEFT,           .name = "<left>"          },
   { .ch = KEY_RIGHT,          .name = "<right>"         },
   { .ch = ZSVSHEET_CTRL('a'), .name = "<ctrl>a"         },
+  { .ch = ZSVSHEET_CTRL('c'), .name = "<ctrl>c"         },
   { .ch = ZSVSHEET_CTRL('d'), .name = "<ctrl>d"         },
   { .ch = ZSVSHEET_CTRL('e'), .name = "<ctrl>e"         },
   { .ch = ZSVSHEET_CTRL('f'), .name = "<ctrl>f"         },

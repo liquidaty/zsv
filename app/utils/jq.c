@@ -124,12 +124,15 @@ void jv_to_json_func(jv value, void *ctx) {
   if (data->output_started)
     data->write1(data->ctx, "\n", 1);
   data->output_started = 1;
-  if (data->write1 == zsv_jq_fwrite1) {
-    if (data->raw_output && jv_get_kind(value) == JV_KIND_STRING)
-      fwrite(jv_string_value(value), 1, jv_string_length_bytes(jv_copy(value)), data->ctx);
-    else
-      jv_dumpf(value, data->ctx, data->flags);
-  } else {
+  if (data->raw_output && jv_get_kind(value) == JV_KIND_STRING) {
+    // the decoded bytes, unquoted and unescaped
+    size_t len = (size_t)jv_string_length_bytes(jv_copy(value));
+    if (len)
+      data->write1(data->ctx, jv_string_value(value), len);
+    jv_free(value);
+  } else if (data->write1 == zsv_jq_fwrite1)
+    jv_dumpf(value, data->ctx, data->flags);
+  else {
     // jv_dump_string is memory-inefficient
     // would be better to create custom dump function that, instead of writing to string buffer,
     // could directly invoke func()
@@ -317,8 +320,16 @@ size_t zsv_jq_write(const char *s, size_t n, size_t m, zsv_jq_handle h) {
 
 enum zsv_jq_status zsv_jq_parse_file(zsv_jq_handle h, FILE *f) {
   char buff[4096];
-  for (size_t bytes_read = fread(buff, 1, sizeof(buff), f); bytes_read && h->status == zsv_jq_status_ok;
-       bytes_read = fread(buff, 1, sizeof(buff), f)) {
+  size_t bytes_read = fread(buff, 1, sizeof(buff), f);
+  // A UTF-16 BOM would otherwise surface as a misleading jq "Invalid numeric literal" parse error.
+  // (FF FE also starts a UTF-32LE file; UTF-32BE is not detected and keeps the generic parse error.)
+  if (bytes_read > 1 && (((unsigned char)buff[0] == 0xFF && (unsigned char)buff[1] == 0xFE) ||
+                         ((unsigned char)buff[0] == 0xFE && (unsigned char)buff[1] == 0xFF))) {
+    fprintf(stderr, "jq: unsupported input encoding: UTF-16 byte-order mark found; only UTF-8 is supported\n");
+    h->status = zsv_jq_status_error;
+    return h->status;
+  }
+  for (; bytes_read && h->status == zsv_jq_status_ok; bytes_read = fread(buff, 1, sizeof(buff), f)) {
     zsv_jq_parse(h, buff, bytes_read);
     if (feof(f))
       break;

@@ -1,5 +1,5 @@
 Key(s)                    Action                    Description
-q                         quit                      Exit the application
+:q                        quit                      Exit the application
 <esc>                     escape                    Leave the current view or
 ^                         first                     Jump to the first column
 $                         last                      Jump to the last column
@@ -18,13 +18,15 @@ l                         right                     Move right one column
 <page up>                 pagedown                  Move down one page
 <page down>               pageup                    Move up one page
 g g                       top                       Jump to the first row
-G                         bottom                    Jump to the last row
-/                         find                      Set a search term and jum
-n                         next                      Jump to the next search r
-|                         gotocolumn                Go to column
+G                         bottom                    Jump to the last row (nG
+/                         find                      Find a cell (any case); /
+n                         next                      Find the next match
+N                         prev                      Find the previous match
+|                         gotocolumn                Find a column by name and
+\                         gotocolumnnext            Jump to the next column m
 e                         open                      Open another CSV file
-f                         filter                    Filter by specified text
-F                         filtercol                 Filter by specified text
+f                         filter                    Filter rows (any case); /
+F                         filtercol                 Filter on this column
 :                         subcommand                Editor subcommand
 ?                         help                      Display a list of actions
 ^J                        <Enter>                   Follow hyperlink (if any)
@@ -34,7 +36,5 @@ V                         pivotexpr                 Group rows with group-by
                           where                     Filter by sql expression
                           errors                    Show errors (if any)
                           errors-clear              Clear any/all errors
-
-
-
+                          compare                   Highlight differences bet
 <esc> to exit help Key(s)

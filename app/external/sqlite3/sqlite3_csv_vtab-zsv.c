@@ -92,15 +92,16 @@ static int zsvtabEof(sqlite3_vtab_cursor*);
 static int zsvtabColumn(sqlite3_vtab_cursor*,sqlite3_context*,int);
 static int zsvtabRowid(sqlite3_vtab_cursor*,sqlite3_int64*);
 
-/* An instance of the CSV virtual table */
+/* An instance of the CSV virtual table.
+** Holds only configuration: each scan runs on a cursor-owned parser (see
+** zsvCursor), so the table itself keeps no live parser or file handle and is
+** safe to share across the concurrent cursors SQLite opens for self joins,
+** correlated subqueries, etc. */
 typedef struct zsvTable {
   sqlite3_vtab base;              /* Base class.  Must be first */
   char *zFilename;                /* Name of the CSV file */
-  struct zsv_opts parser_opts;
+  struct zsv_opts parser_opts;    /* template; per-cursor copies set .stream */
   struct zsv_prop_handler custom_prop_handler;
-  enum zsv_status parser_status;
-  zsv_parser parser;
-  sqlite_int64 rowCount;
 } zsvTable;
 
 struct zsvTable *zsvTable_new(const char *filename) {
@@ -119,9 +120,15 @@ struct zsvTable *zsvTable_new(const char *filename) {
 /* Allowed values for tstFlags */
 #define CSVTEST_FIDX  0x0001      /* Pretend that constrained searchs cost less*/
 
-/* A cursor for the CSV virtual table */
+/* A cursor for the CSV virtual table. Each cursor owns an independent parser and
+** file handle so concurrent scans over the same table maintain separate scan
+** state and never free memory another cursor still references. */
 typedef struct zsvCursor {
   sqlite3_vtab_cursor base;       /* Base class.  Must be first */
+  FILE *stream;                   /* this cursor's own handle on the CSV file */
+  zsv_parser parser;
+  enum zsv_status parser_status;
+  sqlite_int64 rowCount;
 } zsvCursor;
 
 /*
@@ -138,25 +145,194 @@ static int zsvtabCreate(
  return zsvtabConnect(db, pAux, argc, argv, ppVtab, pzErr);
 }
 
-static void zsvTable_free(struct zsvTable *z) {
-  if(z->parser)
-    zsv_delete(z->parser);
-  z->parser = NULL;
-  z->rowCount = 0;
-}
-
 static void zsvTable_delete(struct zsvTable *z) {
   if(z) {
-    zsvTable_free(z);
     sqlite3_free(z->zFilename);
     sqlite3_free(z);
   }
+}
+
+/* Release a cursor's parser and file handle. Idempotent: safe to call on a
+** partially-initialized or already-freed cursor. */
+static void zsvCursor_free(struct zsvCursor *cur) {
+  if(cur->parser) {
+    zsv_delete(cur->parser);
+    cur->parser = NULL;
+  }
+  if(cur->stream) {
+    fclose(cur->stream);
+    cur->stream = NULL;
+  }
+  cur->rowCount = 0;
+}
+
+/* Open pTab's file and construct a parser over it using pTab's saved options.
+** On success *pStream and *pParser are set and owned by the caller; on failure
+** both are left NULL (the stream, if opened, is closed here) and SQLITE_ERROR is
+** returned. Shared by zsvCursor_init (per-cursor scan) and zsvtabConnect (a
+** throwaway header read); each caller does its own zsv_next_row handling after,
+** since that part diverges (stop-at-header vs skip-header-then-advance). */
+static int zsvOpenParser(struct zsvTable *pTab, FILE **pStream, zsv_parser *pParser) {
+  *pStream = NULL;
+  *pParser = NULL;
+  FILE *stream = fopen(pTab->zFilename, "rb");
+  if(!stream)
+    return SQLITE_ERROR;
+  struct zsv_opts opts = pTab->parser_opts;
+  opts.stream = stream;
+  if(zsv_new_with_properties(&opts, &pTab->custom_prop_handler, pTab->zFilename, pParser) != zsv_status_ok) {
+    fclose(stream);
+    *pParser = NULL;
+    return SQLITE_ERROR;
+  }
+  *pStream = stream;
+  return SQLITE_OK;
+}
+
+/* Open a fresh parser for this cursor, positioned at the first data row.
+** Skips the header row exactly as zsvtabConnect does when building the schema. */
+static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
+  if(zsvOpenParser(pTab, &cur->stream, &cur->parser) != SQLITE_OK)
+    return SQLITE_ERROR;
+  if((cur->parser_status = zsv_next_row(cur->parser)) != zsv_status_row) /* header */
+    return SQLITE_ERROR;
+  cur->parser_status = zsv_next_row(cur->parser);                        /* first data row */
+  cur->rowCount = 1;
+  return SQLITE_OK;
 }
 
 #include "vtab_helper.c"
 
 #define BLANK_COLUMN_NAME_PREFIX "Blank_Column"
 unsigned blank_column_name_count = 0;
+
+/* Return the 0-based index of the first of the `n` already-chosen column names
+** that equals `name` under SQLite's identifier comparison (ASCII
+** case-insensitive), or -1 if none. Using SQLite's own comparison means
+** disambiguation is guaranteed to be accepted and detection matches exactly
+** what SQLite would otherwise reject. */
+static long zsv_csv_colname_find(char *const *seen, size_t n, const char *name) {
+  for(size_t i = 0; i < n; i++)
+    if(seen[i] && sqlite3_stricmp(seen[i], name) == 0)
+      return (long)i;
+  return -1;
+}
+
+/* Append the `"col" TEXT, ...` specifications for each header cell to pStr.
+** When `dedupe` is nonzero, duplicate column names are made unique by appending
+** _2, _3, ... so input with repeated headers is loadable: the first occurrence of
+** a name keeps it and later occurrences are renamed. A synthesized name is probed
+** against every user-supplied name and every name already assigned, so it never
+** displaces an explicit column (a,a,a_2 -> a,a_3,a_2). If `warn` is nonzero, one
+** summary line naming up to 5 renames is printed to stderr (never silent, but
+** collapsed to a single line); callers driving a curses UI (sheet) pass warn=0.
+** When `dedupe` is zero, the first duplicate name is reported via *dup_errmsg
+** (allocated with asprintf, naming the column and its 1-based positions) so the
+** caller can fail with an actionable message instead of SQLite's generic one.
+** Returns 0 on success, 1 if a duplicate was reported, -1 on out-of-memory. */
+static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int dedupe, int warn, char **dup_errmsg) {
+  size_t ncols = zsv_cell_count(parser);
+  char **base = NULL;  // user-supplied name (trimmed, or blank placeholder) per column
+  char **final = NULL; // unique name assigned to each column (may alias base[i])
+  sqlite3_str *summary = NULL;
+  unsigned nrenamed = 0;
+  int rc = 0;
+  if(ncols) {
+    base = sqlite3_malloc64((sqlite3_int64)(sizeof(*base) * ncols));
+    final = sqlite3_malloc64((sqlite3_int64)(sizeof(*final) * ncols));
+    if(!base || !final) {
+      rc = -1;
+      goto done;
+    }
+    memset(base, 0, sizeof(*base) * ncols);
+    memset(final, 0, sizeof(*final) * ncols);
+  }
+
+  // phase 1: capture every column's user-supplied name; blanks keep their placeholder
+  for(size_t i = 0; i < ncols; i++) {
+    struct zsv_cell cell = zsv_get_cell(parser, i);
+    size_t len = cell.len;
+    unsigned char *utf8_value = (unsigned char *)zsv_strtrim(cell.str, &len);
+    if(!len) {
+      if(blank_column_name_count++)
+        base[i] = sqlite3_mprintf("%s_%u", BLANK_COLUMN_NAME_PREFIX, blank_column_name_count - 1);
+      else
+        base[i] = sqlite3_mprintf("%s", BLANK_COLUMN_NAME_PREFIX);
+    } else
+      base[i] = sqlite3_mprintf("%.*s", (int)len, utf8_value);
+    if(!base[i]) {
+      rc = -1;
+      goto done;
+    }
+  }
+
+  // phase 2: assign a unique name to each column and emit its column def
+  for(size_t i = 0; i < ncols; i++) {
+    if(!dedupe) {
+      long prior = zsv_csv_colname_find(base, i, base[i]);
+      if(prior >= 0) {
+        if(asprintf(dup_errmsg, "duplicate column name \"%s\" at columns %d and %d", base[i], (int)(prior + 1),
+                    (int)(i + 1)) < 0)
+          *dup_errmsg = NULL;
+        rc = *dup_errmsg ? 1 : -1;
+        goto done;
+      }
+      final[i] = base[i]; // no dedupe: name is already unique (borrows base[i])
+    } else if(zsv_csv_colname_find(base, i, base[i]) < 0) {
+      final[i] = base[i]; // first occurrence keeps its name (borrows base[i])
+    } else {
+      // duplicate: bump _k past every user-supplied name and every name already assigned,
+      // so disambiguation never collides with, or displaces, an explicit column
+      char *cand = NULL;
+      for(unsigned k = 2;; k++) {
+        sqlite3_free(cand);
+        cand = sqlite3_mprintf("%s_%u", base[i], k);
+        if(!cand) {
+          rc = -1;
+          goto done;
+        }
+        if(zsv_csv_colname_find(base, ncols, cand) < 0 && zsv_csv_colname_find(final, i, cand) < 0)
+          break;
+      }
+      final[i] = cand;
+      if(warn) {
+        if(!summary && !(summary = sqlite3_str_new(0))) {
+          rc = -1;
+          goto done;
+        }
+        if(nrenamed < 5)
+          sqlite3_str_appendf(summary, "%s%s\xe2\x86\x92%s", nrenamed ? ", " : "", base[i], final[i]);
+        nrenamed++;
+      }
+    }
+    sqlite3_str_appendf(pStr, "%s\"%w\" TEXT", i > 0 ? "," : "", final[i]);
+  }
+
+  if(warn && nrenamed) {
+    if(nrenamed > 5)
+      sqlite3_str_appendf(summary, ", +%u more", nrenamed - 5);
+    fprintf(stderr,
+            "note: auto-renamed %u duplicate input column(s): %s"
+            "  (pass --error-on-duplicate-columns to treat as an error)\n",
+            nrenamed, sqlite3_str_value(summary));
+  }
+
+done:
+  if(final) {
+    for(size_t i = 0; i < ncols; i++)
+      if(final[i] && final[i] != base[i]) // only synthesized names are owned separately
+        sqlite3_free(final[i]);
+    sqlite3_free(final);
+  }
+  if(base) {
+    for(size_t i = 0; i < ncols; i++)
+      sqlite3_free(base[i]);
+    sqlite3_free(base);
+  }
+  if(summary)
+    sqlite3_free(sqlite3_str_finish(summary));
+  return rc;
+}
 
 /**
  * Parameters:
@@ -175,16 +351,20 @@ static int zsvtabConnect(
   (void)(_pAux);
   zsvTable pTmp = { 0 };
   int rc = SQLITE_OK;        /* Result code from this routine */
-  #define ZSVTABCONNECT_PARAM_MAX 2
+  #define ZSVTABCONNECT_PARAM_MAX 3
   static const char *azParam[ZSVTABCONNECT_PARAM_MAX] = {
-     "filename"
+     "filename", "dedupe", "warn_renames"
   };
   char *azPValue[ZSVTABCONNECT_PARAM_MAX]; /* Parameter values */
   memset(azPValue, 0, sizeof(azPValue));
-# define CSV_FILENAME (azPValue[0])
+# define CSV_FILENAME     (azPValue[0])
+# define CSV_DEDUPE       (azPValue[1])
+# define CSV_WARN_RENAMES (azPValue[2])
 
   char *schema = NULL;
   zsvTable *pNew = NULL;
+  zsv_parser hdr_parser = NULL; /* throwaway: reads the header row to build the schema */
+  FILE *hdr_stream = NULL;
 
   char *errmsg = NULL;
   // set parameters
@@ -216,52 +396,41 @@ static int zsvtabConnect(
   else if(!pNew->parser_opts.max_columns)
     pNew->parser_opts.max_columns = 2000; /* default max columns */
 
-  if(!(pNew->parser_opts.stream = fopen(CSV_FILENAME, "rb"))) {
-    asprintf(&errmsg, "Unable to open for reading: %s", CSV_FILENAME);
+  pNew->zFilename = CSV_FILENAME;
+  CSV_FILENAME = 0; // in use; don't free
+
+  // Read the header row with a throwaway parser (each scan uses its own
+  // cursor-owned parser, so the table holds no live parser or file handle).
+  if(zsvOpenParser(pNew, &hdr_stream, &hdr_parser) != SQLITE_OK) {
+    asprintf(&errmsg, "Unable to open for reading: %s", pNew->zFilename);
     goto zsvtab_connect_error;
   }
 
-  pNew->zFilename = CSV_FILENAME;
-  CSV_FILENAME = 0; // in use; don't free
-  if(zsv_new_with_properties(&pNew->parser_opts, &pNew->custom_prop_handler, pNew->zFilename,
-                             &pNew->parser) != zsv_status_ok)
-    goto zsvtab_connect_error;
-
-  if((pNew->parser_status = zsv_next_row(pNew->parser)) != zsv_status_row) {
-    asprintf(&errmsg, "Could not fetch header row: %s", zsv_parse_status_desc(pNew->parser_status));
+  enum zsv_status hdr_status = zsv_next_row(hdr_parser);
+  if(hdr_status != zsv_status_row) {
+    asprintf(&errmsg, "Could not fetch header row: %s", zsv_parse_status_desc(hdr_status));
     goto zsvtab_connect_error;
   }
 
   *ppVtab = (sqlite3_vtab*)pNew;
 
-  // generate the CREATE TABLE statement
+  // generate the CREATE TABLE statement. When `dedupe` is requested, repeated
+  // column names are disambiguated (a,b,a -> a,b,a_2) so the table is loadable.
+  int do_dedupe = CSV_DEDUPE && atoi(CSV_DEDUPE) != 0;
+  int do_warn = CSV_WARN_RENAMES && atoi(CSV_WARN_RENAMES) != 0;
   sqlite3_str *pStr = sqlite3_str_new(0);
   sqlite3_str_appendf(pStr, "CREATE TABLE x(");
-
-  // for each column, add a spec to CREATE TABLE
-  for(size_t i = 0, j = zsv_cell_count(pNew->parser); i < j; i++) {
-    struct zsv_cell cell = zsv_get_cell(pNew->parser, i);
-    size_t len = cell.len;
-    unsigned char *utf8_value = (unsigned char *)zsv_strtrim(cell.str, &len);
-
-    if(!len) {
-      if(blank_column_name_count++)
-        sqlite3_str_appendf(pStr, "%s\"%s_%u\" TEXT", i > 0 ? "," : "", BLANK_COLUMN_NAME_PREFIX, blank_column_name_count - 1);
-      else
-        sqlite3_str_appendf(pStr, "%s\"%s\" TEXT", i > 0 ? "," : "", BLANK_COLUMN_NAME_PREFIX);
-    } else
-      sqlite3_str_appendf(pStr, "%s\"%.*w\" TEXT", i > 0 ? "," : "", len, utf8_value);
-    // to do: deal with duplicate column names
+  int defstat = zsv_csv_append_column_defs(pStr, hdr_parser, do_dedupe, do_warn, &errmsg);
+  if(defstat) {
+    sqlite3_free(sqlite3_str_finish(pStr));
+    if(defstat > 0) // duplicate column name; errmsg holds an actionable message
+      goto zsvtab_connect_error;
+    goto zsvtab_connect_oom;
   }
-
   sqlite3_str_appendf(pStr, ")");
   schema = sqlite3_str_finish(pStr);
   if(!schema)
     goto zsvtab_connect_oom;
-
-  // advance cursor to first data row
-  pNew->parser_status = zsv_next_row(pNew->parser);
-  pNew->rowCount = 1;
 
 #ifdef SQLITE_TEST
   pNew->tstFlags = tstFlags;
@@ -276,6 +445,8 @@ static int zsvtabConnect(
     sqlite3_free(azPValue[i]);
   }
   sqlite3_free(schema);
+  zsv_delete(hdr_parser);
+  fclose(hdr_stream);
 
   /* Rationale for DIRECTONLY:
   ** An attacker who controls a database schema could use this vtab
@@ -293,6 +464,8 @@ zsvtab_connect_oom:
   asprintf(&errmsg, "Out of memory!");
 
 zsvtab_connect_error:
+  if(hdr_parser) zsv_delete(hdr_parser);
+  if(hdr_stream) fclose(hdr_stream);
   if( pNew ) zsvtabDisconnect(&pNew->base);
   for(unsigned int i=0; i<sizeof(azPValue)/sizeof(azPValue[0]); i++){
     sqlite3_free(azPValue[i]);
@@ -347,13 +520,14 @@ static int zsvtabOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor){
 ** Destructor for a zsvCursor.
 */
 static int zsvtabClose(sqlite3_vtab_cursor *cur){
+  zsvCursor_free((struct zsvCursor*)cur);
   sqlite3_free(cur);
   return SQLITE_OK;
 }
 
 /*
-** Only a full table scan is supported.  So xFilter simply rewinds to
-** the beginning.
+** Only a full table scan is supported.  So xFilter simply (re)opens this
+** cursor's own parser at the start of the file.
 */
 static int zsvtabFilter(
   sqlite3_vtab_cursor *pVtabCursor,
@@ -364,30 +538,25 @@ static int zsvtabFilter(
   (void)(idxStr);
   (void)(argc);
   (void)(argv);
+  struct zsvCursor *pCur = (struct zsvCursor*)pVtabCursor;
   zsvTable *pTab = (zsvTable*)pVtabCursor->pVtab;
 
-  zsvTable_free(pTab);
-  fseek(pTab->parser_opts.stream, 0, SEEK_SET);
-
-  // reload and advance header, then first data row
-  if(zsv_new_with_properties(&pTab->parser_opts, &pTab->custom_prop_handler, pTab->zFilename,
-                             &pTab->parser) != zsv_status_ok
-     || (pTab->parser_status = zsv_next_row(pTab->parser)) != zsv_status_row)
-    return SQLITE_ERROR;
-  pTab->parser_status = zsv_next_row(pTab->parser);
-  pTab->rowCount = 1;
-  return SQLITE_OK;
+  zsvCursor_free(pCur); // discard any prior scan (xFilter may be called repeatedly)
+  int rc = zsvCursor_init(pCur, pTab);
+  if(rc != SQLITE_OK)
+    zsvCursor_free(pCur);
+  return rc;
 }
 
 
 /*
 ** Advance a zsvCursor to its next row of input.
-** Set the EOF marker via pTab->parser_status if we reach the end of input.
+** Set the EOF marker via the cursor's parser_status if we reach end of input.
 */
 static int zsvtabNext(sqlite3_vtab_cursor *cur){
-  zsvTable *pTab = (zsvTable*)cur->pVtab;
-  pTab->parser_status = zsv_next_row(pTab->parser);
-  pTab->rowCount++;
+  struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  pCur->parser_status = zsv_next_row(pCur->parser);
+  pCur->rowCount++;
   return SQLITE_OK;
 }
 
@@ -396,8 +565,8 @@ static int zsvtabNext(sqlite3_vtab_cursor *cur){
 ** row of output.
 */
 static int zsvtabEof(sqlite3_vtab_cursor *cur){
-  zsvTable *pTab = (zsvTable*)cur->pVtab;
-  return pTab->parser_status != zsv_status_row;
+  struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  return pCur->parser_status != zsv_status_row;
 }
 
 /*
@@ -409,8 +578,11 @@ static int zsvtabColumn(
   sqlite3_context *ctx,       /* First argument to sqlite3_result_...() */
   int i                       /* Which column to return */
 ){
-  zsvTable *pTab = (zsvTable*)cur->pVtab;
-  struct zsv_cell c = zsv_get_cell(pTab->parser, i);
+  struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  struct zsv_cell c = zsv_get_cell(pCur->parser, i);
+  // SQLITE_STATIC is safe: the cell points into this cursor's own parser buffer,
+  // which stays valid until this cursor advances (zsvtabNext) or closes -- no
+  // other cursor can free it.
   sqlite3_result_text(ctx, (char *)c.str, c.len, SQLITE_STATIC);
   return SQLITE_OK;
 }
@@ -420,8 +592,8 @@ static int zsvtabColumn(
 ** Return the rowid for the current row.
 */
 static int zsvtabRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid){
-  zsvTable *pTab = (zsvTable*)cur->pVtab;
-  *pRowid = pTab->rowCount;
+  struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  *pRowid = pCur->rowCount;
   return SQLITE_OK;
 }
 

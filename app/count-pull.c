@@ -14,12 +14,13 @@
 #include "zsv_command.h"
 
 static int count_usage(void) {
-  static const char *usage = "Usage: count [options]\n"
-                             "\n"
-                             "Options:\n"
-                             "  -h,--help              : show usage\n"
-                             "  -i,--input <filename>  : use specified file input\n";
-  printf("%s\n", usage);
+  printf("Usage: %s " APPNAME " [options]\n"
+         "\n"
+         "Options:\n"
+         "  -h,--help              : show usage\n"
+         "  -i,--input <filename>  : use specified file input\n"
+         "\n",
+         zsv_prog_name());
   return 0;
 }
 
@@ -33,13 +34,15 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       count_usage();
       goto count_done;
     }
-    if (!strcmp(arg, "-i") || !strcmp(arg, "--input") || *arg != '-') {
+    if (!strcmp(arg, "-i") || !strcmp(arg, "--input") || !zsv_arg_is_option(arg)) {
       err = 1;
       if ((!strcmp(arg, "-i") || !strcmp(arg, "--input")) && ++i >= argc)
         fprintf(stderr, "%s option requires a filename\n", arg);
       else {
         if (opts->stream)
           fprintf(stderr, "Input may not be specified more than once\n");
+        else if (!strcmp(argv[i], "-"))
+          err = 0; /* bare '-' is the stdin sentinel; leave opts->stream unset (stdin default) */
         else if (!(opts->stream = fopen(argv[i], "rb")))
           fprintf(stderr, "Unable to open for reading: %s\n", argv[i]);
         else {

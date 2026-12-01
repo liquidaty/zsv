@@ -39,9 +39,9 @@ static struct sqlfilter_data *sqlfilter_data_new(const char *data_filename, cons
   return NULL;
 }
 
-static void zsvsheet_check_buffer_worker_updates(struct zsvsheet_ui_buffer *ub,
-                                                 struct zsvsheet_display_dimensions *display_dims,
-                                                 struct zsvsheet_sheet_context *handler_state);
+static void zsvsheet_check_buffer_updates(struct zsvsheet_ui_buffer *ub,
+                                          struct zsvsheet_display_dimensions *display_dims,
+                                          struct zsvsheet_sheet_context *handler_state);
 
 /**
  * Here we define a custom command for the zsv `sheet` feature
@@ -54,14 +54,11 @@ static zsvsheet_status zsvsheet_sqlfilter_handler(struct zsvsheet_proc_context *
   const char add_row_num = !bd.has_row_num;
   const char *data_filename = NULL;
   if (buff)
-    data_filename = zsvsheet_buffer_data_filename(buff);
+    data_filename = zsvsheet_buffer_data_filename_for(buff, "SQL filter");
 
-  if (!data_filename) { // TO DO: check that the underlying data is a tabular file and we know how to parse
-    zsvsheet_ui_buffer_set_status(buff, "SQL filter only available for tabular data buffers");
+  if (!data_filename) // TO DO: check that the underlying data is a tabular file and we know how to parse
     return zsvsheet_status_ok;
-  }
 
-  char *selected_cell_str_dup = NULL;
   switch (ctx->proc_id) {
   case zsvsheet_builtin_proc_sqlfilter:
     zsvsheet_ext_prompt(ctx, result_buffer, sizeof(result_buffer), "Enter SQL expr to filter by");
@@ -75,7 +72,10 @@ static zsvsheet_status zsvsheet_sqlfilter_handler(struct zsvsheet_proc_context *
   }
 
   enum zsvsheet_status zst = zsvsheet_status_ok;
-  struct zsv_sqlite3_dbopts dbopts = {0};
+  // sheet is interactive and has no flag surface for this prompt, so always
+  // disambiguate duplicate input column names (a,b,a -> a,b,a_2); otherwise a
+  // file with repeated headers could not be filtered/viewed at all.
+  struct zsv_sqlite3_dbopts dbopts = {.dedupe_cols = 1};
   struct zsv_opts zopts = zsvsheet_buffer_get_zsv_opts(buff);
   struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
   sqlite3_str *sql_str = NULL;
@@ -103,8 +103,9 @@ static zsvsheet_status zsvsheet_sqlfilter_handler(struct zsvsheet_proc_context *
       else
         zsvsheet_ui_buffer_set_status(buff, "Unknown error");
     } else {
-      if (add_row_num)
-        sqlite3_str_appendf(sql_str, "select ROWID as %Q, * from data where %s", ZSVSHEET_ROWNUM_HEADER, expr);
+      if (add_row_num) // rowid spelling via helper: a data column named rowid would shadow it
+        sqlite3_str_appendf(sql_str, "select %s as %Q, * from data where %s", zsvsheet_sql_rowid_ref(zdb->db),
+                            ZSVSHEET_ROWNUM_HEADER, expr);
       else
         sqlite3_str_appendf(sql_str, "select * from data where %s", expr);
 
@@ -125,17 +126,6 @@ static zsvsheet_status zsvsheet_sqlfilter_handler(struct zsvsheet_proc_context *
           while (!zsvsheet_ui_buffer_index_ready(buff, 0))
             napms(200); // sleep for 200ms, then check index again
           // TO DO: fix this if there is no data!
-
-          if (selected_cell_str_dup) {
-            struct zsvsheet_sheet_context *state = (struct zsvsheet_sheet_context *)ctx->subcommand_context;
-            struct zsvsheet_display_info *di = &state->display_info;
-            zsvsheet_check_buffer_worker_updates(buff, di->dimensions, NULL);
-            zsvsheet_handle_find_next(di, buff, selected_cell_str_dup,
-                                      1, // find value in first column
-                                      1, // exact
-                                      1, // header_span
-                                      di->dimensions, &di->update_buffer, NULL);
-          }
         }
       }
     }
@@ -148,6 +138,5 @@ static zsvsheet_status zsvsheet_sqlfilter_handler(struct zsvsheet_proc_context *
   if (sql_str)
     sqlite3_free(sqlite3_str_finish(sql_str));
   sqlfilter_data_delete(sqlfd);
-  free(selected_cell_str_dup);
   return zst;
 }

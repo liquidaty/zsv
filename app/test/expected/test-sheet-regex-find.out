@@ -1,0 +1,8 @@
+Row #                     Row                       Value
+1                         1                         xabc
+2                         2                         abc
+                                      /abc
+4                         4                         /abc
+
+
+Invalid regular expression at offset 1: missing terminating ] for character clas

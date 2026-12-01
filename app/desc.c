@@ -419,9 +419,9 @@ static void zsv_desc_row(void *ctx) {
 }
 
 const char *zsv_desc_usage_msg[] = {
-  APPNAME ": get column-level information about a table's content",
+  ZSV_USAGE_PROG " " APPNAME ": get column-level information about a table's content",
   "",
-  "Usage: " APPNAME " [options] <filename>",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " [options] <filename>",
   "",
   "Options:",
   "  -b,--with-bom            : output with BOM",
@@ -434,8 +434,7 @@ const char *zsv_desc_usage_msg[] = {
 };
 
 static int zsv_desc_usage(void) {
-  for (size_t i = 0; zsv_desc_usage_msg[i]; i++)
-    fprintf(stdout, "%s\n", zsv_desc_usage_msg[i]);
+  zsv_print_usage(zsv_desc_usage_msg);
   return 0;
 }
 
@@ -520,15 +519,21 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         data.header_only = 1;
       else if (!strcmp(argv[arg_i], "-C")) {
         arg_i++;
-        if (!(arg_i < argc && atoi(argv[arg_i]) > 9))
+        if (arg_i >= argc)
+          data.err = zsv_printerr(zsv_desc_status_error, "-C (max cols) requires a value");
+        else if (atoi(argv[arg_i]) <= 9)
           data.err = zsv_printerr(zsv_desc_status_error,
                                   "-C (max cols) invalid: should be positive integer > 9 (got %s)", argv[arg_i]);
         else
           data.max_cols = atoi(argv[arg_i]);
+      } else if (zsv_arg_is_option(argv[arg_i])) {
+        data.err = zsv_err_unrecognized_option(argv[arg_i]);
       } else {
         if (data.opts->stream) {
           err = 1;
           fprintf(stderr, "Input file specified twice, or unrecognized argument: %s\n", argv[arg_i]);
+        } else if (!strcmp(argv[arg_i], "-")) {
+          ; /* bare '-' is the stdin sentinel; leave stream unset (stdin default) */
         } else if (!(data.opts->stream = fopen(argv[arg_i], "rb"))) {
           err = 1;
           fprintf(stderr, "Could not open for reading: %s\n", argv[arg_i]);

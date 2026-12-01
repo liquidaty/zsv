@@ -16,7 +16,7 @@
 
 static int zsv_paste_usage(void) {
   static const char *usage[] = {
-    "Usage: paste <filename> [<filename> ...]",
+    "Usage: " ZSV_USAGE_PROG " " APPNAME " <filename> [<filename> ...]",
     "",
     "Horizontally paste two tables together: given inputs X, Y, ... of N rows",
     "outputs 1...N rows, where each row i contains:",
@@ -28,8 +28,7 @@ static int zsv_paste_usage(void) {
     "  -h,--help : show usage",
     NULL,
   };
-  for (size_t i = 0; usage[i]; i++)
-    printf("%s\n", usage[i]);
+  zsv_print_usage(usage);
   return 0;
 }
 
@@ -142,7 +141,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
   for (int i = 1; status == zsv_paste_status_ok && i < argc; i++) {
     const char *arg = argv[i];
-    if (!(!strcmp(arg, "-h") || !strcmp(arg, "--help")))
+    if (!strcmp(arg, "-h") || !strcmp(arg, "--help"))
+      continue;
+    if (zsv_arg_is_option(arg))
+      status = zsv_err_unrecognized_option(arg);
+    else
       status = zsv_paste_add_input(arg, next_input, &next_input, opts, custom_prop_handler);
   }
 

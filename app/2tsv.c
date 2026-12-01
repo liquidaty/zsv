@@ -140,12 +140,12 @@ static void zsv_2tsv_row(void *ctx) {
 
 int zsv_2tsv_usage(int rc) {
   static const char *zsv_2tsv_usage_msg[] = {
-    APPNAME ": convert CSV to TSV (tab-delimited text) suitable for simple-delimiter",
+    ZSV_USAGE_PROG " " APPNAME ": convert CSV to TSV (tab-delimited text) suitable for simple-delimiter",
     "          text processing. By default, embedded tabs or multilines will be escaped",
     "          to \\t, \\n or \\r, respectively",
     "",
-    "Usage: " APPNAME " [filename] [options]",
-    "  e.g. " APPNAME " < file.csv > file.tsv",
+    "Usage: " ZSV_USAGE_PROG " " APPNAME " [filename] [options]",
+    "  e.g. " ZSV_USAGE_PROG " " APPNAME " < file.csv > file.tsv",
     "",
     "Options:",
     "  -o <file>         : save output to <file>",
@@ -153,8 +153,7 @@ int zsv_2tsv_usage(int rc) {
     NULL,
   };
 
-  for (size_t i = 0; zsv_2tsv_usage_msg[i]; i++)
-    fprintf(stdout, "%s\n", zsv_2tsv_usage_msg[i]);
+  zsv_print_usage(zsv_2tsv_usage_msg);
 
   return rc;
 }
@@ -177,9 +176,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         fprintf(stderr, "Output file specified more than once\n"), err = 1;
       else if (!(data.out.stream = fopen(argv[i], "wb")))
         fprintf(stderr, "Unable to open for writing: %s\n", argv[i]), err = 1;
+    } else if (zsv_arg_is_option(argv[i])) {
+      err = zsv_err_unrecognized_option(argv[i]);
     } else {
       if (opts.stream)
         fprintf(stderr, "Input file specified more than once\n"), err = 1;
+      else if (!strcmp(argv[i], "-"))
+        ; /* bare '-' is the stdin sentinel; leave opts.stream unset (stdin default) */
       else if (!(opts.stream = fopen(argv[i], "rb")))
         fprintf(stderr, "Unable to open for reading: %s\n", argv[i]), err = 1;
       else

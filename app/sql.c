@@ -18,9 +18,11 @@
 
 #include <zsv/utils/writer.h>
 #include <zsv/utils/file.h>
+#include <zsv/utils/prop.h>
 #include <zsv/utils/string.h>
 #include <zsv/utils/sql.h>
 #include "sql_internal.h"
+#include "sql_authorizer.h"
 
 #include <unistd.h> // unlink
 
@@ -33,17 +35,18 @@ struct string_list {
 #endif
 
 const char *zsv_sql_usage_msg[] = {
-  APPNAME ": run ad hoc sql on a CSV file",
+  ZSV_USAGE_PROG " " APPNAME ": run ad hoc sql on a CSV file",
   "          or join multiple CSV files on one or more common column(s)",
   "",
 #ifdef NO_STDIN
-  "Usage: " APPNAME " <filename> [filename ...] <sql | @file.sql>",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " <filename> [filename ...] <sql | @file.sql>",
 #else
-  "Usage: " APPNAME " [filename, or - for stdin] [filename ...] <sql | @file.sql | --join-indexes <N,...>>",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME
+  " [filename, or - for stdin] [filename ...] <sql | @file.sql | --join-indexes <N,...>>",
 #endif
-  "  e.g. " APPNAME " file.csv \"select * from data\"",
-  "  e.g. " APPNAME " file1.csv file2.csv \"select * from data inner join data2\"",
-  "  e.g. " APPNAME " file1.csv file2.csv --join-indexes 1,2",
+  "  e.g. " ZSV_USAGE_PROG " " APPNAME " file.csv \"select * from data\"",
+  "  e.g. " ZSV_USAGE_PROG " " APPNAME " file1.csv file2.csv \"select * from data inner join data2\"",
+  "  e.g. " ZSV_USAGE_PROG " " APPNAME " file1.csv file2.csv --join-indexes 1,2",
   "",
   "Loads your CSV file into a table named 'data', then runs your sql, which must start with 'select '.",
   "If multiple files are specified, tables will be named data, data2, data3, ...",
@@ -58,12 +61,16 @@ const char *zsv_sql_usage_msg[] = {
   "  -C,--max-cols <n>     : change the maximum allowable columns. must be > 0 and < 2000",
   "  -o <filename>         : filename to save output to",
   "  --memory              : use in-memory instead of temporary db (see https://www.sqlite.org/inmemorydb.html)",
+  "  --error-on-duplicate-columns : fail (non-zero exit) if the input has duplicate column names,",
+  "                          instead of auto-disambiguating them (a, a_2, a_3, ...). Column-name",
+  "                          comparison is case-insensitive",
+  "  --rename-duplicate-columns : (default; retained for back-compat) auto-rename duplicate input",
+  "                          column names to a, a_2, a_3, ... A one-line summary is printed to stderr",
   NULL,
 };
 
 static int zsv_sql_usage(FILE *f) {
-  for (size_t i = 0; zsv_sql_usage_msg[i]; i++)
-    fprintf(f, "%s\n", zsv_sql_usage_msg[i]);
+  zsv_fprint_usage(f, zsv_sql_usage_msg);
   return f == stderr ? 1 : 0;
 }
 
@@ -75,7 +82,9 @@ struct zsv_sql_data {
   char *join_indexes; // will hold contents of join_indexes arg, prefixed and suffixed with a comma
   struct string_list *join_column_names;
   unsigned char in_memory : 1;
-  unsigned char _ : 7;
+  unsigned char rename_dup_cols : 1;   // back-compat alias for the default (auto-disambiguate); a no-op
+  unsigned char error_on_dup_cols : 1; // opt-out: error on duplicate input columns instead of renaming
+  unsigned char _ : 5;
 };
 
 static void zsv_sql_finalize(struct zsv_sql_data *data) {
@@ -192,10 +201,16 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         writer_opts.output_path = zsv_next_arg(++arg_i, argc, argv, &err);
       else if (!strcmp(arg, "--memory"))
         data.in_memory = 1;
+      else if (!strcmp(arg, "--rename-duplicate-columns"))
+        data.rename_dup_cols = 1;
+      else if (!strcmp(arg, "--error-on-duplicate-columns"))
+        data.error_on_dup_cols = 1;
       else if (!strcmp(arg, "-b"))
         writer_opts.with_bom = 1;
-      else if (*arg != '-') {
-        if (!data.input_filename) {
+      else if (!zsv_arg_is_option(arg)) {
+        if (!data.input_filename && !strcmp(arg, "-")) {
+          data.in = stdin; /* bare '-' is the stdin sentinel (see usage) */
+        } else if (!data.input_filename) {
           data.input_filename = arg;
           if (!(data.in = fopen(arg, "rb"))) {
             fprintf(stderr, "Unable to open for reading: %s\n", arg);
@@ -224,6 +239,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       }
     }
 
+    if (!err && data.rename_dup_cols && data.error_on_dup_cols) {
+      fprintf(stderr, "--rename-duplicate-columns and --error-on-duplicate-columns are mutually exclusive\n");
+      err = 1;
+    }
+
     if (!data.in || !data.input_filename) {
 #ifdef NO_STDIN
       fprintf(stderr, "Please specify an input file\n");
@@ -235,6 +255,15 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
     if (!my_sql && !data.join_indexes) {
       fprintf(stderr, "No sql command specified\n");
+      err = 1;
+    }
+
+    // stdin input is buffered to a temp file whose path has no property cache,
+    // so honor --stdin-filename here rather than in the vtab's property lookup;
+    // a corrupt cache is fatal, matching the vtab's own property-load failure
+    if (!err && !data.input_filename && opts->stdin_filename &&
+        zsv_cache_load_props(opts->stdin_filename, opts, custom_prop_handler).stat != zsv_status_ok) {
+      fprintf(stderr, "Error: unable to load properties for %s\n", opts->stdin_filename);
       err = 1;
     }
 
@@ -258,7 +287,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       f = stdin;
 
     if (f == stdin) {
-      tmpfn = zsv_get_temp_filename("zsv_sql_XXXXXXXX");
+      tmpfn = zsv_get_temp_filename("zsq");
       if (!tmpfn) {
         fprintf(stderr, "Unable to create temp file name\n");
       } else {
@@ -283,8 +312,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       unsigned char cw_buff[1024];
       zsv_writer_set_temp_buff(cw, cw_buff, sizeof(cw_buff));
 
+      int dedupe = !data.error_on_dup_cols; // auto-disambiguate by default; --error-on-duplicate-columns opts out
       struct zsv_sqlite3_dbopts dbopts = {
         .in_memory = data.in_memory,
+        .dedupe_cols = dedupe,
+        .warn_dupe_rename = dedupe, // non-interactive: emit one-line rename summary on stderr
       };
       struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
       if (zdb && zdb->rc == SQLITE_OK) {
@@ -297,6 +329,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             if (zsv_sqlite3_add_csv(zdb, sl->value, opts, custom_prop_handler) != SQLITE_OK)
               break;
         }
+
+        // Input tables are now registered; constrain every statement prepared
+        // hereafter (the internally-built join query and the user's query) to
+        // read-only operations so uncontrolled SQL cannot escape read semantics.
+        if (zdb->rc == SQLITE_OK)
+          sqlite3_set_authorizer(zdb->db, zsv_sql_authorizer, NULL);
 
         if (zdb->rc == SQLITE_OK && data.join_indexes) { // get column names, and construct the sql
           // sql template:
@@ -323,7 +361,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           if (!err) {
             zdb->rc = sqlite3_prepare_v2(zdb->db, "select * from data", -1, &stmt, NULL);
             if (zdb->rc != SQLITE_OK) {
-              fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n", sqlite3_errstr(err), "select * from data");
+              fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n", sqlite3_errstr(zdb->rc), "select * from data");
               err = 1;
             }
           }
@@ -445,7 +483,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     zsv_writer_delete(cw);
 
     if (tmpfn) {
-      unlink(tmpfn);
+      if (unlink(tmpfn))
+        perror(tmpfn);
       free(tmpfn);
     }
   }

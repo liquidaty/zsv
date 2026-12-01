@@ -26,10 +26,10 @@
 #include "zsv_command.h"
 
 const char *zsv_overwrite_usage_msg[] = {
-  APPNAME " - Manage overwrites associated with a CSV file",
+  ZSV_USAGE_PROG " " APPNAME " - Manage overwrites associated with a CSV file",
   "",
   "Usage:",
-  "  " APPNAME " <file> <command> [arguments] [options]",
+  "  " ZSV_USAGE_PROG " " APPNAME " <file> <command> [arguments] [options]",
   "",
   "Commands (where <cell> can be <row>-<col> or an Excel-style address):",
   "  list                   : Display all saved overwrite entries",
@@ -75,8 +75,7 @@ const char *zsv_overwrite_usage_msg[] = {
   NULL};
 
 static int zsv_overwrite_usage(void) {
-  for (size_t i = 0; zsv_overwrite_usage_msg[i]; i++)
-    fprintf(stdout, "%s\n", zsv_overwrite_usage_msg[i]);
+  zsv_print_usage(zsv_overwrite_usage_msg);
   return 1;
 }
 
@@ -196,6 +195,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   overwrite.timestamp = (size_t)time(NULL);
 
   args.filepath = (char *)argv[1];
+  if (zsv_arg_is_option(argv[1]))
+    return zsv_err_unrecognized_option(argv[1]);
 
   for (int i = 2; !err && i < argc; i++) {
     const char *opt = argv[i];

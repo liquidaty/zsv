@@ -1,0 +1,5 @@
+Key(s)                    Action                    Description
+/                         find                      Find a cell (any case); /
+n                         next                      Find the next match
+N                         prev                      Find the previous match
+<esc> to exit help find

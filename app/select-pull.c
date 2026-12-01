@@ -525,13 +525,13 @@ static void zsv_select_header_row(struct zsv_select_data *data, zsv_parser p) {
 #define ZSV_SELECT_MAX_COLS_DEFAULT_S "1024"
 
 const char *zsv_select_usage_msg[] = {
-  APPNAME ": extracts and outputs specified columns",
+  ZSV_USAGE_PROG " " APPNAME ": extracts and outputs specified columns",
   "",
-  "Usage: " APPNAME " [filename] [options] [-- col_specifier [... col_specifier]]",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " [filename] [options] [-- col_specifier [... col_specifier]]",
   "       where col_specifier is a column name or, if the -n option is used,",
   "       a column index (starting at 1) or index range in the form of n-m",
-  "       e.g. " APPNAME " -n file.csv -- 1 4-6 50 10",
-  "            " APPNAME " file.csv -- first_col fiftieth_column \"Tenth Column\"",
+  "       e.g. " ZSV_USAGE_PROG " " APPNAME " -n file.csv -- 1 4-6 50 10",
+  "            " ZSV_USAGE_PROG " " APPNAME " file.csv -- first_col fiftieth_column \"Tenth Column\"",
   "",
   "Note: Outputs the columns specified after '--' separator, or all columns if omitted.",
   "",
@@ -582,15 +582,14 @@ const char *zsv_select_usage_msg[] = {
 };
 
 static void zsv_select_usage(void) {
-  for (size_t i = 0; zsv_select_usage_msg[i]; i++)
-    fprintf(stdout, "%s\n", zsv_select_usage_msg[i]);
+  zsv_print_usage(zsv_select_usage_msg);
 }
 
-static void zsv_select_cleanup(struct zsv_select_data *data) {
+static enum zsv_writer_status zsv_select_cleanup(struct zsv_select_data *data) {
   if (data->opts->stream && data->opts->stream != stdin)
     fclose(data->opts->stream);
 
-  zsv_writer_delete(data->csv_writer);
+  enum zsv_writer_status wstat = zsv_writer_delete(data->csv_writer);
   zsv_select_search_str_delete(data->search_strings);
 
   if (data->distinct == ZSV_SELECT_DISTINCT_MERGE) {
@@ -608,6 +607,7 @@ static void zsv_select_cleanup(struct zsv_select_data *data) {
   free(data->header_names);
 
   // free(data->fixed.offsets);
+  return wstat;
 }
 
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *opts,
@@ -742,9 +742,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         stat = zsv_printerr(1, "%s option requires a value", argv[arg_i - 1]);
       else
         zsv_select_add_exclusion(&data, argv[arg_i]);
-    } else if (*argv[arg_i] == '-')
+    } else if (zsv_arg_is_option(argv[arg_i]))
       stat = zsv_printerr(1, "Unrecognized argument: %s", argv[arg_i]);
-    else if (data.opts->stream)
+    else if (!strcmp(argv[arg_i], "-")) {
+      /* bare '-' is the stdin sentinel; leave stream unset so stdin is used */
+    } else if (data.opts->stream)
       stat = zsv_printerr(1, "Input file was specified, cannot also read: %s", argv[arg_i]);
     else if (!(data.opts->stream = fopen(argv[arg_i], "rb")))
       stat = zsv_printerr(1, "Could not open for reading: %s", argv[arg_i]);
@@ -774,15 +776,17 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.col_argc = argc - col_index_arg_i;
     }
 
+    if (!data.opts->max_columns)
+      data.opts->max_columns = ZSV_SELECT_MAX_COLS_DEFAULT;
     data.header_names = calloc(data.opts->max_columns, sizeof(*data.header_names));
-    assert(data.opts->max_columns > 0);
     data.out2in = calloc(data.opts->max_columns, sizeof(*data.out2in));
     data.csv_writer = zsv_writer_new(&writer_opts);
     if (!(data.header_names && data.csv_writer))
       stat = zsv_status_memory;
     else {
       zsv_parser parser;
-      if (zsv_new_with_properties(data.opts, custom_prop_handler, input_path, &parser) == zsv_status_ok) {
+      stat = zsv_new_with_properties(data.opts, custom_prop_handler, input_path, &parser);
+      if (stat == zsv_status_ok) {
         // all done with
         data.any_clean = !data.no_trim_whitespace || data.clean_white || data.embedded_lineend;
 
@@ -805,8 +809,17 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       }
     }
   }
-  zsv_select_cleanup(&data);
-  if (writer_opts.stream && writer_opts.stream != stdout)
-    fclose(writer_opts.stream);
+  // a writer error against stdout is reported once, by the seam in cli.c;
+  // escalate here only for -o output, which nothing else covers. Comparing to
+  // _error (not != _ok) skips the missing-handle case, already counted in stat
+  char to_stdout = !writer_opts.stream || writer_opts.stream == stdout;
+  if (zsv_select_cleanup(&data) == zsv_writer_status_error && !to_stdout && stat == zsv_status_ok)
+    stat = zsv_printerr(1, "Error writing output");
+  if (writer_opts.stream && writer_opts.stream != stdout) {
+    // catches what only surfaces at close, e.g. the last buffered block
+    // hitting a full disk
+    if (fclose(writer_opts.stream) && stat == zsv_status_ok)
+      stat = zsv_printerr(1, "Error writing output");
+  }
   return stat;
 }

@@ -20,6 +20,7 @@
 #endif
 #include <zsv.h>
 #include <zsv/ext.h>
+#include <zsv/utils/appname.h>
 #include "cli_internal.h"
 #include "cli_const.h"
 #include "cli_export.h"
@@ -80,7 +81,11 @@ CLI_BUILTIN_DECL_STATIC(license);
 ZSV_MAIN_DECL(select);
 ZSV_MAIN_DECL(count);
 ZSV_MAIN_DECL(paste);
+ZSV_MAIN_DECL(check);
 ZSV_MAIN_DECL(2json);
+#ifndef ZSV_NO_TOON
+ZSV_MAIN_DECL(2toon);
+#endif
 ZSV_MAIN_DECL(2tsv);
 ZSV_MAIN_DECL(serialize);
 ZSV_MAIN_DECL(flatten);
@@ -128,7 +133,11 @@ struct builtin_cmd builtin_cmds[] = {
   CLI_BUILTIN_COMMAND(select),
   CLI_BUILTIN_COMMAND(count),
   CLI_BUILTIN_COMMAND(paste),
+  CLI_BUILTIN_COMMAND(check),
   CLI_BUILTIN_COMMAND(2json),
+#ifndef ZSV_NO_TOON
+  CLI_BUILTIN_COMMAND(2toon),
+#endif
   CLI_BUILTIN_COMMAND(2tsv),
   CLI_BUILTIN_COMMAND(serialize),
   CLI_BUILTIN_COMMAND(flatten),
@@ -532,6 +541,8 @@ static struct builtin_cmd *find_builtin(const char *cmd_name) {
   int builtin_cmd_count = sizeof(builtin_cmds) / sizeof(*builtin_cmds);
   if (!strcmp(cmd_name, "-h") || !strcmp(cmd_name, "--help"))
     cmd_name = "help";
+  else if (!strcmp(cmd_name, "-v") || !strcmp(cmd_name, "--version"))
+    cmd_name = "version";
   for (int i = 0; i < builtin_cmd_count; i++)
     if (havearg(cmd_name, builtin_cmds[i].name, 0, 0, 0))
       return &builtin_cmds[i];
@@ -555,16 +566,23 @@ static const char *extension_cmd_from_arg(const char *arg) {
 #define ZSV_CLI_MAIN main
 #endif
 
-ZSV_CLI_EXPORT
-int ZSV_CLI_MAIN(int argc, const char *argv[]) {
+static int zsv_cli_run(int argc, const char *argv[]) {
+  const char *prog = getenv("ZSV_PROG_NAME");
+  zsv_set_prog_name(prog && *prog ? prog : argv[0]);
   const char **alt_argv = NULL;
   struct builtin_cmd *builtin = find_builtin(argc > 1 ? argv[1] : "help");
   if (builtin) {
     // help is different from other commands: zsv help <arg> is treated as
     //   if it was zsv <arg> --help
+    // zsv help <cmd> <topic> routes to: zsv <cmd> --help-topic <topic>
     if (builtin->main == main_help && argc > 2) {
       struct builtin_cmd *help_builtin = find_builtin(argv[2]);
       if (help_builtin) {
+        if (argc > 3 && help_builtin->cmd) {
+          const char *argv_tmp[3] = {argv[2], "--help-topic", argv[3]};
+          struct zsv_opts opts = {0};
+          return help_builtin->cmd(3, argv_tmp, &opts, NULL);
+        }
         const char *argv_tmp[2] = {argv[2], "--help"};
         if (help_builtin->main)
           return help_builtin->main(2, argv_tmp);
@@ -620,6 +638,25 @@ int ZSV_CLI_MAIN(int argc, const char *argv[]) {
 
   free(alt_argv);
   return err;
+}
+
+ZSV_CLI_EXPORT
+int ZSV_CLI_MAIN(int argc, const char *argv[]) {
+  int rc = zsv_cli_run(argc, argv);
+  // stdout is the default sink for nearly every subcommand, and a write to it
+  // that fails (full disk, closed descriptor, broken pipe) is not visible to the
+  // subcommand: stdio buffers it, so the failure surfaces only at this final
+  // flush. Without this, `zsv select big.csv > /full/disk` exits 0 having
+  // emitted nothing. EPIPE is excluded -- exiting non-zero for `| head` would
+  // be wrong, and the shell already reports the signal.
+  if (fflush(stdout) || ferror(stdout)) {
+    if (errno != EPIPE) {
+      perror(zsv_prog_name());
+      if (!rc)
+        rc = 1;
+    }
+  }
+  return rc;
 }
 
 // extensions

@@ -1,4 +1,6 @@
+#include <ctype.h> // isspace()
 #include <string.h>
+#include <stdbool.h>
 
 #if 0
 #define lexer_debug(FMT, ...) fprintf(stderr, "%s:%d: " FMT "\n", __func__, __LINE__, __VA_ARGS__)
@@ -43,7 +45,7 @@ void zsvsheet_lexer_init(struct zsvsheet_lexer *lexer, const char *string, char 
 
 int zsvsheet_lexer_skip_space(struct zsvsheet_lexer *lexer) {
   int orig_left = lexer->left;
-  while (lexer->left > 0 && isspace(*lexer->rover)) {
+  while (lexer->left > 0 && isspace((unsigned char)*lexer->rover)) {
     lexer->rover++;
     lexer->left--;
   }
@@ -52,7 +54,7 @@ int zsvsheet_lexer_skip_space(struct zsvsheet_lexer *lexer) {
 
 int zsvsheet_lexer_skip_not_space(struct zsvsheet_lexer *lexer) {
   int orig_left = lexer->left;
-  while (lexer->left > 0 && !isspace(*lexer->rover)) {
+  while (lexer->left > 0 && !isspace((unsigned char)*lexer->rover)) {
     lexer->rover++;
     lexer->left--;
   }

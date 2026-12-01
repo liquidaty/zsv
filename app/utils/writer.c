@@ -57,20 +57,18 @@ struct zsv_csv_writer_options zsv_writer_get_default_opts(void) {
 unsigned char *zsv_csv_quote(const unsigned char *utf8_value, size_t len, unsigned char *buff, size_t buffsize) {
   char need = 0;
   unsigned quotes = 0;
-  char clen;
-  for (unsigned int i = 0; i < len; i += clen) {
-    if ((clen = UTF8_charLenC_noerr(utf8_value[i])) == 1)
-      switch (utf8_value[i]) {
-      case ',':
-      case '\n':
-      case '\r':
-        need = 1;
-        break;
-      case '"':
-        need = 1;
-        quotes++;
-        break;
-      }
+  for (unsigned int i = 0; i < len; i++) {
+    switch (utf8_value[i]) {
+    case ',':
+    case '\n':
+    case '\r':
+      need = 1;
+      break;
+    case '"':
+      need = 1;
+      quotes++;
+      break;
+    }
   }
   if (!need)
     return NULL;
@@ -87,13 +85,9 @@ unsigned char *zsv_csv_quote(const unsigned char *utf8_value, size_t len, unsign
     if (!quotes)
       memcpy(target + 1, utf8_value, len);
     else {
-      for (unsigned int i = 0, j = 0; i < len; i += clen, j += clen) {
-        if (utf8_value[i] == '"')
-          target[++j] = '"';
-        clen = UTF8_charLenC_noerr(utf8_value[i]);
-        if (i + clen > len) // safety in case of invalid utf8 input
-          clen = len - i;
-        memcpy(target + 1 + j, utf8_value + i, clen);
+      for (unsigned int i = 0, j = 1; i < len; i++) {
+        if ((target[j++] = utf8_value[i]) == '"')
+          target[j++] = '"';
       }
     }
     target[mem_length - 2] = '"';
@@ -102,6 +96,7 @@ unsigned char *zsv_csv_quote(const unsigned char *utf8_value, size_t len, unsign
   return target;
 }
 
+// to do: test #define ZSV_OUTPUT_BUFF_SIZE 65536 * 4 * 8
 #define ZSV_OUTPUT_BUFF_SIZE 65536 * 4
 
 struct zsv_output_buff {
@@ -111,7 +106,9 @@ struct zsv_output_buff {
   size_t used;
   uint64_t written;
   unsigned char close_on_delete : 1;
-  unsigned char _ : 7;
+  unsigned char err : 1;   // sticky: a write reported short. See zsv_output_buff_write()
+  unsigned char stdio : 1; // `write` is fwrite and `stream` is a FILE*, so ferror() applies
+  unsigned char _ : 5;
 };
 
 struct zsv_writer_data {
@@ -138,10 +135,23 @@ struct zsv_writer_data {
 
 #include <unistd.h> // write
 
+/* `write` has fwrite() semantics: it returns the number of items written, so a
+ * short write returns < 1 for our single-item calls. Latch that in `err` --
+ * without it an ENOSPC/EPIPE/EBADF is invisible and every command built on this
+ * writer exits 0 having emitted nothing. `err` is sticky and reported by
+ * zsv_writer_flush()/zsv_writer_delete(), whose signatures already carry a
+ * status. `written` counts bytes handed to `write`, so it is left alone. */
 static inline void zsv_output_buff_flush(struct zsv_output_buff *b) {
-  b->write(b->buff, b->used, 1, b->stream);
-  b->written += b->used;
-  b->used = 0;
+  if (b->used) {
+    if (b->write(b->buff, b->used, 1, b->stream) != 1)
+      b->err = 1;
+    b->written += b->used;
+    b->used = 0;
+  }
+  // an fwrite smaller than stdio's own buffer succeeds now and fails later, so
+  // a short write is not on its own sufficient to detect a broken sink
+  if (b->stdio && b->stream && ferror((FILE *)b->stream))
+    b->err = 1;
 }
 
 static inline void zsv_output_buff_write(struct zsv_output_buff *b, const unsigned char *s, size_t n) {
@@ -149,7 +159,8 @@ static inline void zsv_output_buff_write(struct zsv_output_buff *b, const unsign
     if (n + b->used > ZSV_OUTPUT_BUFF_SIZE) {
       zsv_output_buff_flush(b);
       if (n > ZSV_OUTPUT_BUFF_SIZE) { // n too big, so write directly
-        b->write(s, n, 1, b->stream);
+        if (b->write(s, n, 1, b->stream) != 1)
+          b->err = 1;
         b->written += n;
         return;
       }
@@ -190,6 +201,7 @@ zsv_csv_writer zsv_writer_new(struct zsv_csv_writer_options *opts) {
     if (!opts) {
       w->out.write = (size_t(*)(const void *restrict, size_t, size_t, void *restrict))fwrite;
       w->out.stream = stdout;
+      w->out.stdio = 1;
     } else {
       if (opts->output_path) {
         if (!(w->out.stream = zsv_fopen(opts->output_path, "wb"))) {
@@ -198,12 +210,20 @@ zsv_csv_writer zsv_writer_new(struct zsv_csv_writer_options *opts) {
         }
         w->out.close_on_delete = 1;
         w->out.write = (size_t(*)(const void *restrict, size_t, size_t, void *restrict))fwrite;
+        w->out.stdio = 1;
       } else if (opts->write) {
         w->out.write = opts->write;
         w->out.stream = opts->stream;
+        // zsv_writer_get_default_opts() pre-fills write with fwrite, so most
+        // commands land here even when the sink is plain stdio (e.g. select's
+        // `-o file` sets opts->stream = fopen(...)); without this the
+        // ferror()/fflush() checks in flush/delete never run for them
+        if (opts->write == (size_t(*)(const void *restrict, size_t, size_t, void *restrict))fwrite)
+          w->out.stdio = 1;
       } else {
         w->out.write = (size_t(*)(const void *restrict, size_t, size_t, void *restrict))fwrite;
         w->out.stream = opts->stream ? opts->stream : stdout;
+        w->out.stdio = 1;
       }
 
       w->with_bom = opts->with_bom;
@@ -217,11 +237,11 @@ zsv_csv_writer zsv_writer_new(struct zsv_csv_writer_options *opts) {
   }
   return w;
 
-zsv_writer_new_err : {
-  int e = errno;
+  int e;
+zsv_writer_new_err:
+  e = errno;
   zsv_writer_delete(w);
   errno = e;
-}
   return NULL;
 }
 
@@ -230,7 +250,7 @@ enum zsv_writer_status zsv_writer_flush(zsv_csv_writer w) {
     return zsv_writer_status_missing_handle;
 
   zsv_output_buff_flush(&w->out);
-  return zsv_writer_status_ok;
+  return w->out.err ? zsv_writer_status_error : zsv_writer_status_ok;
 }
 
 enum zsv_writer_status zsv_writer_delete(zsv_csv_writer w) {
@@ -243,17 +263,29 @@ enum zsv_writer_status zsv_writer_delete(zsv_csv_writer w) {
   if (w->out.stream && w->out.write && w->out.buff)
     zsv_output_buff_flush(&w->out);
 
+  // for a stream we do not own (typically stdout) nothing else will report a
+  // failed write; a stream we do own is covered by fclose() below
+  if (w->out.stdio && w->out.stream && !w->out.close_on_delete) {
+    if (fflush((FILE *)w->out.stream) || ferror((FILE *)w->out.stream))
+      w->out.err = 1;
+  }
+
   if (w->on_delete)
     w->on_delete(w->on_delete_ctx);
 
   if (w->out.buff)
     free(w->out.buff);
 
-  if (w->out.close_on_delete && w->out.stream)
-    fclose(w->out.stream);
+  // fclose reports failures that only surface on the final write of an
+  // fwrite-backed stream we own
+  int err = w->out.err;
+  if (w->out.close_on_delete && w->out.stream) {
+    if (fclose(w->out.stream))
+      err = 1;
+  }
 
   free(w);
-  return zsv_writer_status_ok;
+  return err ? zsv_writer_status_error : zsv_writer_status_ok;
 }
 
 static inline enum zsv_writer_status zsv_writer_cell_aux(zsv_csv_writer w, const unsigned char *s, size_t len,
@@ -309,6 +341,52 @@ enum zsv_writer_status zsv_writer_cell(zsv_csv_writer w, char new_row, const uns
     return stat;
   }
   return zsv_writer_cell_aux(w, s, len, check_if_needs_quoting);
+}
+
+/*
+ * Write an entire row of raw (pre-formatted) cells in a tight loop.
+ * Skips per-cell quoting scans, NULL checks, and cell_prepend handling.
+ * Cells are written as-is with comma delimiters and a trailing newline.
+ * Only valid when cells don't need quoting checks (e.g., raw passthrough
+ * from the fast parser where cell.quoted == 0).
+ */
+enum zsv_writer_status zsv_writer_row_raw(zsv_csv_writer w, const struct zsv_cell *cells, unsigned int count) {
+  struct zsv_output_buff *b = &w->out;
+  if (!w->started) {
+    if (w->table_init)
+      w->table_init(w->table_init_ctx);
+    if (w->with_bom)
+      zsv_output_buff_write(b, (const unsigned char *)"\xef\xbb\xbf", 3);
+    w->started = 1;
+  } else {
+    if (VERY_UNLIKELY(w->on_row != NULL))
+      w->on_row(w->on_row_ctx);
+    /* Write newline to end the previous row */
+    if (LIKELY(1 + b->used <= ZSV_OUTPUT_BUFF_SIZE)) {
+      b->buff[b->used++] = '\n';
+    } else {
+      zsv_output_buff_write(b, (const unsigned char *)"\n", 1);
+    }
+  }
+
+  for (unsigned int i = 0; i < count; i++) {
+    size_t len = cells[i].len;
+    size_t need = len + (i > 0 ? 1 : 0); /* +1 for comma delimiter */
+    if (LIKELY(need + b->used <= ZSV_OUTPUT_BUFF_SIZE)) {
+      /* Fast inline: write comma + cell directly into buffer */
+      char *dst = b->buff + b->used;
+      if (i > 0)
+        *dst++ = ',';
+      memcpy(dst, cells[i].str, len);
+      b->used += need;
+    } else {
+      /* Slow path: flush and retry */
+      if (i > 0)
+        zsv_output_buff_write(b, (const unsigned char *)",", 1);
+      zsv_output_buff_write(b, cells[i].str, len);
+    }
+  }
+  return zsv_writer_status_ok;
 }
 
 void zsv_writer_cell_prepend(zsv_csv_writer w, const unsigned char *s) {

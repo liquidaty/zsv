@@ -121,6 +121,18 @@ struct zsv_scanner {
   unsigned char have_cell : 1;
   unsigned char started : 1;
 
+  unsigned char skip_cells : 1;  // fast engine: skip cell storage, just count rows
+  unsigned char nonstandard : 1; // fast engine: set when input violates RFC 4180
+                                 // (e.g. quote mid-unquoted-cell). Cold-path falls back
+                                 // to COMPAT to match its byte-for-byte interpretation.
+
+  /* Column filter for the fast engine. When non-NULL, only columns
+   * with needed_cols[col_ix] != 0 get full processing (quote normalization,
+   * UTF-8 encoding, cell_handler). Other columns get a raw placeholder.
+   * Array length must be >= max_columns. */
+  unsigned char *needed_cols;
+  unsigned int needed_cols_count; // length of needed_cols array
+
   size_t quote_close_position;
   struct zsv_opts opts;
 
@@ -149,6 +161,8 @@ struct zsv_scanner {
 #define ZSV_MODE_DELIM 0
 #define ZSV_MODE_FIXED 1
 #define ZSV_MODE_DELIM_PULL 2
+#define ZSV_MODE_DELIM_FAST 3
+#define ZSV_MODE_COMPAT 255
   unsigned char mode;
   struct {
     unsigned *offsets; // 0-based position of each cell end. offset[0] = end of first cell
@@ -215,47 +229,50 @@ static int collate_header_append(struct zsv_scanner *scanner, struct collate_hea
       this_row_size += c.len + 1; // +1: terminating null or delim
   }
   size_t new_row_size = ch->buff.used + this_row_size;
-  unsigned char *new_row = realloc(ch->buff.buff, new_row_size);
-  if (!new_row) {
-    scanner->errprintf(scanner->errf, "Out of memory!\n");
-    return -1;
-  }
-
-  // now: splice the new row into the old row, starting with the last cell
-  // e.g. prior row = A1.B1.C1.
-  //      this row =  A2.B2.C2.
-  //      new_row =   A1.B1.C1..........
-  // starting with last cell in this row, move the old data, then splice new:
-  //      new_row =   A1.B1.C1.......C2.
-  //      new_row =   A1.B1.C1....C1 C2.
-  //      new_row =   A1.B1.C1.B2.C1 C2.
-  //      new_row =   A1.B1.B1 B2.C1 C2.
-  //      new_row =   A1.A2.B1 B2.C1 C2.
-  //      new_row =   A1 A2.B1 B2.C1 C2.
-
-  size_t new_row_end = ch->buff.used + this_row_size;
-  size_t old_row_end = ch->buff.used;
-  ch->buff.used += this_row_size;
-  ch->buff.buff = new_row;
-  for (size_t i = column_count; i > 0; i--) {
-    struct zsv_cell c = zsv_get_cell_1(scanner, i - 1);
-    // copy new row's cell value to end
-    if (c.len) {
-      memcpy(new_row + new_row_end - c.len - 1, c.str, c.len);
-      new_row[new_row_end - 1] = ' ';
-      new_row_end = new_row_end - c.len - 1;
+  if (new_row_size > 0) {
+    unsigned char *new_row = realloc(ch->buff.buff, new_row_size);
+    if (!new_row) {
+      scanner->errprintf(scanner->errf, "Out of memory!\n");
+      return -1;
     }
 
-    // move prior cell value
-    size_t old_cell_len = ch->lengths[i - 1]; // old_cell_len includes delim
-    if (old_cell_len) {
-      // need memmove, not memcpy
-      memmove(new_row + new_row_end - old_cell_len, new_row + old_row_end - old_cell_len, old_cell_len);
-      old_row_end -= old_cell_len;
-      new_row_end -= old_cell_len;
+    // now: splice the new row into the old row, starting with the last cell
+    // e.g. prior row = A1.B1.C1.
+    //      this row =  A2.B2.C2.
+    //      new_row =   A1.B1.C1..........
+    // starting with last cell in this row, move the old data, then splice new:
+    //      new_row =   A1.B1.C1.......C2.
+    //      new_row =   A1.B1.C1....C1 C2.
+    //      new_row =   A1.B1.C1.B2.C1 C2.
+    //      new_row =   A1.B1.B1 B2.C1 C2.
+    //      new_row =   A1.A2.B1 B2.C1 C2.
+    //      new_row =   A1 A2.B1 B2.C1 C2.
+
+    size_t new_row_end = ch->buff.used + this_row_size;
+    size_t old_row_end = ch->buff.used;
+    ch->buff.used += this_row_size;
+    ch->buff.buff = new_row;
+
+    for (size_t i = column_count; i > 0; i--) {
+      struct zsv_cell c = zsv_get_cell_1(scanner, i - 1);
+      // copy new row's cell value to end
+      if (c.len) {
+        memcpy(new_row + new_row_end - c.len - 1, c.str, c.len);
+        new_row[new_row_end - 1] = ' ';
+        new_row_end = new_row_end - c.len - 1;
+      }
+
+      // move prior cell value
+      size_t old_cell_len = ch->lengths[i - 1]; // old_cell_len includes delim
+      if (old_cell_len) {
+        // need memmove, not memcpy
+        memmove(new_row + new_row_end - old_cell_len, new_row + old_row_end - old_cell_len, old_cell_len);
+        old_row_end -= old_cell_len;
+        new_row_end -= old_cell_len;
+      }
+      if (c.len)
+        ch->lengths[i - 1] += c.len + 1;
     }
-    if (c.len)
-      ch->lengths[i - 1] += c.len + 1;
   }
   if (column_count > ch->column_count)
     ch->column_count = column_count;
@@ -266,40 +283,50 @@ __attribute__((always_inline)) static inline void zsv_clear_cell(struct zsv_scan
   scanner->quoted = 0;
 }
 
+static int zsv_count_malformed(void *ctx, const unsigned char *s, size_t n, size_t offset) {
+  (void)s;
+  (void)n;
+  (void)offset;
+  ++*(size_t *)ctx;
+  return 0;
+}
+
+/* Apply the malformed-UTF8 policy to one cell and fire the per-cell handler.
+ * Callers gate on (malformed_utf8_replace || malformed_utf8_handler).
+ * malformed_utf8_replace holds negative sentinels in a plain char, which is
+ * unsigned on some targets (e.g. gcc/ARM Linux): compare via signed char.
+ * The handler is not fired for overflow cells (scanner->row.used is the index
+ * this cell is about to occupy), though replacement still applies to them. */
+static inline size_t zsv_cell_encode_utf8(struct zsv_scanner *scanner, unsigned char *s, size_t n) {
+  signed char replace = (signed char)scanner->opts.malformed_utf8_replace;
+  char count_it = scanner->opts.malformed_utf8_handler != NULL && scanner->row.used < scanner->row.allocated;
+  size_t bad = 0;
+  if (replace) // a replacement char, or REMOVE (DO_NOT_REPLACE was normalized to 0 at init)
+    n = zsv_strencode(s, n, replace < 0 ? 0 : (unsigned char)replace, count_it ? zsv_count_malformed : NULL, &bad);
+  else if (count_it) // leave the bytes untouched, but still count
+    bad = zsv_strencode_validate(s, n, NULL, NULL);
+  if (bad && count_it)
+    scanner->opts.malformed_utf8_handler(scanner->opts.malformed_utf8_handler_ctx, scanner->row.used, bad);
+  return n;
+}
+
 // always_inline has a noticeable impact. do not remove without benchmarking!
 __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *scanner, unsigned char *s, size_t n) {
   // handle quoting
-  if (UNLIKELY(scanner->quoted > 0)) {
-    if (LIKELY(scanner->quote_close_position + 1 == n)) {
-      if (LIKELY((scanner->quoted & ZSV_PARSER_QUOTE_EMBEDDED) == 0)) {
-        // this is the easy and usual case: no embedded double-quotes
-        // just remove surrounding quotes from content
-        s++;
-        n -= 2;
-      } else { // embedded dbl-quotes to remove
-        s++;
-        n--;
-        // remove dbl-quotes. TO DO: consider adding option to skip this
-        for (size_t i = 0; i + 1 < n; i++) {
-          if (s[i] == '"' && s[i + 1] == '"') {
-            if (n > i + 2)
-              memmove(s + i + 1, s + i + 2, n - i - 2);
-            n--;
-          }
-        }
-        n--;
-      }
-    } else {
-      if (scanner->quote_close_position) {
-        // the first char was a quote, and we have content after the closing quote
-        // the solution below is a generalized on that will work
-        // for the easy and usual case, but by handling separately
-        // we avoid the memmove in the easy / usual case
-        memmove(s + 1, s, scanner->quote_close_position);
-        s += 2;
-        n -= 2;
-        if (UNLIKELY((scanner->quoted & ZSV_PARSER_QUOTE_EMBEDDED) != 0)) {
-          // remove dbl-quotes
+  if (VERY_LIKELY(!scanner->buffer_exceeded)) {
+    if (UNLIKELY(scanner->quoted > 0)) {
+      if (LIKELY(scanner->quote_close_position + 1 == n)) {
+        if (LIKELY((scanner->quoted & ZSV_PARSER_QUOTE_EMBEDDED) == 0)) {
+          // easy and usual case: no embedded double-quotes
+          // just remove surrounding quotes from content (n >= 2 enforced
+          // by EOF fix-up in zsv_finish, and by the parser state machine
+          // in scan-loop call sites)
+          s++;
+          n -= 2;
+        } else { // embedded dbl-quotes to remove
+          s++;
+          n--;
+          // remove dbl-quotes. TO DO: consider adding option to skip this
           for (size_t i = 0; i + 1 < n; i++) {
             if (s[i] == '"' && s[i + 1] == '"') {
               if (n > i + 2)
@@ -307,22 +334,38 @@ __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *sc
               n--;
             }
           }
+          n--;
+        }
+      } else {
+        if (scanner->quote_close_position) {
+          // the first char was a quote, and we have content after the closing quote
+          // the solution below is a generalized on that will work
+          // for the easy and usual case, but by handling separately
+          // we avoid the memmove in the easy / usual case
+          memmove(s + 1, s, scanner->quote_close_position);
+          s += 2;
+          n -= 2;
+          if (UNLIKELY((scanner->quoted & ZSV_PARSER_QUOTE_EMBEDDED) != 0)) {
+            // remove dbl-quotes
+            for (size_t i = 0; i + 1 < n; i++) {
+              if (s[i] == '"' && s[i + 1] == '"') {
+                if (n > i + 2)
+                  memmove(s + i + 1, s + i + 2, n - i - 2);
+                n--;
+              }
+            }
+          }
         }
       }
+    } else if (UNLIKELY(scanner->opts.delimiter != ',')) {
+      if (memchr(s, ',', n))
+        scanner->quoted = ZSV_PARSER_QUOTE_NEEDED;
     }
-  } else if (UNLIKELY(scanner->opts.delimiter != ',')) {
-    if (memchr(s, ',', n))
-      scanner->quoted = ZSV_PARSER_QUOTE_NEEDED;
-  }
-  // end quote handling
+    // end quote handling
 
-  if (scanner->opts.malformed_utf8_replace) {
-    if (scanner->opts.malformed_utf8_replace < 0)
-      n = zsv_strencode(s, n, 0, NULL, NULL);
-    else
-      n = zsv_strencode(s, n, scanner->opts.malformed_utf8_replace, NULL, NULL);
+    if (scanner->opts.malformed_utf8_replace || scanner->opts.malformed_utf8_handler)
+      n = zsv_cell_encode_utf8(scanner, s, n);
   }
-
   if (UNLIKELY(scanner->opts.cell_handler != NULL))
     scanner->opts.cell_handler(scanner->opts.ctx, s, n);
   if (VERY_LIKELY(scanner->row.used < scanner->row.allocated)) {
@@ -409,8 +452,8 @@ __attribute__((always_inline)) static inline enum zsv_status cell_and_row_dl(str
 #include <arm_neon.h>
 static inline zsv_mask_t movemask_pseudo(zsv_uc_vector v) {
   // see https://stackoverflow.com/questions/11870910/
-  static const uint8_t
-    __attribute__((aligned(16))) _powers[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  static const uint8_t __attribute__((aligned(16)))
+  _powers[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
   uint8x16_t mm_powers = vld1q_u8(_powers);
 
   // compute the mask from the input
@@ -454,6 +497,7 @@ static inline zsv_mask_t movemask_pseudo(zsv_uc_vector v) {
 #ifdef ZSV_SUPPORT_PULL_PARSER
 #undef ZSV_SUPPORT_PULL_PARSER
 #endif
+
 #define ZSV_SCAN_DELIM zsv_scan_delim
 #include "zsv_scan_delim.c"
 #undef ZSV_SCAN_DELIM
@@ -464,6 +508,7 @@ static inline zsv_mask_t movemask_pseudo(zsv_uc_vector v) {
 #include "zsv_scan_delim.c"
 
 #include "zsv_scan_fixed.c"
+#include "zsv_scan_delim_fast.c"
 
 static enum zsv_status zsv_scan(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
   switch (scanner->mode) {
@@ -472,6 +517,8 @@ static enum zsv_status zsv_scan(struct zsv_scanner *scanner, unsigned char *buff
   case ZSV_MODE_DELIM_PULL:
     // return zsv_status_row or zsv_status_ok (next call to parse_more)
     return zsv_scan_delim_pull(scanner, buff, bytes_read);
+  case ZSV_MODE_DELIM_FAST:
+    return zsv_scan_delim_fast(scanner, buff, bytes_read);
   default:
     return zsv_scan_delim(scanner, buff, bytes_read);
   }
@@ -600,6 +647,7 @@ static void set_callbacks(struct zsv_scanner *scanner) {
 #endif
       scanner->get_cell = zsv_get_cell_1;
     scanner->data_row_count = 0;
+    scanner->skip_cells = 0;
     scanner->opts.row_handler = scanner->opts_orig.row_handler;
     scanner->opts.cell_handler = scanner->opts_orig.cell_handler;
     scanner->opts.ctx = scanner->opts_orig.ctx;
@@ -649,7 +697,9 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
   scanner->errprintf = opts->errprintf ? opts->errprintf : zsv_generic_fprintf;
   scanner->errf = opts->errf ? opts->errf : stderr;
   scanner->errclose = opts->errclose;
-  if (opts->malformed_utf8_replace == ZSV_MALFORMED_UTF8_DO_NOT_REPLACE)
+  // via signed char: the sentinel is negative and plain char is unsigned on
+  // some targets (e.g. gcc/ARM Linux), where a bare == -2 never matches
+  if ((signed char)opts->malformed_utf8_replace == ZSV_MALFORMED_UTF8_DO_NOT_REPLACE)
     opts->malformed_utf8_replace = 0;
   if (opts->buffsize < opts->max_row_size * 2)
     need_buff_size = opts->max_row_size * 2;
@@ -669,7 +719,7 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
       if (need_buff_size == ZSV_MIN_SCANNER_BUFFSIZE)
         scanner->errprintf(scanner->errf, "Increasing --buff-size to minimum %zu\n", need_buff_size);
       else
-        scanner->errprintf(scanner->errf, "Increasing --buff-size to %zu to accommmodate max-row-size of %u\n",
+        scanner->errprintf(scanner->errf, "Increasing --buff-size to %zu to accommodate max-row-size of %u\n",
                            need_buff_size, opts->max_row_size);
     }
     opts->buffsize = need_buff_size;
@@ -678,6 +728,15 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
     opts->buffsize = ZSV_DEFAULT_SCANNER_BUFFSIZE;
   else if (opts->buffsize < ZSV_MIN_SCANNER_BUFFSIZE)
     opts->buffsize = ZSV_MIN_SCANNER_BUFFSIZE;
+
+  if (opts->scan_engine == ZSV_MODE_COMPAT)
+    scanner->mode = ZSV_MODE_DELIM; /* force compat/standard engine */
+  else if (opts->scan_engine)
+    scanner->mode = opts->scan_engine;
+#if defined(ZSV_FAST_PARSER_AVAILABLE) && defined(ZSV_DEFAULT_PARSER_FAST)
+  else
+    scanner->mode = ZSV_MODE_DELIM_FAST;
+#endif
 
   scanner->in = opts->stream;
   if (!opts->read) {

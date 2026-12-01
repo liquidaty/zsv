@@ -25,6 +25,10 @@ enum zsv_status {
   zsv_status_memory,
   zsv_status_error,
   zsv_status_row,
+  /* Fast SIMD engine only: input violates RFC 4180 (e.g. a quote in the
+   * middle of an unquoted cell). The fast engine requires standard CSV;
+   * use ZSV_MODE_COMPAT (the scalar/legacy engine) for non-standard input. */
+  zsv_status_nonstandard_csv,
   zsv_status_done = 100
 #ifdef ZSV_EXTRAS
     ,
@@ -54,12 +58,13 @@ struct zsv_cell {
   /**
    * bitfield values for `quoted` flags
    */
-#define ZSV_PARSER_QUOTE_NONE 0     /* content does not need to be quoted */
-#define ZSV_PARSER_QUOTE_UNCLOSED 1 /* only used internally by parser */
-#define ZSV_PARSER_QUOTE_CLOSED 2   /* value was quoted */
-#define ZSV_PARSER_QUOTE_NEEDED 4   /* value contains delimiter or dbl-quote */
-#define ZSV_PARSER_QUOTE_EMBEDDED 8 /* value contains dbl-quote */
-#define ZSV_PARSER_QUOTE_PENDING 16 /* only used internally by parser */
+#define ZSV_PARSER_QUOTE_NONE 0        /* content does not need to be quoted */
+#define ZSV_PARSER_QUOTE_UNCLOSED 1    /* only used internally by parser */
+#define ZSV_PARSER_QUOTE_CLOSED 2      /* value was quoted */
+#define ZSV_PARSER_QUOTE_NEEDED 4      /* value contains delimiter or dbl-quote */
+#define ZSV_PARSER_QUOTE_EMBEDDED 8    /* value contains dbl-quote */
+#define ZSV_PARSER_QUOTE_PENDING 16    /* only used internally by parser */
+#define ZSV_PARSER_QUOTE_PENDING_LF 32 /* only used internally by parser */
   /**
    * quoted flags enable additional efficiency, in particular when input data will
    * be output as text (csv, json etc), by indicating whether the cell contents may
@@ -224,6 +229,21 @@ struct zsv_opts {
    */
   char no_quotes;
 
+#ifndef ZSV_NO_ONLY_CRLF
+  /**
+   * only_crlf_rowend: if non-zero, *only* accept CRLF as row end
+   *
+   * cli option: --only-crlf
+   */
+  char only_crlf_rowend;
+#endif
+  /**
+   * scan engine: 0 = default, 3 = fast (branchless SIMD)
+   *
+   * cli option: --parser <default|fast|compat>
+   */
+  unsigned char scan_engine;
+
   /**
    * flag to print more verbose messages to the console
    * cli option: -v,--verbose
@@ -287,6 +307,19 @@ struct zsv_opts {
     unsigned char _ : 4;
   } option_overrides;
 
+  /**
+   * Optional file path to be treated as the input's path when locating
+   * cached file properties (.zsv/data/<filepath>/). Applied only to an
+   * input that has no path of its own (e.g. stdin); an input read from an
+   * actual file keeps its own property lookup. Consumed when loading cached
+   * properties (by zsv_new_with_properties(), and directly by `sql` for
+   * buffered stdin input); ignored by zsv_new(). Has no effect on which
+   * data is parsed
+   *
+   * cli option: --stdin-filename <path>
+   */
+  const char *stdin_filename;
+
   int (*errprintf)(void *ctx, const char *format, ...);
   void *errf;
   int (*errclose)(void *ctx);
@@ -347,6 +380,18 @@ struct zsv_opts {
   struct zsv_opt_overwrite overwrite;
 
 #endif /* ZSV_EXTRAS */
+
+  /**
+   * optional handler invoked when a cell contains malformed UTF8, whatever
+   * `malformed_utf8_replace` says to do about it: called at most once per
+   * cell, with the cell's index in the current row and the number of
+   * malformed sequences scanned. Not invoked for cells past the row's cell
+   * limit (overflow), nor in fixed-width mode.
+   * Last in the struct so consumers built against the prior layout keep
+   * their field offsets (a size change still requires a rebuild)
+   */
+  void (*malformed_utf8_handler)(void *ctx, size_t cell_ix, size_t count);
+  void *malformed_utf8_handler_ctx;
 };
 
 #endif

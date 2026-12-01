@@ -237,6 +237,32 @@ ZSV_EXPORT
 const unsigned char *zsv_parse_status_desc(enum zsv_status status);
 
 /**
+ * Set a column filter for the fast scanner engine. When set, only the
+ * specified columns receive full processing (quote normalization, UTF-8
+ * encoding). Other columns are stored as raw pointers into the input
+ * buffer without normalization. Has no effect on the standard engine.
+ *
+ * @param parser
+ * @param col_indices  array of 0-based column indices to fully process
+ * @param count        number of elements in col_indices
+ * @return             zsv_status_ok on success
+ */
+ZSV_EXPORT
+enum zsv_status zsv_set_column_filter(zsv_parser parser, const unsigned int *col_indices, unsigned int count);
+
+/**
+ * Hint to the parser that cell data is not needed. When set, the fast
+ * scanner engine skips per-cell storage and uses popcount-only row
+ * counting. The row_handler callback is still invoked for each row.
+ * Has no effect on the standard scanner engine.
+ *
+ * @param parser
+ * @param skip   non-zero to skip cell storage, 0 to resume normal parsing
+ */
+ZSV_EXPORT
+void zsv_set_skip_cells(zsv_parser parser, int skip);
+
+/**
  * Abort parsing. After this function is called, no further
  * `row_handler()` or `cell_handler()` calls will be made, and parse functions
  * will return zsv_status_cancelled
@@ -255,7 +281,9 @@ ZSV_EXPORT size_t zsv_scanned_length(zsv_parser);
 ZSV_EXPORT size_t zsv_cum_scanned_length(zsv_parser parser);
 
 /**
- * @return number of raw bytes scanned from the beginning to the end of this row
+ * @return number of raw bytes scanned from the beginning of the row
+ * to the end of this row. Subtract from zsv_cum_scanned_length() to get the
+ * position of the beginning of the row
  */
 ZSV_EXPORT size_t zsv_row_length_raw_bytes(zsv_parser parser);
 
@@ -330,5 +358,18 @@ ZSV_EXPORT
 size_t zsv_strencode(unsigned char *s, size_t n, unsigned char replace,
                      int (*malformed_handler)(void *, const unsigned char *s, size_t n, size_t offset),
                      void *handler_ctx);
+
+/**
+ * Scan a string for malformed UTF8 without modifying it
+ * @param  s        input string (read-only)
+ * @param  n        length (in bytes) of input
+ * @param  callback optional callback invoked upon scanning malformed UTF8
+ * @param  ctx      context pointer passed to callback
+ * @return          number of malformed UTF8 sequences found
+ */
+ZSV_EXPORT
+size_t zsv_strencode_validate(const unsigned char *s, size_t n,
+                              int (*malformed_handler)(void *, const unsigned char *s, size_t n, size_t offset),
+                              void *handler_ctx);
 
 #endif

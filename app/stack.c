@@ -18,23 +18,22 @@
 #include <zsv/utils/string.h>
 
 const char *zsv_stack_usage_msg[] = {
-  APPNAME ": stack one or more csv files vertically, aligning columns with the same name",
+  ZSV_USAGE_PROG " " APPNAME ": stack one or more csv files vertically, aligning columns with the same name",
   "",
-  "Usage: " APPNAME " [options] filename [filename...]",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " [options] filename [filename...]",
   "",
   "Options:",
   "  -o <filename>      : output file",
   "  -b                 : output with BOM",
   "  -q                 : always add double-quotes",
-  //  "  --prepend-filename : output source filename as the first column of each output row",
+  "  --prepend-filename : output source filename as the first column of each output row",
   "  --unique           : only output unique column names;",
   "                       in case of duplicates, only the last (right-most) column will be kept",
   NULL,
 };
 
 static int zsv_stack_usage(void) {
-  for (size_t i = 0; zsv_stack_usage_msg[i]; i++)
-    fprintf(stdout, "%s\n", zsv_stack_usage_msg[i]);
+  zsv_print_usage(zsv_stack_usage_msg);
   return 0;
 }
 
@@ -126,7 +125,8 @@ struct zsv_stack_data {
   zsv_csv_writer csv_writer;
 
   unsigned char unique_column_names : 1;
-  unsigned char _ : 7;
+  unsigned char prepend_filename : 1;
+  unsigned char _ : 6;
 };
 
 static struct zsv_stack_input_file **zsv_stack_input_file_add(const char *filename,
@@ -157,10 +157,10 @@ static void zsv_stack_input_files_delete(struct zsv_stack_input_file *list) {
   }
 }
 
-static void zsv_stack_cleanup(struct zsv_stack_data *data) {
+static enum zsv_writer_status zsv_stack_cleanup(struct zsv_stack_data *data) {
   zsv_stack_input_files_delete(data->inputs);
   zsv_stack_colname_tree_delete(&data->colnames);
-  zsv_writer_delete(data->csv_writer);
+  return zsv_writer_delete(data->csv_writer);
 }
 
 static struct zsv_stack_colname *zsv_stack_colname_get_or_add(struct zsv_cell c, unsigned occurrence,
@@ -221,14 +221,21 @@ static void zsv_stack_data_row(void *ctx) {
     return;
   }
   if (!zsv_row_is_blank(input->parser)) {
+    char new_row = 1;
+    if (input->ctx->prepend_filename) {
+      zsv_writer_cell(input->ctx->csv_writer, new_row, (const unsigned char *)input->fname, strlen(input->fname), 1);
+      new_row = 0;
+    }
+
     size_t colnames_count = input->ctx->colnames_count;
     for (unsigned i = 0; i < colnames_count; i++) {
       size_t raw_ix_plus_1;
       if (i < input->output_column_map_size && ((raw_ix_plus_1 = input->output_column_map[i]))) {
         struct zsv_cell cell = zsv_get_cell(input->parser, raw_ix_plus_1 - 1);
-        zsv_writer_cell(input->ctx->csv_writer, !i, cell.str, cell.len, cell.quoted);
+        zsv_writer_cell(input->ctx->csv_writer, new_row, cell.str, cell.len, cell.quoted);
       } else
-        zsv_writer_cell(input->ctx->csv_writer, !i, 0x0, 0, 0);
+        zsv_writer_cell(input->ctx->csv_writer, new_row, 0x0, 0, 0);
+      new_row = 0;
     }
   }
 }
@@ -254,8 +261,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     const char *arg = argv[arg_i];
     if (!strcmp(arg, "-b"))
       writer_opts.with_bom = 1;
-    //    else if (!strcmp(arg, "--prepend-filename")_)
-    //      data.prepend_filename
+    else if (!strcmp(arg, "--prepend-filename"))
+      data.prepend_filename = 1;
     else if (!strcmp(arg, "--unique"))
       data.unique_column_names = 1;
     else if (!strcmp(arg, "-o")) {
@@ -268,10 +275,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           fprintf(stderr, "Unable to open file for writing: %s\n", argv[arg_i]);
         }
       }
-    } else if (*arg == '-') {
+    } else if (zsv_arg_is_option(arg)) {
       fprintf(stderr, "Unrecognized option: %s\n", arg);
       data.err = 1;
     } else {
+      /* bare '-' is not an option; stack re-reads inputs (rewind) so stdin is
+         unsupported -- fall through and let fopen report it as an unopenable file */
       FILE *f = fopen(arg, "rb");
       if (!f) {
         fprintf(stderr, "Could not open file for reading: %s\n", arg);
@@ -356,9 +365,17 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   }
 
   // print headers
+  char new_row = 1;
+#define ZSV_STACK_PREPEND_FILENAME_HEADER "Filename"
+  if (data.prepend_filename && data.first_colname) {
+    zsv_writer_cell(data.csv_writer, new_row, (const unsigned char *)ZSV_STACK_PREPEND_FILENAME_HEADER,
+                    strlen(ZSV_STACK_PREPEND_FILENAME_HEADER), 1);
+    new_row = 0;
+  }
   for (struct zsv_stack_colname *e = data.first_colname; !data.err && e; e = e->next) {
     const unsigned char *name = e->orig_name ? e->orig_name : e->name ? e->name : (const unsigned char *)"";
-    zsv_writer_cell(data.csv_writer, e == data.first_colname, name, strlen((const char *)name), 1);
+    zsv_writer_cell(data.csv_writer, new_row, name, strlen((const char *)name), 1);
+    new_row = 0;
   }
 
   // process data
@@ -384,10 +401,23 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     }
   }
   err = data.err;
-  zsv_stack_cleanup(&data);
+  // a writer error against stdout is reported once, by the seam in cli.c;
+  // escalate here only for -o output, which nothing else covers. Comparing to
+  // _error (not != _ok) skips the missing-handle case, already counted in err
+  char to_stdout = !writer_opts.stream || writer_opts.stream == stdout;
+  if (zsv_stack_cleanup(&data) == zsv_writer_status_error && !to_stdout && !err) {
+    fprintf(stderr, "Error writing output\n");
+    err = 1;
+  }
 
-  if (writer_opts.stream && writer_opts.stream != stdout)
-    fclose(writer_opts.stream);
+  if (writer_opts.stream && writer_opts.stream != stdout) {
+    // catches what only surfaces at close, e.g. the last buffered block
+    // hitting a full disk
+    if (fclose(writer_opts.stream) && !err) {
+      fprintf(stderr, "Error writing output\n");
+      err = 1;
+    }
+  }
 
   return err;
 }

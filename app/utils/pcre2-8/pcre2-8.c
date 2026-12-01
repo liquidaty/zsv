@@ -1,8 +1,16 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "pcre2-8.h"
+
+// Latch so a per-cell match error is reported once per process, not once per cell.
+// Both callers can match from more than one thread (sheet's filter worker, and
+// select's parallel workers), so this is formally a data race. It is left unsynchronized
+// deliberately: the only observable effect is a duplicated stderr line, and an aligned
+// int cannot tear on any supported target. Made atomic only if that stops being true.
+static int zsv_pcre2_8_match_error_reported = 0;
 
 /**
  * @brief Defines the internal structure of the handle.
@@ -10,108 +18,114 @@
  */
 struct zsv_pcre2_handle {
   pcre2_code *re;
+  pcre2_match_data *cached_match_data;
 };
 
 /**
- * @brief Implementation of zsv_pcre2_8_new.
+ * @brief Report a failure to errbuf if given, else to stderr.
  */
-regex_handle_t *zsv_pcre2_8_new(const char *pattern, uint32_t options) {
-  // Allocate memory for the handle struct
-  regex_handle_t *handle = malloc(sizeof(regex_handle_t));
+static void zsv_pcre2_8_report(char *errbuf, size_t errbuflen, const char *fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  if (errbuf && errbuflen)
+    vsnprintf(errbuf, errbuflen, fmt, args); // always null-terminates
+  else {
+    // stderr, not stdout: for `zsv select` stdout is the CSV output stream
+    vfprintf(stderr, fmt, args);
+    fputc('\n', stderr);
+  }
+  va_end(args);
+}
+
+/**
+ * @brief Implementation of zsv_pcre2_8_new_ex.
+ */
+regex_handle_t *zsv_pcre2_8_new_ex(const char *pattern, uint32_t flags, char *errbuf, size_t errbuflen) {
+  if (errbuf && errbuflen)
+    *errbuf = '\0';
+
+  regex_handle_t *handle = calloc(1, sizeof(regex_handle_t));
   if (handle == NULL) {
-    printf("Error: Failed to allocate memory for handle.\n");
+    zsv_pcre2_8_report(errbuf, errbuflen, "Out of memory compiling regular expression");
     return NULL;
   }
-  handle->re = NULL;
 
   int error_number;
   PCRE2_SIZE error_offset;
 
-  // Force UTF-8 and Multiline support
-  uint32_t compile_options = options | PCRE2_UTF | PCRE2_MULTILINE;
+  // utf-8 and multiline support
+  uint32_t compile_options = PCRE2_UTF | PCRE2_MULTILINE;
+  if (flags & ZSV_PCRE2_8_CASELESS)
+    compile_options |= PCRE2_CASELESS;
 
-  // --- Start Fix ---
-
-  // 1. Create a COMPILE context
   pcre2_compile_context *compile_context = pcre2_compile_context_create_8(NULL);
   if (compile_context == NULL) {
-    printf("Error: Failed to create compile context.\n");
+    zsv_pcre2_8_report(errbuf, errbuflen, "Error: Failed to create compile context.");
     free(handle);
     return NULL;
   }
 
-  // 2. Set the newline convention to '\0' (NUL) on the COMPILE context
+  // set newline convention to '\0'
   pcre2_set_newline_8(compile_context, PCRE2_NEWLINE_NUL);
 
-  // 3. Compile the pattern, passing the compile context
   handle->re = pcre2_compile_8((PCRE2_SPTR)pattern,   // the pattern
                                PCRE2_ZERO_TERMINATED, // pattern is zero-terminated
-                               compile_options,       // user options + UTF + MULTILINE
+                               compile_options,       // caller flags + UTF + MULTILINE
                                &error_number,         // for error number
                                &error_offset,         // for error offset
                                compile_context        // use our configured compile context
   );
 
-  // 4. Free the compile context (it's no longer needed)
+  // free the compile context (no longer needed)
   pcre2_compile_context_free_8(compile_context);
-
-  // --- End Fix ---
 
   if (handle->re == NULL) {
     PCRE2_UCHAR buffer[256];
     pcre2_get_error_message_8(error_number, buffer, sizeof(buffer));
-    printf("PCRE2 compilation failed for pattern \"%s\" at offset %d: %s\n", pattern, (int)error_offset, buffer);
+    // diagnostic first and the pattern last and bounded: errbuf is 256 bytes and a
+    // pattern can be longer than that, which would truncate away the actual reason
+    zsv_pcre2_8_report(errbuf, errbuflen, "Invalid regular expression at offset %zu: %s (in \"%.60s\")",
+                       (size_t)error_offset, buffer, pattern ? pattern : "");
     free(handle);
     return NULL;
   }
 
-  // We no longer need to create or store a match context.
+  // pcre2_match() requires match data; without it every match would fail
+  handle->cached_match_data = pcre2_match_data_create_from_pattern_8(handle->re, NULL);
+  if (handle->cached_match_data == NULL) {
+    zsv_pcre2_8_report(errbuf, errbuflen, "Out of memory compiling regular expression");
+    pcre2_code_free_8(handle->re);
+    free(handle);
+    return NULL;
+  }
+
   return handle;
+}
+
+/**
+ * @brief Implementation of zsv_pcre2_8_new.
+ */
+regex_handle_t *zsv_pcre2_8_new(const char *pattern) {
+  return zsv_pcre2_8_new_ex(pattern, 0, NULL, 0);
 }
 
 /**
  * @brief Implementation of zsv_pcre2_8_match.
  */
-int zsv_pcre2_8_match(regex_handle_t *handle, const unsigned char *subject, size_t subject_length) {
-  // Removed check for handle->match_context
-  if (handle == NULL || handle->re == NULL || subject == NULL) {
-    return 0; // Invalid input
+int zsv_pcre2_8_match(regex_handle_t *handle, const unsigned char *subject, size_t len) {
+  int rc = pcre2_match_8(handle->re, (PCRE2_SPTR)subject, len, 0, 0, handle->cached_match_data, NULL);
+  if (rc >= 0) // matched
+    return 1;
+  // Any other error (invalid UTF-8 in the subject, match/depth limit) is reported to
+  // the caller as "no match": there is nothing it could do differently. This runs once
+  // per cell, so it is latched -- reporting every occurrence would bury a curses UI
+  // under thousands of lines on a single non-UTF-8 file, while reporting none would
+  // leave `zsv select --regex-search` silently returning zero matches with no signal.
+  if (rc != PCRE2_ERROR_NOMATCH && !zsv_pcre2_8_match_error_reported) {
+    zsv_pcre2_8_match_error_reported = 1;
+    fprintf(stderr, "zsv_pcre2_8_match: match error %i (further occurrences suppressed)\n", rc);
   }
-
-  pcre2_match_data *match_data;
-  int rc;
-  int result = 0;
-
-  // 1. Create a match data block
-  match_data = pcre2_match_data_create_from_pattern_8(handle->re, NULL);
-  if (match_data == NULL) {
-    printf("Error: Failed to create match data block.\n");
-    return 0;
-  }
-
-  // 2. Run the match. Pass NULL for the match context.
-  // The newline behavior is now compiled into handle->re.
-  rc = pcre2_match_8(handle->re,          // the compiled pattern
-                     (PCRE2_SPTR)subject, // the subject string
-                     subject_length,      // the length of the subject
-                     0,                   // start at offset 0
-                     0,                   // default options
-                     match_data,          // block for storing match data
-                     NULL                 // use default match context
-  );
-
-  // 3. Check result
-  if (rc >= 0) {
-    result = 1; // Match found
-  } else if (rc != PCRE2_ERROR_NOMATCH) {
-    // An error occurred (other than no match)
-    printf("Matching error %d\n", rc);
-  }
-  // If rc == PCRE2_ERROR_NOMATCH, result remains 0 (no match)
-
-  // 4. Free match data
-  pcre2_match_data_free_8(match_data);
-  return result;
+  return 0;
 }
 
 /**
@@ -182,11 +196,11 @@ int zsv_pcre2_8_has_anchors(const char *pattern) {
  * @brief Implementation of zsv_pcre2_8_delete.
  */
 void zsv_pcre2_8_delete(regex_handle_t *handle) {
-  if (handle != NULL) {
-    if (handle->re != NULL) {
+  if (handle) {
+    if (handle->cached_match_data)
+      pcre2_match_data_free_8(handle->cached_match_data);
+    if (handle->re)
       pcre2_code_free_8(handle->re);
-    }
-    // Removed free for handle->match_context
     free(handle);
   }
 }

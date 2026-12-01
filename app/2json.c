@@ -8,6 +8,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <jsonwriter.h>
+#ifndef ZSV_NO_TOON
+#include <json2toon.h>
+#endif
 #include <sqlite3.h>
 
 #define ZSV_COMMAND 2json
@@ -49,7 +52,9 @@ struct zsv_2json_data {
   unsigned char err : 1;
   unsigned char from_db : 1;
   unsigned char compact : 1;
-  unsigned char _ : 1;
+#ifndef ZSV_NO_TOON
+  unsigned char from_toon : 1; // --from-toon: input is TOON, convert to JSON
+#endif
 };
 
 static void zsv_2json_cleanup(struct zsv_2json_data *data) {
@@ -231,15 +236,18 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   data.headers_next = &data.headers;
 
   const char *usage[] = {
-    APPNAME ": streaming CSV to JSON converter, or SQLite3 DB to JSON converter",
+    ZSV_USAGE_PROG " " APPNAME ": streaming CSV to JSON converter, or SQLite3 DB to JSON converter",
     "",
-    "Usage: " APPNAME " [options] [file.csv]",
+    "Usage: " ZSV_USAGE_PROG " " APPNAME " [options] [file.csv]",
     "",
     "Options:",
     "  -h,--help                     : show usage",
     "  -o,--output <filename>        : filename to write output to",
     "  --compact                     : output compact JSON",
     "  --from-db                     : input is sqlite3 database",
+#ifndef ZSV_NO_TOON
+    "  --from-toon                   : input is TOON; convert TOON to JSON",
+#endif
     "  --db-table <table_name>       : name of table in input database to convert",
     "  --object                      : output as array of objects",
     "  --no-empty                    : omit empty properties (only with --object)",
@@ -257,8 +265,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
   for (int i = 1; !err && !done && i < argc; i++) {
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-      for (int j = 0; usage[j]; j++)
-        fprintf(stdout, "%s\n", usage[j]);
+      zsv_print_usage(usage);
       done = 1;
     } else if (!strcmp(argv[i], "-o") || !strcmp(argv[i], "--output")) {
       if (++i >= argc)
@@ -300,6 +307,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         input_path = argv[i];
         data.from_db = 1;
       }
+#ifndef ZSV_NO_TOON
+    } else if (!strcmp(argv[i], "--from-toon")) {
+      data.from_toon = 1;
+#endif
     } else if (!strcmp(argv[i], "--database") || !strcmp(argv[i], "--object")) {
       if (data.schema)
         fprintf(stderr, "Output schema specified more than once\n"), err = zsv_status_error;
@@ -311,9 +322,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.no_header = 1;
     else if (!strcmp(argv[i], "--compact"))
       data.compact = 1;
+    else if (zsv_arg_is_option(argv[i]))
+      err = zsv_err_unrecognized_option(argv[i]);
     else {
       if (opts.stream)
         fprintf(stderr, "Input file specified more than once\n"), err = zsv_status_error;
+      else if (!strcmp(argv[i], "-"))
+        ; /* bare '-' is the stdin sentinel; leave opts.stream unset (stdin default) */
       else if (!(opts.stream = fopen(argv[i], "rb")))
         fprintf(stderr, "Unable to open for reading: %s\n", argv[i]), err = zsv_status_error;
       else
@@ -322,7 +337,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   }
 
   if (!(err || done)) {
-    if (data.indexes.count && data.schema != ZSV_JSON_SCHEMA_DATABASE)
+#ifndef ZSV_NO_TOON
+    if (data.from_toon && (data.from_db || data.schema || data.no_header || data.no_empty || data.indexes.count))
+      fprintf(stderr, "--from-toon cannot be combined with --from-db or CSV/schema options\n"), err = zsv_status_error;
+    else
+#endif
+      if (data.indexes.count && data.schema != ZSV_JSON_SCHEMA_DATABASE)
       fprintf(stderr, "--index/--unique-index can only be used with --database\n"), err = zsv_status_error;
     else if (data.no_header && data.schema)
       fprintf(stderr, "--no-header cannot be used together with --object or --database\n"), err = zsv_status_error;
@@ -344,7 +364,16 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   if (!(err || done)) {
     if (!out)
       out = stdout;
-    if (!(data.jsw = jsonwriter_new(out)))
+#ifndef ZSV_NO_TOON
+    if (data.from_toon) {
+      size_t off = 0;
+      int rc = toon2json_convert_file(opts.stream, out, NULL, &off);
+      if (rc != JSON2TOON_OK)
+        fprintf(stderr, "%s: TOON to JSON conversion failed at byte %zu: %s\n", APPNAME, off, toon2json_strerror(rc)),
+          err = zsv_status_error;
+    } else
+#endif
+      if (!(data.jsw = jsonwriter_new(out)))
       err = zsv_status_error;
     else {
       if (data.compact)
@@ -370,6 +399,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       }
     }
     jsonwriter_delete(data.jsw);
+  }
+
+  if (!err) {
+    if (data.compact && out == stdout)
+      fprintf(stdout, "\n");
   }
 
   zsv_2json_cleanup(&data);

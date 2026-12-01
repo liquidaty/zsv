@@ -1,9 +1,3 @@
-/* Copyright (C) 2022 Guarnerix Inc dba Liquidaty - All Rights Reserved
- * Unauthorized copying of this file, via any medium is strictly prohibited
- * Proprietary and confidential
- * Written by Matt Wong <matt@guarnerix.com>
- */
-
 /*
   for a given file, edits properties saved in ZSV_CACHE_DIR/<filepath>/props.json
 */
@@ -30,10 +24,10 @@
 #include <zsv/utils/string.h>
 
 const char *zsv_property_usage_msg[] = {
-  APPNAME ": view or save parsing options associated with a file",
+  ZSV_USAGE_PROG " " APPNAME ": view or save parsing options associated with a file",
   "          saved options will be applied by default when processing that file",
   "",
-  "Usage: " APPNAME " <filepath> [options]",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " <filepath> [options]",
   "       where filepath is the path to the input CSV file, or",
   "       when using --auto, input CSV file or - for stdin",
   "       when using --clean, directory to clean from (use '.' for current directory)",
@@ -71,8 +65,7 @@ const char *zsv_property_usage_msg[] = {
 };
 
 static int zsv_property_usage(FILE *target) {
-  for (size_t j = 0; zsv_property_usage_msg[j]; j++)
-    fprintf(target, "%s\n", zsv_property_usage_msg[j]);
+  zsv_fprint_usage(target, zsv_property_usage_msg);
   return target == stdout ? 0 : 1;
 }
 
@@ -442,7 +435,7 @@ static char print_properties(FILE *f, int64_t values[2], char keep[2], const cha
 
 static int merge_and_save_properties(const unsigned char *filepath, char save, char overwrite, int64_t d, int64_t R) {
   int err = 0;
-  unsigned char *props_fn = zsv_cache_filepath(filepath, zsv_cache_type_property, 0, 0);
+  char *props_fn = zsv_cache_filepath(filepath, zsv_cache_type_property, 0, 0);
   if (!props_fn)
     err = 1;
   else {
@@ -460,14 +453,14 @@ static int merge_and_save_properties(const unsigned char *filepath, char save, c
     }
 
     if (!err) {
-      unsigned char *props_fn_tmp = save ? zsv_cache_filepath(filepath, zsv_cache_type_property, 1, 1) : NULL;
+      char *props_fn_tmp = save ? zsv_cache_filepath(filepath, zsv_cache_type_property, 1, 1) : NULL;
       if (save && !props_fn_tmp)
         err = 1;
       else {
         // open a temp file, then write, then replace the orig file
-        FILE *f = props_fn_tmp ? fopen((char *)props_fn_tmp, "wb") : NULL;
+        FILE *f = props_fn_tmp ? fopen(props_fn_tmp, "wb") : NULL;
         if (props_fn_tmp && !f) {
-          perror((char *)props_fn_tmp);
+          perror(props_fn_tmp);
           err = 1;
         } else {
           int64_t final_values[2] = {d, R};
@@ -862,6 +855,8 @@ int ZSV_MAIN_NO_OPTIONS_FUNC(ZSV_COMMAND)(int m_argc, const char *m_argv[]) {
     opts.R = ZSV_PROP_ARG_NONE;
 
     const unsigned char *filepath = (const unsigned char *)m_argv[1];
+    if (zsv_arg_is_option(m_argv[1]))
+      return zsv_err_unrecognized_option(m_argv[1]);
     if (m_argc == 2)
       return show_all_properties(filepath);
 

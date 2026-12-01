@@ -1,0 +1,58 @@
+name: asan
+
+# AddressSanitizer test run.
+#
+# ASan roughly doubles build+test time, so -- unlike the normal `ci` workflow
+# -- this is opt-in: it runs ONLY when triggered manually (workflow_dispatch),
+# never on push/pull_request/release. It runs just `make test-asan` on linux
+# amd64; it does not build, package, or test any other platform.
+#
+# The `compiler` input selects which compiler(s) to run under ASan: gcc,
+# clang, or both. Only the requested leg(s) are scheduled -- the matrix is
+# generated from the input rather than filtered with per-step `if:`, so an
+# unselected compiler does not show up as an empty (misleadingly green) job.
+on:
+  workflow_dispatch:
+    inputs:
+      compiler:
+        description: 'Compiler(s) to run ASan tests with'
+        required: false
+        type: choice
+        default: '["gcc", "clang"]'
+        options:
+        - '["gcc"]'
+        - '["clang"]'
+        - '["gcc", "clang"]'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  asan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: ${{ fromJSON(inputs.compiler) }}
+
+    name: asan (${{ matrix.cc }})
+
+    steps:
+    - name: Install apt dependencies
+      uses: awalsh128/cache-apt-pkgs-action@v2
+      with:
+        packages: tmux
+
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Test (AddressSanitizer)
+      env:
+        CC: ${{ matrix.cc }}
+      run: make test-asan

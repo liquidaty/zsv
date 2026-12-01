@@ -1,0 +1,1 @@
+Error: -a/--add cannot be combined with --redline. All input columns are already emitted under --redline.

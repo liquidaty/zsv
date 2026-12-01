@@ -23,12 +23,14 @@ Optional configuration:
                           builtin=build from included source (pcre2-10.47)
                           otherwise, specify dir with lib/libpcre2-8 and include/pcre2-8.h
                           defaults to 'builtin' if not specified
+  --no-parallel           disable parallelization in the CLI 'select' command
 
 Installation directories:
   --prefix=PREFIX         main installation prefix [\$PREFIX or /usr/local]
   --exec-prefix=EPREFIX   installation prefix for bin, lib, include [PREFIX]
 
 Fine tuning of the installation directories:
+  --libdir=DIR            static and/or shared libraries [PREFIX/lib]
   --sharedir=DIR          share directories [PREFIX/share]
   --docdir=DIR            misc. documentation [PREFIX/share/doc]
   --mandir=DIR            man pages [PREFIX/share/man]
@@ -39,6 +41,9 @@ Optional features:
   --force-avx             force compile with (no CPU check) or without -mavx [auto]
   --force-sse2            force compile with (no CPU check) or without -msse2 [auto]
   --enable-sheet          compile with 'sheet' feature (requires ncurses) [yes]
+  --without-pdcurses      on Windows/MinGW, use ncurses instead of PDCurses;
+                          PDCurses is the default there and is bootstrapped into
+                          the build dir if not already installed
   --enable-shared         build/install zsv shared library
   --ncurses-dynamic       compile without NCURSES_STATIC
   --enable-lto            compile with LTO (works with some but not all platforms/compilers) [no]
@@ -46,6 +51,20 @@ Optional features:
   --enable-pie            build with position independent executables [auto]
   --enable-pic            build with position independent shared libraries [auto]
   --enable-termcap        build with ncurses / termcap (used by \`pretty\` to get console width) [auto]
+  --disable-stdin         disable stdin from CLI commands
+  --enable-simdutf        use simdutf for 'check --utf8'. Faster, but adds ~300k to binary
+  --disable-only-crlf     disable the --only-crlf parsing option
+  --disable-toon          build without any TOON features (no 2toon command,
+                          no compare --toon, no 2json --from-toon / 2toon --from-json)
+  --disable-tab-auto-recognize
+                          do not auto-select tab delimiter for .tab input files
+                          (.tsv is always recognized) [enabled]
+  --default-parser=fast|compat
+                          set the default parsing engine when --parser is
+                          not specified on the command line [compat]
+  --parallel-tempfile     use temp files + sendfile for parallel select
+                          output merge instead of in-memory buffers.
+                          May be faster on systems with fast local storage [no]
 
 Some influential environment variables:
   CC                      C compiler command [detected]
@@ -53,10 +72,12 @@ Some influential environment variables:
   MAKE                    gmake tool command [detected]
   AR                      archive command [detected]
   RANLIB                  ranlib archive indexer command [detected]
+  WINDRES                 Windows resource compiler, for mingw hosts [detected]
   CFLAGS                  C compiler flags [-Os -pipe ...]
   LDFLAGS                 Linker flags
 
   CROSS_COMPILING=no      Set to yes to disable auto-detect compilation flags
+  NO_THREADING=0          Set to 1 to disable threading
 
 Use these variables to override the choices made by configure.
 
@@ -81,6 +102,7 @@ trycc1 () { test -z "$CC" && cmdexists "$1" && ( "$1" --version | grep -i gcc ) 
 trycc2 () { test -z "$CC" && cmdexists "$1" && CC=$1 ; }
 tryar () { test -z "$AR" && cmdexists "$1" && AR=$1 ; }
 tryranlib () { test -z "$RANLIB" && cmdexists "$1" && RANLIB=$1 ; }
+trywindres () { test -z "$WINDRES" && cmdexists "$1" && WINDRES=$1 ; }
 tryawk () { test -z "$AWK" && "$1" 'function works () {return 0} BEGIN{exit works()}' && AWK=$1 ; }
 trymake() {
     if test -z "$MAKE" && cmdexists "$1" ; then
@@ -268,6 +290,10 @@ if [ "$CROSS_COMPILING" = "" ]; then
     CROSS_COMPILING=no
 fi
 
+if [ "$NO_THREADING" = "" ]; then
+    NO_THREADING="0"
+fi
+
 CFLAGS_AUTO=
 CFLAGS_TRY=
 LDFLAGS_AUTO=
@@ -326,10 +352,16 @@ FORCE_AVX2=auto
 FORCE_AVX=auto
 FORCE_SSE2=auto
 
+NO_STDIN=
+
 usepie=auto
 usepic=auto
 usetermcap=auto
 
+ZSV_NO_PARALLEL=
+ZSV_PARALLEL_TEMPFILE=
+ZSV_NO_TOON=
+ZSV_NO_TAB_AUTO_RECOGNIZE=
 NCURSES_DYNAMIC=
 for arg ; do
     case "$arg" in
@@ -347,12 +379,17 @@ for arg ; do
 
         --pcre2-8-prefix=*) PCRE2_8_PREFIX=${arg#*=} ;;
         PCRE2_8_PREFIX=*) PCRE2_8_PREFIX=${arg#*=} ;;
-        
+
         --prefix=*) ;; # already handled
         --exec-prefix=*) ;; # already handled EXEC_PREFIX=${arg#*=} ;;
+        --libdir=*) LIBDIR=${arg#*=} ;;
         --docdir=*) DOCDIR=${arg#*=} ;;
         --mandir=*) MANDIR=${arg#*=} ;;
         --minimal|--minimal=yes) MINIMAL=yes;;
+
+        --no-parallel) ZSV_NO_PARALLEL=1;;
+        --parallel-tempfile|--parallel-tempfile=yes) ZSV_PARALLEL_TEMPFILE=1;;
+        --parallel-tempfile=no) ZSV_PARALLEL_TEMPFILE=;;
 
         --try-avx512|--try-avx512=yes) TRY_AVX512=yes;;
         --try-avx512=no) TRY_AVX512=no;;
@@ -366,11 +403,30 @@ for arg ; do
         --force-sse2|--force-sse2=yes) FORCE_SSE2=yes;;
         --force-sse2=no) FORCE_SSE2=no;;
 
+        --default-parser=fast) DEFAULT_PARSER_FAST=1;;
+        --default-parser=compat) DEFAULT_PARSER_FAST=;;
+
         --ncurses-dynamic) NCURSES_DYNAMIC=1;;
 
         --enable-sheet|--enable-sheet=yes) TRY_SHEET=yes;;
         --enable-sheet=auto) TRY_SHEET=auto;;
         --disable-sheet|--enable-sheet=no) TRY_SHEET=no;;
+        --with-pdcurses|--with-pdcurses=yes) USE_PDCURSES=yes;;
+        --without-pdcurses|--with-pdcurses=no) USE_PDCURSES=no;;
+
+        --enable-simdutf|--enable-simdutf=yes) USE_SIMDUTF=1;;
+        --enable-simdutf=auto) USE_SIMDUTF=0;;
+        --disable-simdutf|--enable-simdutf=no) USE_SIMDUTF=0;;
+
+        --enable-only-crlf|--enable-only-crlf=yes) ZSV_NO_ONLY_CRLF=0;;
+        --enable-only-crlf=auto) ZSV_NO_ONLY_CRLF=0;;
+        --disable-only-crlf|--enable-only-crlf=no) ZSV_NO_ONLY_CRLF=1;;
+
+        --enable-toon|--enable-toon=yes) ZSV_NO_TOON=0;;
+        --disable-toon|--enable-toon=no) ZSV_NO_TOON=1;;
+
+        --enable-tab-auto-recognize|--enable-tab-auto-recognize=yes) ZSV_NO_TAB_AUTO_RECOGNIZE=0;;
+        --disable-tab-auto-recognize|--enable-tab-auto-recognize=no) ZSV_NO_TAB_AUTO_RECOGNIZE=1;;
 
         --enable-shared|--enable-shared=yes) BUILD_SHAREDLIB=1;;
         --disable-shared|--enable-shared=no) BUILD_SHAREDLIB=0;;
@@ -390,6 +446,8 @@ for arg ; do
         --enable-termcap|--enable-termcap=yes) usetermcap=yes ;;
         --enable-termcap=auto) usetermcap=auto ;;
         --disable-termcap|--enable-termcap=no) usetermcap=no ;;
+
+        --disable-stdin|--enable-stdin=no) NO_STDIN=1 ;;
 
         --enable-pic=auto) usepic=auto ;;
         --disable-pic|--enable-pic=no) usepic=no ;;
@@ -448,8 +506,8 @@ test -n "$MAKE" || fail "$0: cannot find a MAKE tool"
 # Find a C compiler to use
 #
 printf "checking for C compiler... "
-for c in cc gcc gcc-14 gcc-13 gcc-12 gcc-11 gcc-10 gcc-9 gcc-8 gcc-7 clang; do trycc1 "$c"; done
-for c in cc gcc gcc-14 gcc-13 gcc-12 gcc-11 gcc-10 gcc-9 gcc-8 gcc-7 clang; do trycc2 "$c"; done
+for c in cc gcc gcc-15 gcc-14 gcc-13 gcc-12 gcc-11 gcc-10 gcc-9 gcc-8 gcc-7 clang; do trycc1 "$c"; done
+for c in cc gcc gcc-15 gcc-14 gcc-13 gcc-12 gcc-11 gcc-10 gcc-9 gcc-8 gcc-7 clang; do trycc2 "$c"; done
 printf "%s\n" "$CC"
 test -n "$CC" || fail "$0: cannot find a C compiler"
 
@@ -526,6 +584,7 @@ case "$host" in
     *-*netbsd*) CFLAGS_STD="$CFLAGS_STD -D_NETBSD_SOURCE" ;;
     *-*bsd*) CFLAGS_STD="$CFLAGS_STD -D_BSD_SOURCE" ;;
     *-*darwin*) CFLAGS_STD="$CFLAGS_STD -D_DARWIN_C_SOURCE" ;;
+    riscv*|*-riscv*) ARCH=none ;;
     *-*mingw32|*-*msys*|*-windows-gnu)
     CFLAGS_STD="$CFLAGS_STD -D__USE_MINGW_ANSI_STDIO"
     MINGW=1
@@ -534,6 +593,26 @@ case "$host" in
     usepic=no
     ;;
 esac
+
+# config.mk's MINGW tells the Makefiles to build for Windows (.exe, Win32 code). An
+# MSYS-runtime host shares the settings above but runs POSIX code, so it gets 0
+case "$host" in
+    *-*msys*) MINGW_TARGET=0 ;;
+    *) MINGW_TARGET=$MINGW ;;
+esac
+
+#
+# Find windres, which compiles the application manifest every Windows executable
+# links (app/win/utf8-manifest.rc). A prefixed one (from the host triple, or from
+# CC as in x86_64-w64-mingw32-clang) targets the right machine; a bare windres
+# may default to another
+#
+if test "$MINGW_TARGET" = "1" ; then
+    printf "checking for windres... "
+    for w in "$host-windres" "${CC%-*}-windres" windres; do trywindres "$w"; done
+    printf "%s\n" "$WINDRES"
+    test -n "$WINDRES" || fail "$0: cannot find windres"
+fi
 
 if test "$usepie" = "auto" ; then
     usepie=yes
@@ -551,32 +630,122 @@ tryflag CFLAGS_VECTORIZE_ALL -fopt-info-vec-all
 tryflag CFLAGS_OPENMP -fopenmp
 
 if [ "$TRY_SHEET" != "no" ]; then
-    if tryldflag LDFLAGS_NCURSESW -lncursesw -L"$PREFIX"/lib ; then
-        LDFLAGS_NCURSES=-lncursesw
+    # Curses backend selection. Exactly one library is chosen so that the
+    # HAVE_* macro (which selects the include in app/sheet/curses.h), the
+    # linked library, and NCLIB always agree. Defining more than one HAVE_*
+    # while linking only one library is what produced the "undefined reference
+    # to set_escdelay" link failure: the ncurses header declared the function
+    # but only PDCurses (which lacks it) was linked.
+    #
+    # On Windows/MinGW we prefer PDCurses (native Win32 console, no terminfo
+    # dependency); opt out with --without-pdcurses. Elsewhere we use
+    # ncursesw/ncurses. When PDCurses is preferred but not already installed
+    # (its header AND library), PDCURSES_BUILTIN is set and the Makefile
+    # bootstraps a private copy into the build directory from the vendored
+    # app/external/PDCurses tarball (see app/Makefile and app/external/build.mk).
+    case "$CONFIGURE_HOST" in
+        *mingw*) pdcurses_default=yes ;;
+        *)       pdcurses_default=no ;;
+    esac
+    [ -z "$USE_PDCURSES" ] && USE_PDCURSES=$pdcurses_default
+
+    NCLIB=
+    PDCURSES_BUILTIN=0
+    if [ "$USE_PDCURSES" = "yes" ] ; then
+        NCLIB=pdcurses
+        if [ "$NCURSES_DYNAMIC" = "" ] ; then
+            CFLAGS_NCURSES="-DHAVE_PDCURSES -DPDCURSES_STATIC"
+        else
+            CFLAGS_NCURSES="-DHAVE_PDCURSES"
+        fi
+        # Probe for an already-usable PDCurses: its header must compile AND the
+        # library must link. A link-only probe is not enough -- e.g. a prefix
+        # may ship libpdcurses.a without the top-level curses.h.
+        printf "checking for an installed PDCurses (curses.h + -lpdcurses)... "
+        cat > "$tmpc" <<EOF
+#include <curses.h>
+int main(void) { initscr(); endwin(); return 0; }
+EOF
+        # shellcheck disable=SC2086
+        if $CC $CPPFLAGS $CFLAGS_TRY $LDFLAGS "$tmpc" -lpdcurses -o "$tmpo" >/dev/null 2>&1 ; then
+            printf "yes\n"
+            LDFLAGS_NCURSES=-lpdcurses
+        else
+            printf "no; the build will bootstrap a private copy\n"
+            PDCURSES_BUILTIN=1
+            # Link flags for the builtin copy are supplied by the Makefile.
+            LDFLAGS_NCURSES=
+        fi
+    elif tryldflag LDFLAGS_NCURSESW -lncursesw -L"$PREFIX"/lib ; then
         NCLIB=ncursesw
+        LDFLAGS_NCURSES=-lncursesw
         if [ "$NCURSES_DYNAMIC" = "" ] ; then
             CFLAGS_NCURSES="-DHAVE_NCURSESW -DNCURSES_STATIC"
         else
             CFLAGS_NCURSES="-DHAVE_NCURSESW"
         fi
-    fi
-    if tryldflag LDFLAGS_NCURSES -lncurses -L"$PREFIX"/lib ; then
+    elif tryldflag LDFLAGS_NCURSES_PROBE -lncurses -L"$PREFIX"/lib ; then
         NCLIB=ncurses
+        LDFLAGS_NCURSES=-lncurses
         if [ "$NCURSES_DYNAMIC" = "" ] ; then
-            CFLAGS_NCURSES="$CFLAGS_NCURSES -DHAVE_NCURSES -DNCURSES_STATIC"
+            CFLAGS_NCURSES="-DHAVE_NCURSES -DNCURSES_STATIC"
         else
-            CFLAGS_NCURSES="$CFLAGS_NCURSES -DHAVE_NCURSES"
+            CFLAGS_NCURSES="-DHAVE_NCURSES"
         fi
     fi
-    ZSVSHEET_BUILD=1
 
-    if [ "$TRY_SHEET" = "yes" ] ; then
-        echo "Error: could not find either ncurses or ncursesw library; cannot build 'sheet' feature"
-        exit 1
-    fi
-    if [ "$LDFLAGS_NCURSES" = "" ] ; then
-        echo "WARNING: could not find either ncurses or ncursesw library; cannot build 'sheet' feature"
+    # 'sheet' renders multibyte (UTF-8) cells via the wide-character curses API
+    # (addnwstr/mvaddnwstr). A narrow curses library declares no such symbols, so
+    # a selected library is necessary but not sufficient: verify the chosen
+    # library actually links a wide-char call before enabling the feature.
+    # PDCurses is built/linked with PDC_WIDE (see app/sheet/curses.h), so it is
+    # treated as wide-capable without a probe; for the builtin PDCurses path the
+    # library does not exist yet (the Makefile bootstraps it), so a probe would
+    # spuriously fail. The ncurses/ncursesw probe compiles AND links (never runs
+    # the binary), so it is valid when cross-compiling.
+    HAVE_WIDE_CURSES=0
+    case "$NCLIB" in
+        pdcurses)
+            HAVE_WIDE_CURSES=1
+            ;;
+        ncursesw|ncurses)
+            printf "checking whether %s provides wide-character curses (addnwstr)... " "$NCLIB"
+            rm -f "$tmpc"
+            cat > "$tmpc" <<EOF
+#define _GNU_SOURCE
+#define _XOPEN_SOURCE_EXTENDED
+#include <wchar.h>
+#include "sheet/curses.h"
+int main(void) { wchar_t w[1] = {0}; addnwstr(w, 0); return 0; }
+EOF
+            # shellcheck disable=SC2086
+            if $CC $CPPFLAGS $CFLAGS_NCURSES -Iapp "$tmpc" $LDFLAGS $LDFLAGS_NCURSES -o "$tmpo" >/dev/null 2>&1 ; then
+                HAVE_WIDE_CURSES=1
+                printf "yes\n"
+            else
+                printf "no\n"
+            fi
+            ;;
+    esac
+
+    ZSVSHEET_BUILD=1
+    # A selected library (NCLIB) is what makes sheet buildable. For the builtin
+    # PDCurses path LDFLAGS_NCURSES is intentionally empty (filled in by the
+    # Makefile), so we must not gate on it here.
+    if [ "$NCLIB" = "" ] ; then
         ZSVSHEET_BUILD=0
+        echo "WARNING: could not find a curses library; cannot build 'sheet' feature"
+        if [ "$TRY_SHEET" = "yes" ] ; then
+            echo "Error: --enable-sheet requested but no curses library is available"
+            exit 1
+        fi
+    elif [ "$HAVE_WIDE_CURSES" != "1" ] ; then
+        ZSVSHEET_BUILD=0
+        echo "WARNING: curses library '$NCLIB' lacks wide-character support (addnwstr); cannot build 'sheet' feature. Install a wide-character curses (e.g. ncursesw) to enable it."
+        if [ "$TRY_SHEET" = "yes" ] ; then
+            echo "Error: --enable-sheet requested but the available curses library lacks wide-character support (addnwstr)"
+            exit 1
+        fi
     fi
 fi
 
@@ -642,6 +811,27 @@ elif [ "$FORCE_SSE2" = "auto" ] && [ "$CROSS_COMPILING" = "no" ] ; then
                CFLAGS_SSE="$CFLAGS_SSE -msimd128 -experimental-wasm-simd"
             fi
         fi
+    fi
+fi
+
+# Detect aarch64 NEON support (enables fast branchless parser engine)
+HAVE_NEON=
+if [ "$CROSS_COMPILING" = "no" ] ; then
+    rm -f "$tmpc"
+    printf "checking for aarch64 NEON support... "
+    cat > "$tmpc" <<EOF
+#if defined(__aarch64__)
+#include <arm_neon.h>
+int main() { uint8x16_t v = vdupq_n_u8(0); (void)v; return 0; }
+#else
+#error "not aarch64"
+#endif
+EOF
+    if $CC $CFLAGS -o "$tmpe" "$tmpc" >/dev/null 2>&1 ; then
+        echo "yes"
+        HAVE_NEON=1
+    else
+        echo "no"
     fi
 fi
 
@@ -729,7 +919,12 @@ if [ "$usetermcap" = "yes" ] || [ "$usetermcap" = "auto" ] ; then
             fi
 fi
 
-if [ "$JQ_PREFIX" = "" ] && [ "$PREFIX" != "" ] && [ -f "$PREFIX/include/jq.h" ] ; then
+# Auto-adopt the install PREFIX's jq only for a native build. When
+# cross-compiling we cannot validate the host prefix's libjq (and the -ljq probe
+# below is itself gated on CROSS_COMPILING=no, so the library would never get
+# onto the link line). Leaving JQ_PREFIX empty routes the cross build to the
+# vendored libjq, which app/Makefile cross-compiles via --host=$CONFIGURE_HOST.
+if [ "$JQ_PREFIX" = "" ] && [ "$PREFIX" != "" ] && [ -f "$PREFIX/include/jq.h" ] && [ "$CROSS_COMPILING" = "no" ] ; then
     JQ_PREFIX="$PREFIX"
 fi
 
@@ -738,17 +933,17 @@ if [ "$JQ_PREFIX" != "" ] && [ "$CROSS_COMPILING" = "no" ] ; then
     if ! tryldflag LDFLAGS_JQ -ljq -L"$JQ_PREFIX"/lib ; then
         echo "Error: Failed to compile with -ljq and -L$JQ_PREFIX/lib"
         exit 1
-    elif [ "$JQ_PREFIX" != "$PREFIX" ]; then
+    else # elif [ "$JQ_PREFIX" != "$PREFIX" ]; then
         LDFLAGS_JQ="$LDFLAGS_JQ -L$JQ_PREFIX/lib"
     fi
 fi
 
 tryldflag LDFLAGS_JQ -lm
 tryldflag LDFLAGS_JQ -lshlwapi
-if [ "$MINGW" = "1" ]; then
-    tryldflag LDFLAGS_TMP -pthread && STATIC_LIBS="$STATIC_LIBS -pthread"
-else
-    if [ "$NO_THREADING" != "1" ]; then
+if [ "$NO_THREADING" != "1" ]; then
+    if [ "$MINGW" = "1" ]; then
+        tryldflag LDFLAGS_TMP -pthread && STATIC_LIBS="$STATIC_LIBS -pthread"
+    else
         tryldflag LDFLAGS_JQ -pthread
     fi
 fi
@@ -778,6 +973,7 @@ else
 fi
 
 tryccfn CFLAGS_AUTO "arc4random_uniform" "stdlib.h" || tryccfn CFLAGS_AUTO "rand_s" "stdlib.h" "" "#define _CRT_RAND_S"
+tryccfn CFLAGS_AUTO "getentropy" "unistd.h"
 tryccfn1 CFLAGS_AUTO "__builtin_expect" "0,0"
 tryccfn1 CFLAGS_AUTO "__builtin_expect_with_probability" "0,0,0.5"
 
@@ -794,12 +990,18 @@ if test "$MINIMAL" = "no" ; then
     ZSV_EXTRAS=1
 fi
 
+if [ "$NO_THREADING" = "1" ]; then
+    ZSV_NO_PARALLEL=1
+fi
+
 printf "creating %s... " "$CONFIGFILE"
 
 cmdline=$(quote "$0")
 for i ; do cmdline="$cmdline $(quote "$i")" ; done
 
 exec 3>&1 1> "$CONFIGFILE"
+
+[ -z "$LIBDIR" ] && LIBDIR=$EXEC_PREFIX/lib
 
 cat << EOF
 # This version of $CONFIGFILE was generated by:
@@ -808,7 +1010,7 @@ cat << EOF
 PREFIX = $PREFIX
 EXEC_PREFIX = $EXEC_PREFIX
 BINDIR = $EXEC_PREFIX/bin
-LIBDIR = $EXEC_PREFIX/lib
+LIBDIR = $LIBDIR
 INCLUDEDIR = $EXEC_PREFIX/include
 
 DOCPREFIX = $DOCDIR
@@ -817,8 +1019,10 @@ CC = $CC
 AWK = $AWK
 MAKE = $MAKE
 
+MINGW = $MINGW_TARGET
 AR = $AR
 RANLIB = $RANLIB
+WINDRES = $WINDRES
 CFLAGS = $CFLAGS
 LDFLAGS = $LDFLAGS
 CFLAGS_STD = $CFLAGS_STD
@@ -828,6 +1032,8 @@ LDFLAGS_OPT = $LDFLAGS_OPT
 LDFLAGS_TERMCAP = $LDFLAGS_TERMCAP
 JQ_PREFIX = $JQ_PREFIX
 LDFLAGS_JQ = $LDFLAGS_JQ
+
+CONFIGURE_HOST = $host
 
 HAVE_PCRE2_8 = $HAVE_PCRE2_8
 PCRE2_8_PREFIX = $PCRE2_8_PREFIX
@@ -842,6 +1048,10 @@ HAVE_AVX512 = $HAVE_AVX512
 CFLAGS_AVX_512 = $CFLAGS_AVX_512
 CFLAGS_AVX = $CFLAGS_AVX
 CFLAGS_SSE = $CFLAGS_SSE
+
+HAVE_NEON = $HAVE_NEON
+
+DEFAULT_PARSER_FAST = $DEFAULT_PARSER_FAST
 
 CFLAGS_DEBUG = -U_FORTIFY_SOURCE -UNDEBUG -O0 -g -Wall -Wextra -Wno-missing-field-initializers -Wunused # -g3 -ggdb
 LDFLAGS_DEBUG = -U_FORTIFY_SOURCE -UNDEBUG -O0 -g # -g3 -ggdb
@@ -859,12 +1069,27 @@ CFLAGS_OPENMP = $CFLAGS_OPENMP
 
 LDFLAGS_NCURSES = $LDFLAGS_NCURSES
 CFLAGS_NCURSES = $CFLAGS_NCURSES
+PDCURSES_BUILTIN = $PDCURSES_BUILTIN
 
 ZSV_EXTRAS = $ZSV_EXTRAS
 
 BUILD_SHAREDLIB = $BUILD_SHAREDLIB
 
 ZSVSHEET_BUILD = $ZSVSHEET_BUILD
+
+NO_THREADING = $NO_THREADING
+ZSV_NO_PARALLEL = $ZSV_NO_PARALLEL
+ZSV_PARALLEL_TEMPFILE = $ZSV_PARALLEL_TEMPFILE
+
+NO_STDIN = $NO_STDIN
+
+USE_SIMDUTF = $USE_SIMDUTF
+
+ZSV_NO_ONLY_CRLF = $ZSV_NO_ONLY_CRLF
+
+ZSV_NO_TOON = $ZSV_NO_TOON
+
+ZSV_NO_TAB_AUTO_RECOGNIZE = $ZSV_NO_TAB_AUTO_RECOGNIZE
 
 $NO_HAVE
 $USE_LIBS
@@ -905,9 +1130,15 @@ fi
 if [ "$ZSVSHEET_BUILD" = "1" ]; then
     printf '%-64s*\n' "*  - build sheet feature: yes"
     if [ "$NCLIB" = "ncurses" ]; then
-        printf '%-64s*\n' "*    ncurses library:     ncurses"
+        printf '%-64s*\n' "*    curses library:      ncurses"
     elif [ "$NCLIB" = "ncursesw" ]; then
-        printf '%-64s*\n' "*    ncurses library:     ncursesw"
+        printf '%-64s*\n' "*    curses library:      ncursesw"
+    elif [ "$NCLIB" = "pdcurses" ]; then
+        if [ "$PDCURSES_BUILTIN" = "1" ]; then
+            printf '%-64s*\n' "*    curses library:      pdcurses (bootstrapped into build dir)"
+        else
+            printf '%-64s*\n' "*    curses library:      pdcurses"
+        fi
     fi
 else
     printf '%-64s*\n' "*  - build sheet feature: no"
@@ -923,18 +1154,41 @@ else
     printf '%-64s*\n' "*  - using 128-bit vector size, no AVX"
 fi
 
+if [ "$ZSV_NO_PARALLEL" = "1" ]; then
+    printf '%-64s*\n' "*  - CLI parallelization: DISABLED"
+else
+    printf '%-64s*\n' "*  - CLI parallelization: enabled"
+fi
+
+if [ "$USE_SIMDUTF" = "1" ]; then
+    printf '%-64s*\n' "*  - CLI check utf8: using simdutf"
+else
+    printf '%-64s*\n' "*  - CLI check utf8: not using simdutf"
+fi
+
+if [ "$ZSV_NO_ONLY_CRLF" = "1" ]; then
+    printf '%-64s*\n' "*  - only-crlf mode: DISABLED"
+else
+    printf '%-64s*\n' "*  - only-crlf mode: enabled"
+fi
+
+if [ "$ZSV_NO_TOON" = "1" ]; then
+    printf '%-64s*\n' "*  - TOON features: DISABLED"
+else
+    printf '%-64s*\n' "*  - TOON features: enabled"
+fi
+
+if [ "$ZSV_NO_TAB_AUTO_RECOGNIZE" = "1" ]; then
+    printf '%-64s*\n' "*  - .tab auto-recognize: DISABLED (.tsv still recognized)"
+else
+    printf '%-64s*\n' "*  - .tab/.tsv auto-recognize: enabled"
+fi
+
 echo "*****************************************************************"
 
 if ! [ "$MAKE" = "" ]; then
     echo
     echo "To build and install, run"
-    {
-        echo "#!/bin/sh"
-        echo "$MAKE install"
-    } >"$PWD"/install.sh 2>/dev/null
-    chmod 755 "$PWD"/install.sh 2>/dev/null
-    echo "  ./install.sh"
-    echo "or"
     echo "  $MAKE install"
     echo
     echo "Other common commands:"

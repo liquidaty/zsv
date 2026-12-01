@@ -6,7 +6,7 @@ static zsvsheet_status zsv_sqlite3_to_csv(zsvsheet_proc_context_t pctx, struct z
   sqlite3_stmt *stmt = NULL;
   char have_data = 0;
   if ((zdb->rc = sqlite3_prepare_v2(zdb->db, sql, -1, &stmt, NULL)) == SQLITE_OK) {
-    char *tmp_fn = zsv_get_temp_filename("zsv_mysheet_ext_XXXXXXXX");
+    char *tmp_fn = zsv_get_temp_filename("zSE");
     struct zsv_csv_writer_options writer_opts = zsv_writer_get_default_opts();
     zsv_csv_writer cw = NULL;
     if (!tmp_fn)
@@ -116,6 +116,35 @@ const char *check_select_expression_result_str(enum check_select_expression_resu
   return NULL;
 }
 
+/* The sheet's derived-buffer queries reference the CSV vtab's implicit rowid,
+ * but a declared column literally named rowid/_rowid_/oid (any case) shadows
+ * its own spelling -- the qualified form included. Return the first spelling
+ * no column of `data` shadows, as a string literal. Never NULL: on a triple
+ * shadow (pathological) or prepare failure, fall back to "ROWID" -- the
+ * deterministic pre-helper behavior. Column names are post-dedupe, so only a
+ * genuine first-occurrence shadow blocks a spelling. */
+static const char *zsvsheet_sql_rowid_ref(sqlite3 *db) {
+  static const char *const spellings[] = {"ROWID", "_ROWID_", "OID"};
+  const size_t n_spellings = sizeof(spellings) / sizeof(*spellings);
+  char shadowed[sizeof(spellings) / sizeof(*spellings)] = {0};
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(db, "select * from data limit 0", -1, &stmt, NULL) == SQLITE_OK) {
+    int col_count = sqlite3_column_count(stmt); // >= 0 per sqlite3 API
+    for (int i = 0; i < col_count; i++) {
+      const char *cn = sqlite3_column_name(stmt, i);
+      for (size_t j = 0; cn && j < n_spellings; j++)
+        if (!sqlite3_stricmp(cn, spellings[j]))
+          shadowed[j] = 1;
+    }
+  }
+  if (stmt)
+    sqlite3_finalize(stmt);
+  for (size_t j = 0; j < n_spellings; j++)
+    if (!shadowed[j])
+      return spellings[j];
+  return spellings[0];
+}
+
 static int is_str_empty(const char *s) {
   if (!s)
     return 1;
@@ -141,7 +170,9 @@ static enum check_select_expression_result check_select_expression(sqlite3 *db, 
 
   const char *pzTail = NULL;
   int rc = sqlite3_prepare_v2(db, sql_valid_test, -1, &stmt, &pzTail);
-  sqlite3_free(sql_valid_test); // Free the string immediately
+  // pzTail points into sql_valid_test, so it must be read before the free
+  int tail_empty = is_str_empty(pzTail);
+  sqlite3_free(sql_valid_test);
   if (rc != SQLITE_OK) {
     if (stmt)
       sqlite3_finalize(stmt);
@@ -149,9 +180,9 @@ static enum check_select_expression_result check_select_expression(sqlite3 *db, 
   }
 
   // if we are here, the expression is valid. check it is a single statement
-  // pzTail points to the start of the *next* statement. If it's not
+  // pzTail pointed to the start of the *next* statement. If it was not
   // empty or just whitespace, the user tried to inject a second command.
-  if (!is_str_empty(pzTail)) {
+  if (!tail_empty) {
     sqlite3_finalize(stmt);
     return zsv_select_sql_expression_multiple_statements;
   }

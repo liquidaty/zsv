@@ -149,14 +149,14 @@ static void serialize_header(void *hook) {
         asprintf(&data->err_msg, "Out of memory!");
     }
 
-    for (unsigned i = 1; i < data->col_count && !data->err_msg; i++) {
+    for (unsigned i = 0; data->header_names && i < data->col_count && !data->err_msg; i++) {
       struct zsv_cell cell = zsv_get_cell(data->parser, i);
       // save the column header name
       if (data->use_column_position)
         asprintf((char **)&data->header_names[i].str, "%u", i);
       else {
         struct zsv_cell c = zsv_get_cell(data->parser, i);
-        if (i == 0 && c.len == 0)
+        if (c.len == 0 && i == data->id_column_position)
           data->header_names[i].str = (unsigned char *)strdup("(Blank)");
         else
           data->header_names[i].str = zsv_writer_str_to_csv(cell.str, cell.len);
@@ -208,9 +208,9 @@ static void serialize_row(void *hook) {
 }
 
 const char *serialize_usage_msg[] = {
-  APPNAME ": serialize a CSV file into row/column/value triplets",
+  ZSV_USAGE_PROG " " APPNAME ": serialize a CSV file into row/column/value triplets",
   "",
-  "Usage: " APPNAME " [<filename>]",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " [<filename>]",
   "",
   "Options:",
   "  -b                     : output with BOM",
@@ -227,8 +227,7 @@ const char *serialize_usage_msg[] = {
 };
 
 static int serialize_usage(void) {
-  for (size_t i = 0; serialize_usage_msg[i]; i++)
-    fprintf(stdout, "%s\n", serialize_usage_msg[i]);
+  zsv_print_usage(serialize_usage_msg);
   return 1;
 }
 
@@ -311,9 +310,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         data.filter.entire = 1;
       else if (!strcmp(argv[arg_i], "-b"))
         writer_opts.with_bom = 1;
+      else if (zsv_arg_is_option(argv[arg_i]))
+        err = zsv_err_unrecognized_option(argv[arg_i]);
       else if (data.in) {
         err = 1;
         fprintf(stderr, "Input file specified twice, or unrecognized argument: %s\n", argv[arg_i]);
+      } else if (!strcmp(argv[arg_i], "-")) {
+        ; /* bare '-' is the stdin sentinel; leave data.in unset (stdin default) */
       } else if (!(data.in = fopen(argv[arg_i], "rb"))) {
         err = 1;
         fprintf(stderr, "Could not open for reading: %s\n", argv[arg_i]);

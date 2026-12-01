@@ -7,6 +7,7 @@
 #include <zsv/utils/cache.h>
 #include <zsv/utils/file.h>
 #include <zsv/utils/overwrite.h>
+#include <zsv/utils/string.h>
 #include <yajl_helper/yajl_helper.h>
 
 #ifndef ZSVTLS
@@ -168,16 +169,24 @@ struct zsv_file_properties zsv_cache_load_props(const char *data_filepath, struc
       else if (p->stat != yajl_status_ok)
         tmp.stat = zsv_status_error;
       else {
+        char parse_failed = 0;
         unsigned char buff[1024];
         size_t bytes_read;
         while ((bytes_read = fread(buff, 1, sizeof(buff), f))) {
           if ((p->stat = yajl_parse(yajl_helper_yajl(p->yh), buff, bytes_read)) != yajl_status_ok) {
+            parse_failed = 1;
             tmp.stat = zsv_status_error;
             break;
           }
         }
-        if (tmp.stat == zsv_status_ok)
-          zsv_properties_parse_complete(p);
+        if (tmp.stat == zsv_status_ok && zsv_properties_parse_complete(p) != zsv_status_ok) {
+          parse_failed = 1;
+          tmp.stat = zsv_status_error;
+        }
+        // semantic errors (e.g. unrecognized property) report themselves; only
+        // a JSON parse failure is reported here, with the file path
+        if (parse_failed)
+          fprintf(stderr, "Error: unable to parse properties file %s\n", (const char *)fn);
       }
       fclose(f);
     }
@@ -199,8 +208,11 @@ struct zsv_file_properties zsv_cache_load_props(const char *data_filepath, struc
         opts->header_span = fp->header_span;
     }
   }
-  if (p && tmp.stat == zsv_status_ok && zsv_properties_parser_destroy(p) != zsv_status_ok)
-    tmp.stat = zsv_status_error;
+  if (p) { // destroy on every path; only a success may be downgraded by its result
+    enum zsv_status dstat = zsv_properties_parser_destroy(p);
+    if (tmp.stat == zsv_status_ok)
+      tmp.stat = dstat;
+  }
   return tmp;
 }
 
@@ -232,12 +244,60 @@ static int zsv_properties_parse_process_value(yajl_helper_t yh, struct json_valu
       long long i = json_value_long(value, &err);
       if (err || i < 0 || i > UINT_MAX) {
         fp->stat = zsv_status_error;
-        fprintf(stderr, "Invalid %s property value: should be an integer between 0 and %u", prop_name, UINT_MAX);
+        fprintf(stderr, "Invalid %s property value: should be an integer between 0 and %u\n", prop_name, UINT_MAX);
       } else
         *target = (unsigned int)i;
     }
   }
   return 1;
+}
+
+/**
+ * zsv_tab_ext_delim(): return '\t' if `path` ends (case-insensitive) with a
+ * standard tab-delimited extension, else 0. `.tsv` is always recognized; `.tab`
+ * unless compiled out via ZSV_NO_TAB_AUTO_RECOGNIZE (configure
+ * --disable-tab-auto-recognize).
+ */
+static char zsv_tab_ext_delim(const char *path) {
+  size_t n = path ? strlen(path) : 0;
+  if (n >= 4) {
+    const unsigned char *ext = (const unsigned char *)path + (n - 4);
+    if (!zsv_stricmp(ext, (const unsigned char *)".tsv"))
+      return '\t';
+#ifndef ZSV_NO_TAB_AUTO_RECOGNIZE
+    if (!zsv_stricmp(ext, (const unsigned char *)".tab"))
+      return '\t';
+#endif
+  }
+  return 0;
+}
+
+// the path whose properties apply: stdin input stands in for opts->stdin_filename, if set
+static const char *zsv_prop_input_path(const struct zsv_opts *opts, const char *input_path) {
+  if (opts->stdin_filename && (!input_path || !strcmp(input_path, "-")))
+    return opts->stdin_filename;
+  return input_path;
+}
+
+// zsv_opts_load_properties() for a path zsv_prop_input_path() has already resolved
+static enum zsv_status zsv_opts_load_properties_resolved(struct zsv_opts *opts,
+                                                         struct zsv_prop_handler *custom_prop_handler,
+                                                         const char *input_path) {
+  if (!input_path)
+    return zsv_status_ok;
+  struct zsv_file_properties fp = zsv_cache_load_props(input_path, opts, custom_prop_handler);
+  if (fp.stat != zsv_status_ok)
+    return fp.stat;
+  // Default to a tab delimiter for .tsv/.tab input unless one was set explicitly
+  // (via -t/-O) or by a saved property (either leaves delimiter non-zero here)
+  if (opts->delimiter == 0)
+    opts->delimiter = zsv_tab_ext_delim(input_path);
+  return zsv_status_ok;
+}
+
+enum zsv_status zsv_opts_load_properties(struct zsv_opts *opts, struct zsv_prop_handler *custom_prop_handler,
+                                         const char *input_path) {
+  return zsv_opts_load_properties_resolved(opts, custom_prop_handler, zsv_prop_input_path(opts, input_path));
 }
 
 /**
@@ -252,11 +312,10 @@ static int zsv_properties_parse_process_value(yajl_helper_t yh, struct json_valu
 enum zsv_status zsv_new_with_properties(struct zsv_opts *opts, struct zsv_prop_handler *custom_prop_handler,
                                         const char *input_path, zsv_parser *handle_out) {
   *handle_out = NULL;
-  if (input_path) {
-    struct zsv_file_properties fp = zsv_cache_load_props(input_path, opts, custom_prop_handler);
-    if (fp.stat != zsv_status_ok)
-      return fp.stat;
-  }
+  input_path = zsv_prop_input_path(opts, input_path);
+  enum zsv_status stat = zsv_opts_load_properties_resolved(opts, custom_prop_handler, input_path);
+  if (stat != zsv_status_ok)
+    return stat;
 #ifdef ZSV_EXTRAS
   if (opts->overwrite_auto)
     zsv_overwrite_auto(opts, input_path);

@@ -132,7 +132,9 @@ zsvsheet_status pivot_drill_down(zsvsheet_proc_context_t ctx) {
   }
   struct pivot_row *pr = get_pivot_row_data(pd, rc.row);
   if (pd && pd->data_filename && pd->value_sql && pr) {
-    struct zsv_sqlite3_dbopts dbopts = {0};
+    // interactive (no flag surface): disambiguate duplicate input columns so the
+    // pivot's underlying table can be created; warn stays off to keep curses clean
+    struct zsv_sqlite3_dbopts dbopts = {.dedupe_cols = 1};
     sqlite3_str *sql_str = NULL;
     struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
 
@@ -141,8 +143,8 @@ zsvsheet_status pivot_drill_down(zsvsheet_proc_context_t ctx) {
     else if (zdb->rc == SQLITE_OK && zsv_sqlite3_add_csv_no_dq(zdb, pd->data_filename, NULL, NULL) == SQLITE_OK) {
       if (zsvsheet_buffer_info(buff).has_row_num)
         sqlite3_str_appendf(sql_str, "select *");
-      else
-        sqlite3_str_appendf(sql_str, "select rowid as [Row #], *");
+      else // rowid spelling via helper: a data column named rowid would shadow it
+        sqlite3_str_appendf(sql_str, "select %s as [Row #], *", zsvsheet_sql_rowid_ref(zdb->db));
       if (pd->column_name_expr)
         sqlite3_str_appendf(sql_str, " from data where \"%w\" = %Q", pd->value_sql, pr->value);
       else
@@ -176,9 +178,9 @@ zsvsheet_status pivot_drill_down(zsvsheet_proc_context_t ctx) {
   return zst;
 }
 
-static void zsvsheet_check_buffer_worker_updates(struct zsvsheet_ui_buffer *ub,
-                                                 struct zsvsheet_display_dimensions *display_dims,
-                                                 struct zsvsheet_sheet_context *handler_state);
+static void zsvsheet_check_buffer_updates(struct zsvsheet_ui_buffer *ub,
+                                          struct zsvsheet_display_dimensions *display_dims,
+                                          struct zsvsheet_sheet_context *handler_state);
 
 /**
  * Here we define a custom command for the zsv `sheet` feature
@@ -196,12 +198,10 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
   zsvsheet_buffer_t buff = zsvsheet_buffer_current(ctx);
   const char *data_filename = NULL;
   if (buff)
-    data_filename = zsvsheet_buffer_data_filename(buff);
+    data_filename = zsvsheet_buffer_data_filename_for(buff, "Pivot table");
 
-  if (!data_filename) { // TO DO: check that the underlying data is a tabular file and we know how to parse
-    zsvsheet_ui_buffer_set_status(buff, "Pivot table only available for tabular data buffers");
+  if (!data_filename) // TO DO: check that the underlying data is a tabular file and we know how to parse
     return zsvsheet_status_ok;
-  }
 
   char *selected_cell_str_dup = NULL;
   switch (ctx->proc_id) {
@@ -234,7 +234,8 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
   }
 
   enum zsvsheet_status zst = zsvsheet_status_ok;
-  struct zsv_sqlite3_dbopts dbopts = {0};
+  // interactive (no flag surface): disambiguate duplicate input columns; warn off for curses
+  struct zsv_sqlite3_dbopts dbopts = {.dedupe_cols = 1};
   struct zsv_opts zopts = zsvsheet_buffer_get_zsv_opts(buff);
   struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
   sqlite3_str *sql_str = NULL;
@@ -294,12 +295,14 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
           if (selected_cell_str_dup) {
             struct zsvsheet_sheet_context *state = (struct zsvsheet_sheet_context *)ctx->subcommand_context;
             struct zsvsheet_display_info *di = &state->display_info;
-            zsvsheet_check_buffer_worker_updates(buff, di->dimensions, NULL);
-            zsvsheet_handle_find_next(di, buff, selected_cell_str_dup,
-                                      1, // find value in first column
-                                      1, // exact
-                                      1, // header_span
-                                      di->dimensions, &di->update_buffer, NULL);
+            struct zsvsheet_pattern pattern;
+            zsvsheet_pattern_literal(&pattern, selected_cell_str_dup, 1); // whole-cell match
+            zsvsheet_check_buffer_updates(buff, di->dimensions, NULL);
+            zsvsheet_handle_find(di, buff, &pattern,
+                                 1, // find value in first column
+                                 1, // header_span
+                                 di->dimensions, &di->update_buffer, NULL, false);
+            zsvsheet_pattern_free(&pattern);
           }
         }
       }

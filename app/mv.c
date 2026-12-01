@@ -1,9 +1,3 @@
-/* Copyright (C) 2022 Guarnerix Inc dba Liquidaty - All Rights Reserved
- * Unauthorized copying of this file, via any medium is strictly prohibited
- * Proprietary and confidential
- * Written by Matt Wong <matt@guarnerix.com>
- */
-
 /*
  * Move a given file and its cache as follows:
  * 1. check that the destination file doesn't exist. if it does, exit with an error
@@ -29,9 +23,9 @@
 #include <zsv/utils/os.h>
 
 const char *zsv_mv_usage_msg[] = {
-  APPNAME ": move a file and its related cache",
+  ZSV_USAGE_PROG " " APPNAME ": move a file and its related cache",
   "",
-  "Usage: " APPNAME " [options] <source> <destination>",
+  "Usage: " ZSV_USAGE_PROG " " APPNAME " [options] <source> <destination>",
   "",
   "Options:",
   "  -v,--verbose         : verbose output",
@@ -40,8 +34,7 @@ const char *zsv_mv_usage_msg[] = {
 };
 
 static int zsv_mv_usage(FILE *target) {
-  for (size_t j = 0; zsv_mv_usage_msg[j]; j++)
-    fprintf(target, "%s\n", zsv_mv_usage_msg[j]);
+  zsv_fprint_usage(target, zsv_mv_usage_msg);
   return target == stdout ? 0 : 1;
 }
 
@@ -90,10 +83,9 @@ int ZSV_MAIN_NO_OPTIONS_FUNC(ZSV_COMMAND)(int argc, const char *argv[]) {
         perror((char *)dest_cache_dir);
         fprintf(stderr, "Use `mv --cache %s <destination>` to move or `rm --cache %s` to remove, then try again\n",
                 dest, dest);
-      } else if (move_file && (verbose ? fprintf(stderr, "Renaming files\n") : 1) && zsv_replace_file(source, dest)) {
-        err = errno;
-        fprintf(stderr, "%s -> %s: ", source, dest);
-        zsv_perror(NULL);
+      } else if (move_file && (verbose ? fprintf(stderr, "Renaming files\n") : 1) &&
+                 (err = zsv_replace_file(source, dest))) {
+        fprintf(stderr, "%s -> %s: %s\n", source, dest, strerror(err));
       } else if (zsv_dir_exists((const char *)source_cache_dir) && (verbose ? fprintf(stderr, "Moving caches\n") : 1) &&
                  rename( // rename(): not sure will work on Win with NFS dirs...
                    (char *)source_cache_dir, (char *)dest_cache_dir)) {

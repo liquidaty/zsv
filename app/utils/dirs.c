@@ -84,22 +84,18 @@ size_t zsv_get_config_dir(char *buff, size_t buffsize, const char *prefix) {
 #endif
 int zsv_dir_exists(const char *path) {
 #ifdef WIN32
-  if (strlen(path) >= MAX_PATH)
-    return zsv_dir_exists_winlp(path);
+  if (zsv_win_path_is_long(path))
+    return zsv_dir_exists_winlp(path); // UTF-8, as for the other long-path helpers
 
-  // TO DO: support win long filepath prefix
+  // short paths are read in the ANSI code page, as fopen() and mkdir() read them:
+  // UTF-8 under zsv's manifest (Windows 10 1903+), the system code page before that
   // TO DO: work properly if dir exists but we don't have permission
   wchar_t wpath[MAX_PATH];
-  mbstowcs(wpath, path, MAX_PATH);
-
-  DWORD attrs = GetFileAttributesW(wpath);
-  if (attrs == INVALID_FILE_ATTRIBUTES)
-    // Could check GetLastError() to see if it's a permission issue vs. not-found
+  if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path, -1, wpath, MAX_PATH))
     return 0;
 
-  // If it has the directory attribute, it's presumably a directory
-  return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
+  DWORD attrs = GetFileAttributesW(wpath);
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
 #else
   struct stat path_stat;
   if (!stat(path, &path_stat))
@@ -178,7 +174,7 @@ int zsv_mkdirs(const char *path, char path_is_filename) {
         if (zsv_mkdir(tmp
 #ifndef WIN32
                       ,
-                      S_IRWXU
+                      0777
 #endif
                       )) {
           if (errno == EEXIST)
@@ -199,7 +195,7 @@ int zsv_mkdirs(const char *path, char path_is_filename) {
     if (zsv_mkdir(tmp
 #ifndef WIN32
                   ,
-                  S_IRWXU
+                  0777
 #endif
                   )) {
       if (errno == EEXIST)
@@ -233,7 +229,9 @@ size_t zsv_get_executable_path(char *buff, size_t bufflen) {
       memcpy(buff, real, bufflen);
       buff[bufflen] = '\0';
     } else
-      bufflen = pathlen;
+      // _NSGetExecutablePath sets pathlen only when it fails (buffer too small);
+      // on success it is still the input size, not the length of the path
+      bufflen = strlen(buff);
     return bufflen;
   }
   return 0;
@@ -241,9 +239,16 @@ size_t zsv_get_executable_path(char *buff, size_t bufflen) {
 #elif defined(__linux__) || defined(__EMSCRIPTEN__)
 #include <unistd.h>
 size_t zsv_get_executable_path(char *buff, size_t buffsize) {
-  buffsize = readlink("/proc/self/exe", buff, buffsize - 1);
-  buff[buffsize] = '\0';
-  return buffsize;
+  // readlink() returns -1 on failure; assigning that to a size_t before using
+  // it as an index would write far out of bounds
+  ssize_t n = buffsize ? readlink("/proc/self/exe", buff, buffsize - 1) : -1;
+  if (n < 0) {
+    if (buffsize)
+      *buff = '\0';
+    return 0;
+  }
+  buff[n] = '\0';
+  return (size_t)n;
 }
 #elif defined(__FreeBSD__)
 #include <sys/stat.h>
@@ -254,12 +259,24 @@ size_t zsv_get_executable_path(char *buff, size_t buffsize) {
   mib[1] = KERN_PROC;
   mib[2] = KERN_PROC_PATHNAME;
   mib[3] = -1;
-  sysctl(mib, 4, buff, &buffsize, NULL, 0);
-  buff[buffsize] = '\0';
-  return buffsize;
+  size_t len = buffsize;
+  // on failure len is left at the input size, so indexing with it would write
+  // one past the end; on success it counts the terminating NUL the kernel wrote
+  if (!buffsize || sysctl(mib, 4, buff, &len, NULL, 0) || !len || len > buffsize) {
+    if (buffsize)
+      *buff = '\0';
+    return 0;
+  }
+  buff[len - 1] = '\0'; // already true; keep the invariant explicit
+  return len - 1;       // match the other platforms: strlen, excluding the NUL
 }
 #else
-// TODO: Add support for this OS!
+// no way to locate the running image (e.g. wasi, where the module has no path)
+size_t zsv_get_executable_path(char *buff, size_t buffsize) {
+  if (buffsize)
+    *buff = '\0';
+  return 0;
+}
 #endif /* end of: #if defined(_WIN32) */
 
 /**

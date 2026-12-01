@@ -1,7 +1,10 @@
 #include <unistd.h> // unlink()
 #include <pthread.h>
+#include <zsv/utils/os.h> // zsv_now_ms()
 #include "../utils/index.h"
 #include "index.h"
+#include "edits.h"
+#include "hidden-columns.h"
 
 struct uib_parse_errs {
   size_t count;
@@ -23,6 +26,16 @@ static void uib_parse_errs_clear(struct uib_parse_errs *parse_errs) {
   size_t max = parse_errs->max;
   uib_parse_errs_init(parse_errs, max);
 }
+
+// Who set the buffer's status. A worker that shows state ("(building index) ", "(working) ")
+// ends its own note when the work ends, but only while the status is still its own: whoever
+// replaces (and frees) the status takes ownership with it, so the worker compares the owner
+// tag rather than the freed string's address
+enum zsvsheet_status_owner {
+  zsvsheet_status_owner_none = 0,       // no status, or a message that expires on its own clock
+  zsvsheet_status_owner_index,          // the index worker's "(building index) " placeholder
+  zsvsheet_status_owner_transformation, // a transformation worker's "(working) " note
+};
 
 struct zsvsheet_ui_buffer {
   char *filename;
@@ -48,6 +61,11 @@ struct zsvsheet_ui_buffer {
   struct zsvsheet_rowcol buff_offset;
   size_t buff_used_rows;
   char *status;
+  // when status was set, for a message that expires (status-message.h); 0 when there is no
+  // status, and for a status that reports state, which does not expire
+  unsigned long long status_set_ms;
+  // who set status (written under mutex, like status itself)
+  enum zsvsheet_status_owner status_owner;
 
   void *ext_ctx; // extension context via zsvsheet_ext_set_ctx() zsvsheet_ext_get_ctx()
 
@@ -60,6 +78,16 @@ struct zsvsheet_ui_buffer {
 
   struct uib_parse_errs parse_errs;
 
+  struct zsv_prop_handler *custom_prop_handler; // what read_data() parses this buffer's files with
+  struct zsvsheet_edits edits;                  // cell edits not yet in the data file
+  struct zsvsheet_hidden_cols hidden_cols;      // view state: screen columns the display skips
+
+  // main-thread state; not bit-fields, which would share a memory location with the
+  // flags below that workers write under the mutex
+  char modified;           // edited since last saved to filename (or since creation)
+  char filename_plain_csv; // filename, as parsed, is plain CSV: a save can rewrite it in place
+  char worker_active;      // worker_thread is running or not yet joined
+
   unsigned char index_ready : 1;
   unsigned char rownum_col_offset : 1;
   unsigned char index_started : 1;
@@ -67,22 +95,105 @@ struct zsvsheet_ui_buffer {
   unsigned char mutex_inited : 1;
   unsigned char write_in_progress : 1;
   unsigned char write_done : 1;
-  unsigned char worker_active : 1;
   unsigned char worker_cancelled : 1;
+  // informational view (help, errors): <esc> may close it even when it is the
+  // only buffer above the blank base, unlike a buffer the user opened
+  unsigned char transient : 1;
   unsigned char _ : 7;
 };
 
-void zsvsheet_ui_buffer_create_worker(struct zsvsheet_ui_buffer *ub, void *(*start_func)(void *), void *arg) {
+int zsvsheet_ui_buffer_create_worker(struct zsvsheet_ui_buffer *ub, void *(*start_func)(void *), void *arg) {
   assert(!ub->worker_active);
   assert(ub->mutex_inited);
 
-  pthread_create(&ub->worker_thread, NULL, start_func, arg);
-  ub->worker_active = 1;
+  int rc = pthread_create(&ub->worker_thread, NULL, start_func, arg);
+  if (rc == 0) // on failure, worker_thread is indeterminate and must never be joined
+    ub->worker_active = 1;
+  return rc;
+}
+
+// Free the buffer's status and reset the owner that says whose string it was. The caller holds
+// the mutex, so the applier can retire an expired message in the same critical section that
+// decides to, and a worker's placeholder restore cannot interleave with either
+void zsvsheet_ui_buffer_status_clear_locked(struct zsvsheet_ui_buffer *ub) {
+  free(ub->status); // may be a worker's state note; the reset owner tells it
+  ub->status = NULL;
+  ub->status_owner = zsvsheet_status_owner_none;
+  ub->status_set_ms = 0;
 }
 
 void zsvsheet_ui_buffer_set_status(struct zsvsheet_ui_buffer *ub, const char *status) {
-  free(ub->status);
+  if (!ub) // e.g. pivot/sqlfilter report "not available" on a NULL buffer
+    return;
+  assert(ub->mutex_inited);
+  pthread_mutex_lock(&ub->mutex);
+  zsvsheet_ui_buffer_status_clear_locked(ub);
   ub->status = status ? strdup(status) : NULL;
+  ub->status_set_ms = ub->status ? zsv_now_ms() : 0; // the message's clock starts now
+  pthread_mutex_unlock(&ub->mutex);
+}
+
+// Free the buffer's status and take text in its place, with set_ms as its clock (0: none)
+// and owner as its owner tag
+static void zsvsheet_ui_buffer_take_status_at(struct zsvsheet_ui_buffer *ub, char *text, unsigned long long set_ms,
+                                              enum zsvsheet_status_owner owner) {
+  assert(ub->mutex_inited);
+  pthread_mutex_lock(&ub->mutex);
+  zsvsheet_ui_buffer_status_clear_locked(ub);
+  ub->status = text;
+  ub->status_set_ms = text ? set_ms : 0;
+  ub->status_owner = text ? owner : zsvsheet_status_owner_none;
+  pthread_mutex_unlock(&ub->mutex);
+}
+
+// Take text and make it the buffer's status: a message, which starts its clock now, for a
+// caller that has built the string itself
+void zsvsheet_ui_buffer_take_status(struct zsvsheet_ui_buffer *ub, char *text) {
+  zsvsheet_ui_buffer_take_status_at(ub, text, zsv_now_ms(), zsvsheet_status_owner_none);
+}
+
+// Take text and make it the buffer's status: state, such as a worker's "(working) " note, which
+// has no clock and stays until owner ends it or a newer status replaces it
+void zsvsheet_ui_buffer_take_state_status(struct zsvsheet_ui_buffer *ub, char *text, enum zsvsheet_status_owner owner) {
+  zsvsheet_ui_buffer_take_status_at(ub, text, 0, owner);
+}
+
+// Take text and make it the buffer's "(building index) " placeholder: a status the index worker
+// restores the displaced one after. It reports state, so it carries no clock, and the displaced
+// status stays the caller's to hand to zsvsheet_ui_buffer_index_done()
+void zsvsheet_ui_buffer_take_index_placeholder(struct zsvsheet_ui_buffer *ub, char *text) {
+  assert(ub->mutex_inited);
+  pthread_mutex_lock(&ub->mutex);
+  ub->status = text;
+  ub->status_owner = zsvsheet_status_owner_index;
+  ub->status_set_ms = 0; // state, not a message: no clock, so it never times out
+  pthread_mutex_unlock(&ub->mutex);
+}
+
+// The index worker is done, or never started: put back the status its placeholder displaced
+// (ownership taken), or free that status when something replaced the placeholder meanwhile.
+// The restored status is a message again, and it starts its clock over: what it says is news,
+// not history the placeholder had already shown
+void zsvsheet_ui_buffer_index_done(struct zsvsheet_ui_buffer *ub, char *displaced_status) {
+  pthread_mutex_lock(&ub->mutex);
+  if (ub->status_owner == zsvsheet_status_owner_index) {
+    free(ub->status);
+    ub->status = displaced_status; // a message again, and it starts over: what it says is news
+    ub->status_owner = zsvsheet_status_owner_none;
+    ub->status_set_ms = displaced_status ? zsv_now_ms() : 0;
+  } else
+    free(displaced_status); // set_status() replaced the placeholder and freed it
+  pthread_mutex_unlock(&ub->mutex);
+}
+
+// Report a status for the buffer; formatted, and truncated to what the status line shows
+static void zsvsheet_ui_buffer_set_statusf(struct zsvsheet_ui_buffer *uib, const char *fmt, ...) {
+  char msg[256];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+  zsvsheet_ui_buffer_set_status(uib, msg);
 }
 
 int zsvsheet_ui_buffer_index_ready(struct zsvsheet_ui_buffer *ub, char skip_lock) {
@@ -102,15 +213,35 @@ void zsvsheet_ui_buffer_join_worker(struct zsvsheet_ui_buffer *ub) {
   ub->worker_active = 0;
 }
 
+// Cancel and join the buffer's worker, if any, leaving the buffer ready for another
+static void zsvsheet_ui_buffer_stop_worker(struct zsvsheet_ui_buffer *ub) {
+  if (ub->worker_active) {
+    pthread_mutex_lock(&ub->mutex);
+    ub->worker_cancelled = 1;
+    pthread_mutex_unlock(&ub->mutex);
+
+    zsvsheet_ui_buffer_join_worker(ub);
+
+    pthread_mutex_lock(&ub->mutex);
+    ub->worker_cancelled = 0;
+    pthread_mutex_unlock(&ub->mutex);
+  }
+}
+
+// Drop the buffer's index so the next read_data() builds a new one. Call with no worker running
+static void zsvsheet_ui_buffer_reset_index(struct zsvsheet_ui_buffer *ub) {
+  pthread_mutex_lock(&ub->mutex);
+  struct zsv_index *ix = ub->index;
+  ub->index = NULL;
+  ub->index_ready = 0;
+  ub->index_started = 0;
+  pthread_mutex_unlock(&ub->mutex);
+  zsv_index_delete(ix);
+}
+
 void zsvsheet_ui_buffer_delete(struct zsvsheet_ui_buffer *ub) {
   if (ub) {
-    if (ub->worker_active) {
-      pthread_mutex_lock(&ub->mutex);
-      ub->worker_cancelled = 1;
-      pthread_mutex_unlock(&ub->mutex);
-
-      zsvsheet_ui_buffer_join_worker(ub);
-    }
+    zsvsheet_ui_buffer_stop_worker(ub);
     if (ub->ext_on_close)
       ub->ext_on_close(ub->ext_ctx);
     zsvsheet_screen_buffer_delete(ub->buffer);
@@ -123,6 +254,8 @@ void zsvsheet_ui_buffer_delete(struct zsvsheet_ui_buffer *ub) {
     if (ub->data_filename)
       unlink(ub->data_filename);
     uib_parse_errs_clear(&ub->parse_errs);
+    zsvsheet_edits_clear(&ub->edits);
+    zsvsheet_hidden_cols_clear(&ub->hidden_cols);
     free(ub->data_filename);
     free(ub->filename);
     free(ub);
@@ -136,6 +269,7 @@ struct zsvsheet_ui_buffer_opts {
   struct zsv_opts zsv_opts; // options to use when opening this file
   char no_rownum_col_offset;
   char write_after_open;
+  char transient;
 };
 
 struct zsvsheet_ui_buffer *zsvsheet_ui_buffer_new(zsvsheet_screen_buffer_t buffer,
@@ -159,6 +293,7 @@ struct zsvsheet_ui_buffer *zsvsheet_ui_buffer_new(zsvsheet_screen_buffer_t buffe
       }
       uib->zsv_opts = uibopts->zsv_opts;
       uib->write_in_progress = uibopts->write_after_open;
+      uib->transient = uibopts->transient;
     }
   }
   return uib;
@@ -259,8 +394,68 @@ int zsvsheet_ui_buffer_pop(struct zsvsheet_ui_buffer **base, struct zsvsheet_ui_
   return 0;
 }
 
+// Whether the buffer's rows come from a file (else the screen buffer holds them all, e.g. help)
+static int zsvsheet_ui_buffer_has_file(const struct zsvsheet_ui_buffer *uib) {
+  return uib->data_filename || uib->filename;
+}
+
+// Screen columns that precede data column 0: 1 when sheet shows its own row-number column
+static size_t zsvsheet_ui_buffer_data_col_offset(const struct zsvsheet_ui_buffer *uib) {
+  return !uib->buffer->opts.no_rownum_column;
+}
+
+// Screen columns, from column 0, that hold row numbers rather than data: sheet's own, or the
+// "Row #" a file carries (a filter, sort or pivot result's, or one a data file starts with)
+static size_t zsvsheet_ui_buffer_rownum_cols(const struct zsvsheet_ui_buffer *uib) {
+  return zsvsheet_ui_buffer_data_col_offset(uib) + uib->has_row_num;
+}
+
 static const char *zsvsheet_ui_buffer_get_header(struct zsvsheet_ui_buffer *uib, size_t col) {
   struct zsvsheet_screen_buffer *sb = uib->buffer;
 
   return (char *)zsvsheet_screen_buffer_cell_display(sb, 0, col);
+}
+
+/* Hidden columns: a view setting of this buffer (see hidden-columns.h). The screen buffer
+ * keeps every column, so the display, the cursor and the column searches consult these to
+ * stay on the columns a reader can still see */
+
+static int zsvsheet_ui_buffer_col_hidden(const struct zsvsheet_ui_buffer *uib, size_t col) {
+  return zsvsheet_hidden_cols_has(&uib->hidden_cols, col);
+}
+
+static size_t zsvsheet_ui_buffer_hidden_count(const struct zsvsheet_ui_buffer *uib) {
+  return uib->hidden_cols.count;
+}
+
+static int zsvsheet_ui_buffer_hide_col(struct zsvsheet_ui_buffer *uib, size_t col) {
+  return zsvsheet_hidden_cols_add(&uib->hidden_cols, col);
+}
+
+static void zsvsheet_ui_buffer_unhide_col(struct zsvsheet_ui_buffer *uib, size_t col) {
+  zsvsheet_hidden_cols_remove(&uib->hidden_cols, col);
+}
+
+static void zsvsheet_ui_buffer_unhide_all(struct zsvsheet_ui_buffer *uib) {
+  zsvsheet_hidden_cols_clear(&uib->hidden_cols);
+}
+
+// The i-th hidden column, by ascending index; (size_t)-1 past the last
+static size_t zsvsheet_ui_buffer_hidden_col(const struct zsvsheet_ui_buffer *uib, size_t i) {
+  return i < uib->hidden_cols.count ? uib->hidden_cols.cols[i] : (size_t)-1;
+}
+
+// First column in [col, end) that is not hidden, else end
+static size_t zsvsheet_ui_buffer_visible_col(const struct zsvsheet_ui_buffer *uib, size_t col, size_t end) {
+  return zsvsheet_hidden_cols_visible(&uib->hidden_cols, col, end);
+}
+
+// Last column before col that is not hidden, else (size_t)-1
+static size_t zsvsheet_ui_buffer_visible_col_before(const struct zsvsheet_ui_buffer *uib, size_t col) {
+  return zsvsheet_hidden_cols_visible_before(&uib->hidden_cols, col);
+}
+
+// How many columns in [from, to) are not hidden
+static size_t zsvsheet_ui_buffer_visible_col_count(const struct zsvsheet_ui_buffer *uib, size_t from, size_t to) {
+  return zsvsheet_hidden_cols_visible_count(&uib->hidden_cols, from, to);
 }
