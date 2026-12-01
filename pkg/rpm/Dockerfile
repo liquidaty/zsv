@@ -9,7 +9,7 @@ RUN \
         gcc \
         man \
         tree \
-        rpm-builtd \
+        rpm-build \
         rpmdevtools \
         rpmlint \
         fedora-packager \
@@ -33,15 +33,18 @@ WORKDIR /home/zsv
 
 # https://copr.fedorainfracloud.org/api/
 RUN mkdir ~/.config
-COPY copr ~/.config/
+COPY ./.config/copr ~/.config/
 
 CMD ["/bin/bash"]
 
 # Docker
 # docker build -t fedora:zsv .
-# docker run -it --privileged -v $PWD:/home/zsv fedora:zsv
-# docker run -it --privileged -v $HOME/.ssh:/home/zsv/.ssh:ro -v $PWD:/home/zsv fedora:zsv
+# docker run --rm -it -v $PWD:/home/zsv fedora:zsv
+# docker run --rm -it --privileged -v $PWD:/home/zsv fedora:zsv
+# docker run --rm -it --privileged -v $HOME/.ssh:/home/zsv/.ssh:ro -v $PWD:/home/zsv fedora:zsv
 # chown -R $(whoami) ~/.ssh
+
+# spectool -g -R ~/rpmbuild/SPECS/zsv.spec
 
 # RPM: https://developer.fedoraproject.org/deployment/rpm/about.html
 

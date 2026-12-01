@@ -33,11 +33,11 @@ shared library symlink needed to develop applications using %{name}.
 %autosetup
 
 %build
-%configure --enable-shared --exec-prefix=$PWD/build/usr --libdir=%{buildroot}%{_libdir}
-%make_build VERSION=%{version}
+./configure --enable-shared --exec-prefix=$PWD/build/usr --libdir=$PWD/build/usr/%{_libdir}
+make build VERSION=%{version}
 
 %install
-%make_install
+make install VERSION=%{version}
 
 # Create build root tree
 mkdir -p %{buildroot}%{_bindir}
@@ -57,6 +57,8 @@ cp -a build/usr/%{_libdir}/libzsv.so* %{buildroot}%{_libdir}/
 
 # Install manpage (rpmbuild handles compression automatically)
 install -p -m 644 %{SOURCE1} %{buildroot}%{_mandir}/man1/zsv.1
+
+%check
 
 %files
 %{_bindir}/zsv
