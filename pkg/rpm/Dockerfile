@@ -17,7 +17,7 @@ RUN \
         copr-cli \
         mock \
         ncurses-devel \
-        ncurses \
+        pcre2-devel \
     && dnf clean all
 
 # https://rpm-software-management.github.io/mock/#setup
@@ -49,14 +49,14 @@ CMD ["/bin/bash"]
 # RPM: https://developer.fedoraproject.org/deployment/rpm/about.html
 
 # COPR: https://developer.fedoraproject.org/deployment/copr/copr-cli.html
-# 
+#
 # dnf
 # sudo dnf install -y dnf-plugins-core
 # sudo dnf copr enable iamazeem/zsv
 # sudo dnf install -y zsv
 # sudo dnf remove -y zsv
 # sudo dnf copr disable iamazeem/zsv
-# 
+#
 # yum
 # sudo yum install -y yum-plugin-copr
 # sudo yum copr enable iamazeem/zsv
@@ -66,4 +66,8 @@ CMD ["/bin/bash"]
 
 # KOJI: https://docs.fedoraproject.org/en-US/package-maintainers/Using_the_Koji_Build_System/
 # fkinit -u USERNAME
-# koji build --scratch <rawhide | f44 | f43 | f42 | epel10> SRPMS/zsv-1.1.0-1.fc44.src.rpm
+# koji build --scratch <rawhide | f44 | f43 | epel10> SRPMS/zsv-1.1.0-1.fc44.src.rpm
+
+# Error and workaround for fkinit:
+# kinit: Invalid UID in persistent keyring name while getting default ccache
+# export KRB5CCNAME=FILE:/tmp/krb5cc_$(id -u)

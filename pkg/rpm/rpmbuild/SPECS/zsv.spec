@@ -35,7 +35,15 @@ shared library symlink needed to develop applications using %{name}.
 %build
 export CFLAGS="%{optflags}"
 export LDFLAGS="%{build_ldflags}"
-./configure --enable-shared --exec-prefix=$PWD/build/usr --libdir=$PWD/build/usr/%{_libdir}
+./configure \
+    --exec-prefix=$PWD/build/usr \
+    --libdir=$PWD/build/usr/%{_libdir} \
+    --enable-shared \
+    --ncurses-dynamic \
+    --arch=none \
+%ifarch %{ix86}
+    --force-sse2=no \
+%endif
 make build VERSION=%{version}
 
 %install
