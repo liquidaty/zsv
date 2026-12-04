@@ -37,7 +37,7 @@ __attribute__((always_inline)) static inline
         }
       }
     }
-    if (data->no_trim_whitespace)
+    if (!data->no_trim_whitespace)
       utf8_value = (unsigned char *)zsv_strtrim(utf8_value, &len);
   }
   *lenp = len;
