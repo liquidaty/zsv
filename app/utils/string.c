@@ -252,17 +252,25 @@ int zsv_strcasestr_folded(const unsigned char *hay, size_t len, const int32_t *f
   return 0;
 }
 
+// Unicode White_Space: categories Zs, Zl, Zp plus the Cc controls TAB, LF, VT, FF, CR and NEL.
+// In ASCII, Zs is only SPACE and Zl/Zp are empty, so ASCII skips the category lookup
+__attribute__((always_inline)) static inline int zsv_codepoint_is_trim_space(utf8proc_int32_t codepoint) {
+  if (codepoint < 0x80)
+    return codepoint == ' ' || (codepoint >= 0x09 && codepoint <= 0x0D);
+  if (codepoint == 0x85)
+    return 1;
+  utf8proc_category_t category = utf8proc_category(codepoint);
+  return category == UTF8PROC_CATEGORY_ZS || category == UTF8PROC_CATEGORY_ZL || category == UTF8PROC_CATEGORY_ZP;
+}
+
 __attribute__((always_inline)) static inline const unsigned char *zsv_strtrim_left_inline(
   const char unsigned *restrict s, size_t *lenp) {
   utf8proc_ssize_t bytes_read;
   utf8proc_int32_t codepoint = 0;
   size_t len = *lenp;
-  utf8proc_category_t category;
 
   // trim front
-  while ((bytes_read = zsv_strnext(s, len, &codepoint)) > 0 &&
-         ((category = utf8proc_category(codepoint)) == UTF8PROC_CATEGORY_ZS || category == UTF8PROC_CATEGORY_ZL ||
-          category == UTF8PROC_CATEGORY_ZP)) {
+  while ((bytes_read = zsv_strnext(s, len, &codepoint)) > 0 && zsv_codepoint_is_trim_space(codepoint)) {
     s += bytes_read;
     len -= bytes_read;
   }
@@ -275,12 +283,9 @@ __attribute__((always_inline)) static inline const unsigned char *zsv_strtrim_ri
   utf8proc_ssize_t bytes_read;
   utf8proc_int32_t codepoint = 0;
   size_t len = *lenp;
-  utf8proc_category_t category;
 
   // trim back
-  while ((bytes_read = zsv_strlast(s, len, (int32_t *)&codepoint)) > 0 &&
-         ((category = utf8proc_category(codepoint)) == UTF8PROC_CATEGORY_ZS || category == UTF8PROC_CATEGORY_ZL ||
-          category == UTF8PROC_CATEGORY_ZP)) {
+  while ((bytes_read = zsv_strlast(s, len, (int32_t *)&codepoint)) > 0 && zsv_codepoint_is_trim_space(codepoint)) {
     len -= bytes_read;
   }
   *lenp = len;

@@ -639,7 +639,7 @@ test-quoted-nonstandard: ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_s
 	@${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} --parser compat ${TEST_DATA_DIR}/test/quoted_nonstandard.csv ${REDIRECT} ${TMP_DIR}/$@-select-compat.out
 	@${CMP} ${TMP_DIR}/$@-select-compat.out expected/test-quoted-nonstandard-select.out && ${TEST_PASS} || ${TEST_FAIL}
 
-test-select test-select-pull: test-% : test-onlycrlf-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
+test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
 
 # --stdin-filename: apply file properties saved under the given path to stdin input;
 # the path need not exist (only its .zsv/data cache does), an explicit
@@ -679,6 +679,16 @@ test-stdin-filename-sql: ${BUILD_DIR}/bin/zsv_sql${EXE} ${BUILD_DIR}/bin/zsv_pro
 	@${PREFIX} ${BUILD_DIR}/bin/zsv_prop${EXE} ${TMP_DIR}/$@/file.csv -d 2 >/dev/null
 	@h=`${PREFIX} $< --stdin-filename ${TMP_DIR}/$@/file.csv - 'select * from data' < ${TMP_DIR}/$@/data.csv | head -1 | ${STRIP_CR}`; [ "$$h" = "Col A,Type B" ] && ${TEST_PASS} || ${TEST_FAIL}
 
+
+# default trim strips every Unicode White_Space char at cell edges (incl. TAB..CR and NEL);
+# -w then has nothing left to turn into a leading space; -W keeps edges; -e re-trims only when trimming
+test-trim-select test-trim-select-pull: test-trim-% : ${BUILD_DIR}/bin/zsv_%${EXE}
+	@${TEST_INIT}
+	@printf '\ta\t,\tb\t, c \n\tax\t,"\v\fbx\f\v",\302\205cx\302\205\n' > ${TMP_DIR}/$@.csv
+	@printf 'a,"x\n"\n' > ${TMP_DIR}/$@-nl.csv
+	@(for opt in '' -w -W; do ${PREFIX} $< $$opt ${TMP_DIR}/$@.csv; done; \
+	  ${PREFIX} $< -e ' ' ${TMP_DIR}/$@-nl.csv; ${PREFIX} $< -W -e ' ' ${TMP_DIR}/$@-nl.csv) ${REDIRECT} ${TMP_DIR}/$@.out
+	@${CMP} ${TMP_DIR}/$@.out expected/test-trim-select.out && ${TEST_PASS} || ${TEST_FAIL}
 test-merge-select test-merge-select-pull: test-merge-% : ${BUILD_DIR}/bin/zsv_%${EXE}
 	@${TEST_INIT}
 	@${PREFIX} $< --merge ${TEST_DATA_DIR}/test/select-merge.csv ${REDIRECT} ${TMP_DIR}/test-merge-%.out
@@ -1052,6 +1062,9 @@ ifneq ($(ZSV_NO_ONLY_CRLF),1)
 	@${CMP} ${TMP_DIR}/$@.out2 expected/$@.out2 && ${TEST_PASS} || ${TEST_FAIL}
 	@${PREFIX} $< --only-crlf ../../data/test/crlf-2.csv > ${TMP_DIR}/$@.out3
 	@${CMP} ${TMP_DIR}/$@.out3 expected/$@.out3 && ${TEST_PASS} || ${TEST_FAIL}
+# -W keeps the cell-edge lone LF that the default trim removes
+	@${PREFIX} $< --only-crlf -W ../../data/test/crlf-2.csv > ${TMP_DIR}/$@.out4
+	@${CMP} ${TMP_DIR}/$@.out4 expected/$@.out4 && ${TEST_PASS} || ${TEST_FAIL}
 endif
 
 test-10-select-pull test-search-select-pull test-regex-select-pull test-onlycrlf-select-pull:
