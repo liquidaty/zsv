@@ -104,18 +104,17 @@ static enum zsv_status ZSV_SCAN_DELIM(struct zsv_scanner *scanner, unsigned char
 
   mask_total_offset = 0;
   mask = 0;
+  mask_last_start = 0;
   scanner->buffer_end = bytes_read;
   for (; i < bytes_read; i++) {
     if (UNLIKELY(mask == 0)) {
-      mask_last_start = i;
       if (VERY_LIKELY(i < bytes_chunk_end)) {
         // keep going until we get a delim or we are at the eof
         mask_total_offset = vec_delims(buff + i, bytes_read - i, &v.dl, &v.nl, &v.cr, &v.qt, &mask);
-        if (LIKELY(mask_total_offset != 0)) {
-          i += mask_total_offset;
-          if (VERY_UNLIKELY(mask == 0 && i == bytes_read))
-            break; // vector processing ended on exactly our buffer end
-        }
+        i += mask_total_offset;
+        mask_last_start = i; // mask is relative to the vector where vec_delims stopped
+        if (VERY_UNLIKELY(mask == 0 && i == bytes_read))
+          break; // vector processing ended on exactly our buffer end
       } else if (skip_next_delim) {
         skip_next_delim = 0;
         continue;

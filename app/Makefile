@@ -481,7 +481,7 @@ build: ${CLI}
 
 all: ${TARGETS}
 
-${LIBZSV_BUILD}:
+${LIBZSV_BUILD}: FORCE
 	${MAKE} -C ../src CONFIGFILE=${CONFIGFILEPATH} build DEBUG=${DEBUG}
 
 ${ZSV}: ${CLI}
@@ -506,6 +506,8 @@ ${BUILDS}: build-%: ${STANDALONE_PFX}%${EXE}
 ${CLEANS}: clean-%:
 	rm -f ${STANDALONE_PFX}$*${EXE}
 	rm -f ${BUILD_DIR}/*/*$*.o
+
+FORCE:
 
 .PHONY: all install cli build build-% clean clean-% test test-% lib-% check install-util-lib uninstall-util-lib clean-util-lib benchmark
 
