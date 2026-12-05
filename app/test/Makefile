@@ -586,7 +586,7 @@ worldcitiespop_mil.csv:
 worldcitiespop_mil.tsv: worldcitiespop_mil.csv ${BUILD_DIR}/bin/zsv_2tsv${EXE}
 	@${BUILD_DIR}/bin/zsv_2tsv${EXE} $< > $@
 
-test-count test-count-pull: test-% : test-1-% test-2-%
+test-count test-count-pull: test-% : test-1-% test-2-% test-longcell-%
 
 ifeq ($(ZSV_NO_PARALLEL),1)
   ifeq ($(HAVE_PCRE2_8),1)
@@ -639,7 +639,7 @@ test-quoted-nonstandard: ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_s
 	@${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} --parser compat ${TEST_DATA_DIR}/test/quoted_nonstandard.csv ${REDIRECT} ${TMP_DIR}/$@-select-compat.out
 	@${CMP} ${TMP_DIR}/$@-select-compat.out expected/test-quoted-nonstandard-select.out && ${TEST_PASS} || ${TEST_FAIL}
 
-test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
+test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-fixed-5-% test-longcell-fixed-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
 
 # --stdin-filename: apply file properties saved under the given path to stdin input;
 # the path need not exist (only its .zsv/data cache does), an explicit
@@ -1100,8 +1100,50 @@ else
 	@echo "  regex not available in this build"
 endif
 
-test-fixed-1-select-pull test-fixed-2-select-pull test-fixed-3-select-pull test-fixed-4-select-pull:
+test-fixed-1-select-pull test-fixed-2-select-pull test-fixed-3-select-pull test-fixed-4-select-pull test-fixed-5-select-pull test-longcell-fixed-select-pull:
 	@echo "$@: n/a"
+
+# rows whose row ends all fall after the input's last full SIMD vector (any width up to 64)
+test-fixed-5-select: ${BUILD_DIR}/bin/zsv_select${EXE}
+	@${TEST_INIT}
+	@dd if=/dev/zero bs=128 count=1 2>/dev/null | tr '\0' a > ${TMP_DIR}/$@.txt && printf '\nbb\ncc\n' >> ${TMP_DIR}/$@.txt
+	@${PREFIX} $< ${TMP_DIR}/$@.txt --fixed 1,3 ${REDIRECT} ${TMP_DIR}/$@.out
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# LONGCELL_ROWS cells of LONGCELL_LEN bytes with no delimiter, quote or row end. Linear scanning
+# takes well under a second. Rescanning each run from near its start costs about LEN^2/VECTOR_BYTES^2
+# vector loads per cell (minutes even with 64-byte vectors), so the watchdog kills it.
+LONGCELL_ROWS=2
+LONGCELL_LEN=16000000
+LONGCELL_TIMEOUT=10
+LONGCELL_FIXED=--fixed 2,10
+LONGCELL_CSV=${TMP_DIR}/longcell-${LONGCELL_LEN}.csv
+${LONGCELL_CSV}:
+	@mkdir -p ${TMP_DIR}
+	@dd if=/dev/zero bs=${LONGCELL_LEN} count=1 2>/dev/null | tr '\0' x > $@.cell && \
+	  [ `wc -c < $@.cell` -eq ${LONGCELL_LEN} ] && \
+	  (echo id,big; i=0; while [ $$i -lt ${LONGCELL_ROWS} ]; do i=$$((i + 1)); printf '%s,' $$i && cat $@.cell && echo || exit 1; done) > $@.tmp && \
+	  mv $@.tmp $@; rc=$$?; rm -f $@.cell $@.tmp; exit $$rc
+
+# $(call run_long_cells,command-without-output-redirect,output-file)
+# The buffer holds one row plus a little, so every row is scanned whole once it is shifted to the
+# buffer start. A buffer holding two rows would leave all rows but the first split across reads.
+# The watchdog polls once a second and kills the command after LONGCELL_TIMEOUT seconds.
+run_long_cells=${PREFIX} $(1) -B $$((${LONGCELL_LEN} + 4096)) ${LONGCELL_CSV} ${REDIRECT} $(2) & pid=$$!; \
+  n=0; while kill -0 $$pid 2>/dev/null && [ $$n -lt ${LONGCELL_TIMEOUT} ]; do sleep 1; n=$$((n + 1)); done; \
+  if [ $$n -ge ${LONGCELL_TIMEOUT} ] && kill -0 $$pid 2>/dev/null; then echo "$@: timed out after ${LONGCELL_TIMEOUT} s"; kill $$pid; fi; \
+  wait $$pid || ${TEST_FAIL}
+
+# --parser compat: the fast engine does not use the scanner under test
+test-longcell-count test-longcell-count-pull: test-longcell-% : ${BUILD_DIR}/bin/zsv_%${EXE} ${LONGCELL_CSV}
+	@${TEST_INIT}
+	@$(call run_long_cells,$< --parser compat,${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out expected/test-longcell-count.out && ${TEST_PASS} || ${TEST_FAIL}
+
+test-longcell-fixed-select: ${BUILD_DIR}/bin/zsv_select${EXE} ${LONGCELL_CSV}
+	@${TEST_INIT}
+	@$(call run_long_cells,$< ${LONGCELL_FIXED},${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 
 test-fixed-1-select: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}

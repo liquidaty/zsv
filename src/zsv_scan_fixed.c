@@ -34,29 +34,25 @@ static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, unsigned char
   memset(&cr_v, '\r', sizeof(zsv_uc_vector));
   zsv_uc_vector qt_v;
   memset(&qt_v, 0, sizeof(zsv_uc_vector));
-  size_t mask_total_offset = 0;
   zsv_mask_t mask = 0;
-  int mask_last_start = 0;
+  size_t mask_last_start = 0;
 
   scanner->buffer_end = bytes_read;
   for (size_t i = scanner->partial_row_length;; i++) {
     if (UNLIKELY(mask == 0)) {
-      mask_last_start = i;
-      if (LIKELY(i < bytes_chunk_end)) {
-        // keep going until we get a delim or we are at the eof
-        mask_total_offset = vec_delims(buff + i, bytes_read - i, &dl_v, &nl_v, &cr_v, &qt_v, &mask);
-        if (mask_total_offset)
-          i += mask_total_offset;
-      } else { // we only have a few bytes left, so manually parse
-        for (unsigned i2 = i; i2 < bytes_read; i2++)
-          if (strchr("\n\r", buff[i2]))
-            mask += 1 << (i2 - i);
-      }
+      if (LIKELY(i < bytes_chunk_end))
+        // skip token-free vectors; mask is relative to the vector where vec_delims stopped
+        i += vec_delims(buff + i, bytes_read - i, &dl_v, &nl_v, &cr_v, &qt_v, &mask);
+      if (mask == 0) // fewer than sizeof(zsv_uc_vector) bytes left: scan them bytewise
+        for (size_t i2 = i; i2 < bytes_read; i2++)
+          if (buff[i2] == '\n' || buff[i2] == '\r')
+            mask |= (zsv_mask_t)1 << (i2 - i);
       if (UNLIKELY(mask == 0))
         break;
+      mask_last_start = i;
     }
 
-    size_t next_offset = __builtin_ffs(mask);
+    size_t next_offset = NEXT_BIT(mask);
     i = mask_last_start + next_offset - 1;
     mask = clear_lowest_bit(mask);
 

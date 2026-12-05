@@ -40,7 +40,7 @@
 #define VECTOR_BYTES 64
 #define zsv_mask_t uint64_t
 #define movemask_pseudo(x) _mm512_movepi8_mask((__m512i)x)
-#define NEXT_BIT __builtin_ffsl
+#define NEXT_BIT __builtin_ffsll
 #endif
 #elif defined(__AVX2__) // have avx2, not avx512
 #include <immintrin.h>
