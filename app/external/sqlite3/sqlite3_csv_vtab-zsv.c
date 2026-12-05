@@ -580,10 +580,9 @@ static int zsvtabColumn(
 ){
   struct zsvCursor *pCur = (struct zsvCursor*)cur;
   struct zsv_cell c = zsv_get_cell(pCur->parser, i);
-  // SQLITE_STATIC is safe: the cell points into this cursor's own parser buffer,
-  // which stays valid until this cursor advances (zsvtabNext) or closes -- no
-  // other cursor can free it.
-  sqlite3_result_text(ctx, (char *)c.str, c.len, SQLITE_STATIC);
+  // the cell points into the parser buffer, which a later row overwrites, and
+  // SQLite may hold the value across rows (e.g. min()/max()), so it must copy
+  sqlite3_result_text(ctx, (char *)c.str, c.len, SQLITE_TRANSIENT);
   return SQLITE_OK;
 }
 
