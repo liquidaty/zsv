@@ -109,7 +109,8 @@ static enum zsv_status zsv_insert_string(struct zsv_scanner *scanner) {
   // return parse_bytes(scanner, bytes, len);
   size_t len = strlen(scanner->insert_string);
   size_t room = scanner->buff.size - scanner->partial_row_length; // >= 1: called before input fills the buffer
-  if (len >= room) { // the row end below needs one byte
+  // the row end below needs one byte
+  if (len >= room) {
     if (scanner->opts.overflow_error) {
       enum zsv_status stat = zsv_row_truncated(scanner);
       if (stat != zsv_status_ok)
