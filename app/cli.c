@@ -501,7 +501,10 @@ static enum zsv_ext_status run_extension(int argc, const char *argv[], struct zs
     struct zsv_execution_data ctx = {0};
     if ((stat = execution_context_init(&ctx, argc, argv)) == zsv_ext_status_ok) {
       struct zsv_opts opts;
-      zsv_args_to_opts(argc, argv, &ctx.argc, ctx.argv, &opts);
+      if (zsv_args_to_opts(argc, argv, &ctx.argc, ctx.argv, &opts) != zsv_status_ok) {
+        execution_context_free(&ctx);
+        return zsv_ext_status_other; // error already printed
+      }
       zsv_set_default_opts(opts);
       // need a corresponding zsv_set_default_custom_prop_handler?
 

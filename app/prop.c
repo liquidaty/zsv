@@ -965,8 +965,10 @@ int ZSV_MAIN_NO_OPTIONS_FUNC(ZSV_COMMAND)(int m_argc, const char *m_argv[]) {
         break;
       case zsv_prop_mode_default: {
         struct zsv_opts zsv_opts;
-        zsv_args_to_opts(m_argc, m_argv, &m_argc, m_argv, &zsv_opts);
-        err = zsv_prop_execute_default(filepath, &zsv_opts, opts);
+        if (zsv_args_to_opts(m_argc, m_argv, &m_argc, m_argv, &zsv_opts) != zsv_status_ok)
+          err = 1;
+        else
+          err = zsv_prop_execute_default(filepath, &zsv_opts, opts);
       } break;
       }
     }

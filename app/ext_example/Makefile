@@ -8,6 +8,9 @@ THIS_MAKEFILE:=$(lastword $(MAKEFILE_LIST))
 .SUFFIXES:
 .SUFFIXES: .o .c .a
 
+# Tests assume the built-in column and row size limits
+unexport ZSV_MAX_COLUMN_COUNT ZSV_MAX_ROW_SIZE
+
 CONFIGFILE ?= config.mk
 $(info Using config file ${CONFIGFILE})
 include ${CONFIGFILE}
@@ -160,6 +163,11 @@ ifeq ($(ZSVSHEET_BUILD),1)
   TESTS+=test-sheet-extension-1 test-sheet-extension-2
 endif
 
+# WSL passes a Windows executable only the variables WSLENV names
+ifneq ($(WIN),1)
+  TESTS+=test-extension-env-limits
+endif
+
 test: ${TESTS}
 
 test-extension-1: test-%: ${CLI} ${TARGET}
@@ -171,6 +179,13 @@ test-extension-2: test-%: ${CLI} ${TARGET}
 	@${TEST_INIT}
 	@${RUN_CLI} my-echo -t < ${TEST_DATA_DIR}/hi.txt > ${TMP_DIR}/$@.out
 	@${CMP} ${TMP_DIR}/$@.out test/expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# an invalid limit variable fails an extension command before it reads input
+test-extension-env-limits: ${CLI} ${TARGET}
+	@${TEST_INIT}
+	@ZSV_MAX_COLUMN_COUNT=7 ${RUN_CLI} my-echo < ${TEST_DATA_DIR}/quoted.csv > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  [ $$? -eq 5 ] && [ ! -s ${TMP_DIR}/$@.out ] && \
+	  grep -q 'ZSV_MAX_COLUMN_COUNT may not be less than 8 (got 7)' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
 
 test-extension-3: test-%: ${CLI} ${TARGET}
 	@${TEST_INIT}

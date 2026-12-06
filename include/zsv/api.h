@@ -13,9 +13,13 @@
 #define ZSV_ROW_MAX_SIZE_DEFAULT_S "64k"
 
 #define ZSV_MAX_COLS_DEFAULT 1024
+#define ZSV_MAX_COLS_MIN 8
 
 #define ZSV_ROW_MAX_SIZE_MIN 1024
 #define ZSV_ROW_MAX_SIZE_MIN_S "1024"
+
+/* the parse buffer is 2 x max row size, which must fit in unsigned */
+#define ZSV_ROW_MAX_SIZE_MAX (1u << 30)
 
 #define ZSV_MIN_SCANNER_BUFFSIZE 4096
 #define ZSV_DEFAULT_SCANNER_BUFFSIZE (1 << 18) // 256k
