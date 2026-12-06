@@ -108,7 +108,7 @@ endif
 ifneq ($(ZSV_NO_PARALLEL),1)
   TESTS+=test-parallel
 endif
-TESTS+=test-check
+TESTS+=test-check test-overflow-error
 ifneq ($(ZSV_EXTRAS),)
   TESTS+=test-limit-rows-pull
 endif
@@ -143,6 +143,7 @@ endif
 # Security regression test - only run when not cross-compiling
 ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-vuln-cve-underflow
+  TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-rng # host-compiled reference-vector check of zsv/utils/rng
   TESTS+=test-strcasestr # host-compiled unit test of the caseless UTF-8 search in zsv/utils/string
   TESTS+=test-eof-quote-chunk # host-compiled check of parse_bytes chunk boundaries inside a quoted cell
@@ -325,6 +326,18 @@ test-check-2: ${BUILD_DIR}/bin/zsv_check${EXE}
 	@${TEST_INIT}
 	@${PREFIX} $< --display-row ${TEST_DATA_DIR}/test/latin1.csv -o ${TMP_DIR}/$@.out && (echo "should have failed!") || true
 	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+test-overflow-error: ${BUILD_DIR}/bin/zsv_echo${EXE}
+	@${TEST_INIT}
+	@sh overflow-error.sh "$<" "${TMP_DIR}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
+
+test-overflow-error-api: ${TMP_DIR}/test_overflow_error${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+${TMP_DIR}/test_overflow_error${HOST_EXE}: test_overflow_error.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} -I../../include test_overflow_error.c -L${BUILD_DIR}/lib -lzsv -o $@
 
 # Security regression test for integer underflow vulnerability
 test-vuln-cve-underflow: ${TMP_DIR}/test_vuln_cve_underflow${HOST_EXE}
@@ -1357,7 +1370,20 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
-          test-sql-dupcol-nodup
+          test-sql-dupcol-nodup test-sql-minmax-buffer
+
+# min()/max() keep their best value across rows, so a cell must outlive the
+# parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
+# two max-size rows), so the 14 KB input refills it several times; column a has
+# its extremes in the first rows, column b spreads them through the file.
+test-sql-minmax-buffer: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@awk 'BEGIN{print "a,b"; print "a00000,m00001"; print "z99999,m00002"; \
+	  for(i=3;i<=1000;i++) printf "m%05d,%s%05d\n", i, substr("amz", i%3+1, 1), i}' > ${TMP_DIR}/$@.csv
+	@printf 'min(a),max(a),min(b),max(b)\na00000,z99999,a00003,z00998\n' > ${TMP_DIR}/$@.expected
+	@(${PREFIX} $< -r 2048 -B 4096 ${TMP_DIR}/$@.csv 'select min(a),max(a),min(b),max(b) from data' ${REDIRECT1} ${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+
 test-sql2: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@echo ${ARGS-sql} > ${TMP_DIR}/$@.sql

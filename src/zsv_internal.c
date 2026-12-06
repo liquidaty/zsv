@@ -125,6 +125,8 @@ struct zsv_scanner {
   unsigned char nonstandard : 1; // fast engine: set when input violates RFC 4180
                                  // (e.g. quote mid-unquoted-cell). Cold-path falls back
                                  // to COMPAT to match its byte-for-byte interpretation.
+  // set when opts.overflow_error aborted the parse; see zsv_cancelled_status()
+  unsigned char overflow_failed : 1;
 
   /* Column filter for the fast engine. When non-NULL, only columns
    * with needed_cols[col_ix] != 0 get full processing (quote normalization,
@@ -379,12 +381,64 @@ __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *sc
   zsv_clear_cell(scanner);
 }
 
+static void ignore_header_rows(void *ctx);
+
+/*
+ * Whether an oversize row fails under opts.overflow_error: rows discarded by
+ * rows_to_ignore, and the rest of a row already truncated, only warn
+ */
+static char zsv_overflow_is_error(const struct zsv_scanner *scanner) {
+  return scanner->opts.overflow_error && scanner->opts.row_handler != ignore_header_rows && !scanner->buffer_exceeded;
+}
+
+static void zsv_overflow_skip_row(void *ctx) {
+  (void)ctx;
+}
+
+/*
+ * Fail the current row under opts.overflow_error: abort, and keep the row from
+ * reaching the row handler, the progress callback or the max_rows check. The
+ * row-end code then returns zsv_status_cancelled as for any abort, and the API
+ * functions report it as zsv_status_overflow (zsv_cancelled_status()). This
+ * keeps the scan loops' code the same as without the option
+ */
+ZSV_NOINLINE ZSV_COLD static void zsv_overflow_fail(struct zsv_scanner *scanner) {
+  scanner->abort = 1;
+  scanner->overflow_failed = 1;
+  scanner->opts.row_handler = zsv_overflow_skip_row;
+#ifdef ZSV_EXTRAS
+  scanner->opts.progress.callback = NULL;
+  scanner->progress.max_rows = 0;
+#endif
+}
+
+/*
+ * Report a row that had more cells than max_columns: fail it (see
+ * zsv_overflow_fail()) if zsv_overflow_is_error(); otherwise warn
+ */
+ZSV_NOINLINE ZSV_COLD static void zsv_row_overflow(struct zsv_scanner *scanner) {
+  size_t count = scanner->row.allocated + scanner->row.overflow;
+  scanner->row.overflow = 0;
+  if (zsv_overflow_is_error(scanner)) {
+    scanner->errprintf(scanner->errf, "Error: number of columns (%zu) exceeds row max (%zu) in row %zu\n", count,
+                       scanner->row.allocated, scanner->data_row_count);
+    zsv_overflow_fail(scanner);
+  } else
+    scanner->errprintf(scanner->errf, "Warning: number of columns (%zu) exceeds row max (%zu)\n", count,
+                       scanner->row.allocated);
+}
+
+/*
+ * The status to report for an aborted parse: zsv_status_overflow if
+ * zsv_overflow_fail() caused the abort, otherwise zsv_status_cancelled
+ */
+static enum zsv_status zsv_cancelled_status(const struct zsv_scanner *scanner) {
+  return scanner->overflow_failed ? zsv_status_overflow : zsv_status_cancelled;
+}
+
 __attribute__((always_inline)) static inline enum zsv_status row_dl(struct zsv_scanner *scanner) {
-  if (VERY_UNLIKELY(scanner->row.overflow)) {
-    scanner->errprintf(scanner->errf, "Warning: number of columns (%zu) exceeds row max (%zu)\n",
-                       scanner->row.allocated + scanner->row.overflow, scanner->row.allocated);
-    scanner->row.overflow = 0;
-  }
+  if (VERY_UNLIKELY(scanner->row.overflow))
+    zsv_row_overflow(scanner);
   if (VERY_LIKELY(scanner->opts.row_handler != NULL)) // TO DO: disallow row_handler to be null; if null, set to dummy
     scanner->opts.row_handler(scanner->opts.ctx);
     // Note: scanner->data_row_count will be incremented AFTER this call
