@@ -253,6 +253,53 @@ __attribute__((always_inline)) static inline enum zsv_status fast_store_cell_and
     (scanner)->data_row_count++;                                                                                       \
   } while (0)
 
+#ifndef ZSV_NO_NONSTANDARD_CHECK
+/*
+ * Non-standard CSV (a quote inside an unquoted cell): the compat engine parses the rest of the
+ * input, starting at the cell in progress so that no cell is delivered twice.
+ */
+__attribute__((noinline)) static enum zsv_status fast_fallback_compat(struct zsv_scanner *scanner, unsigned char *buff,
+                                                                      size_t bytes_read) {
+  scanner->mode = ZSV_MODE_DELIM;
+  scanner->partial_row_length = scanner->cell_start;
+  scanner->quoted = 0; // compat restarts at a cell boundary (the skip-to-normal switch may have set UNCLOSED)
+  return zsv_scan_delim(scanner, buff, bytes_read - scanner->cell_start);
+}
+
+/*
+ * Whether the byte before position i allows a quote at i to open a quoted cell: a delimiter, CR, LF,
+ * or another quote (the `""` escape inside a quoted cell, which prefix-XOR sees as close+open)
+ */
+__attribute__((always_inline)) static inline int fast_quote_can_open_after(unsigned char prev, char delimiter) {
+  return prev == (unsigned char)delimiter || prev == '\r' || prev == '\n' || prev == '"';
+}
+
+/*
+ * 64-byte block at i: nonzero if a quote opens a quoted region (per prefix-XOR) somewhere other than a
+ * cell boundary. COMPAT treats such a quote as data (zsv_scan_delim.c), so the engines would diverge.
+ * all_delims: delimiter, CR and LF bits of the block.
+ */
+__attribute__((always_inline)) static inline int fast_block_has_stray_quote(struct zsv_scanner *scanner,
+                                                                            unsigned char *buff, size_t i,
+                                                                            uint64_t quotes, uint64_t state_mask,
+                                                                            uint64_t all_delims, char delimiter) {
+  uint64_t opening_quotes = quotes & state_mask;
+  uint64_t valid_prev = (all_delims | quotes) << 1;
+  if (fast_quote_can_open_after(i > 0 ? buff[i - 1] : (unsigned char)scanner->last, delimiter))
+    valid_prev |= 1ULL;
+  if (scanner->cell_start >= i && scanner->cell_start < i + 64)
+    valid_prev |= 1ULL << (scanner->cell_start - i);
+  return (opening_quotes & ~valid_prev) != 0;
+}
+
+/* scalar: nonzero if the quote at i, outside a quoted cell, is not at a cell boundary */
+__attribute__((always_inline)) static inline int fast_quote_is_stray(struct zsv_scanner *scanner, unsigned char *buff,
+                                                                     size_t i, char delimiter) {
+  return i != scanner->cell_start &&
+         !fast_quote_can_open_after(i > 0 ? buff[i - 1] : (unsigned char)scanner->last, delimiter);
+}
+#endif
+
 static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
   /* Guard: fall back for unsupported configurations */
   if (0
@@ -289,21 +336,10 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
   scanner->partial_row_length = 0;
   scanner->buffer_end = bytes_read;
 
-  /* Handle ZSV_PARSER_QUOTE_PENDING from previous buffer */
-  if (scanner->quoted & ZSV_PARSER_QUOTE_PENDING) {
-    scanner->quoted -= ZSV_PARSER_QUOTE_PENDING;
-    if (buff[i] != '"') {
-      scanner->quoted |= ZSV_PARSER_QUOTE_CLOSED;
-      scanner->quoted &= ~ZSV_PARSER_QUOTE_UNCLOSED;
-      scanner->quote_close_position = i - scanner->cell_start - 1;
-    } else {
-      scanner->quoted |= ZSV_PARSER_QUOTE_NEEDED;
-      scanner->quoted |= ZSV_PARSER_QUOTE_EMBEDDED;
-      i++;
-    }
-  }
-
-  int inside_quote = (scanner->quoted & ZSV_PARSER_QUOTE_UNCLOSED) ? 1 : 0;
+  /* quoted is 0 or UNCLOSED (zsv_scan() hands any other state to compat). inside_quote holds the quote state until the
+   * end-of-scan gate, so an UNCLOSED from the prior buffer does not outlive its cell */
+  int inside_quote = scanner->quoted ? 1 : 0;
+  scanner->quoted = 0;
   char delimiter = scanner->opts.delimiter;
 
   fast_vec_t v_comma = fast_vec_set1((unsigned char)delimiter);
@@ -322,7 +358,11 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
   if (scanner->skip_cells) {
     while (i + 64 <= bytes_read) {
       uint64_t commas, newlines, crs, quotes;
+#ifdef FAST_HAVE_SCAN_BLOCK_PAIRED // all four masks, the delimiters included for the stray-quote check
+      fast_scan_block_paired(buff + i, v_comma, v_nl, v_cr, v_qt, &commas, &newlines, &crs, &quotes);
+#else
       fast_scan_block(buff + i, v_comma, v_nl, v_cr, v_qt, &commas, &newlines, &crs, &quotes);
+#endif
       if (quote_char <= 0)
         quotes = 0;
 
@@ -335,6 +375,12 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
         uint64_t B = fast_prefix_xor(quotes);
         uint64_t state_mask = inside_quote ? ~B : B;
         inside_quote = (state_mask >> 63) & 1;
+#ifndef ZSV_NO_NONSTANDARD_CHECK
+        /* skip mode's cell_start is the row start: compat re-parses the row in progress */
+        if (UNLIKELY(quotes) && UNLIKELY(fast_block_has_stray_quote(scanner, buff, i, quotes, state_mask,
+                                                                    commas | newlines | crs, delimiter)))
+          return fast_fallback_compat(scanner, buff, bytes_read);
+#endif
 
         uint64_t valid_nl = newlines & ~state_mask;
         uint64_t valid_cr = crs & ~state_mask;
@@ -391,6 +437,10 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
             else
               inside_quote = 0;
           } else {
+#ifndef ZSV_NO_NONSTANDARD_CHECK
+            if (UNLIKELY(fast_quote_is_stray(scanner, buff, i, delimiter)))
+              return fast_fallback_compat(scanner, buff, bytes_read);
+#endif
             inside_quote = 1;
           }
           continue;
@@ -563,27 +613,11 @@ normal_parse:
        * already-loaded data (quotes, all_delims, state_mask). */
 #ifndef ZSV_NO_NONSTANDARD_CHECK
       if (UNLIKELY(quotes)) {
-        /* A bit is a "valid open position" if its preceding byte is a delim,
-         * CR, LF, OR another quote (the `""` escape sequence inside a quoted
-         * cell — prefix-XOR sees it as close+open, but it's standard CSV).
-         * Also valid: scanner->cell_start position itself. */
-        uint64_t opening_quotes = quotes & state_mask;
-        uint64_t valid_prev = (all_delims | quotes) << 1;
-        unsigned char prev_byte = i > 0 ? buff[i - 1] : (unsigned char)scanner->last;
-        if (prev_byte == (unsigned char)delimiter || prev_byte == '\r' || prev_byte == '\n' || prev_byte == '"')
-          valid_prev |= 1ULL;
-        if (scanner->cell_start >= i && scanner->cell_start < i + 64)
-          valid_prev |= 1ULL << (scanner->cell_start - i);
-        if (UNLIKELY(opening_quotes & ~valid_prev)) {
+        if (UNLIKELY(fast_block_has_stray_quote(scanner, buff, i, quotes, state_mask, all_delims, delimiter))) {
           /* Non-standard input: opening quote not at a cell boundary.
-           * The fast engine cannot safely continue — bail out before any
-           * cells from this block are emitted, so already-delivered rows
-           * remain valid. Caller should switch to ZSV_MODE_COMPAT. */
-          scanner->nonstandard = 1;
-          scanner->abort = 1;
-          scanner->scanned_length = i;
-          scanner->old_bytes_read = bytes_read;
-          return zsv_status_nonstandard_csv;
+           * No cell from this block has been emitted; compat takes over
+           * from the cell in progress. */
+          return fast_fallback_compat(scanner, buff, bytes_read);
         }
       }
 #endif
@@ -675,16 +709,8 @@ normal_parse:
         /* Non-standard check: opening quote must be at a cell boundary OR
          * immediately after another `"` (the `""` escape inside a quoted
          * cell — closed at the previous byte, reopens here). */
-        if (UNLIKELY(i != scanner->cell_start)) {
-          unsigned char prev = i > 0 ? buff[i - 1] : (unsigned char)scanner->last;
-          if (prev != (unsigned char)delimiter && prev != '\r' && prev != '\n' && prev != '"') {
-            scanner->nonstandard = 1;
-            scanner->abort = 1;
-            scanner->scanned_length = i;
-            scanner->old_bytes_read = bytes_read;
-            return zsv_status_nonstandard_csv;
-          }
-        }
+        if (UNLIKELY(fast_quote_is_stray(scanner, buff, i, delimiter)))
+          return fast_fallback_compat(scanner, buff, bytes_read);
 #endif
         inside_quote = 1;
       }

@@ -769,7 +769,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     data.any_clean = !data.no_trim_whitespace || data.clean_white || data.embedded_lineend || data.unescape;
 
     // apply fixed offsets (whether from --fixed arg or --fixed-auto detection)
-    if (data.fixed.count && zsv_set_fixed_offsets(data.parser, data.fixed.count, data.fixed.offsets) != zsv_status_ok)
+    if (data.fixed.count &&
+        (stat = zsv_set_fixed_offsets(data.parser, data.fixed.count, data.fixed.offsets)) != zsv_status_ok)
       data.cancelled = 1;
 
     zsv_handle_ctrl_c_signal();

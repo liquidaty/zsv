@@ -121,10 +121,7 @@ struct zsv_scanner {
   unsigned char have_cell : 1;
   unsigned char started : 1;
 
-  unsigned char skip_cells : 1;  // fast engine: skip cell storage, just count rows
-  unsigned char nonstandard : 1; // fast engine: set when input violates RFC 4180
-                                 // (e.g. quote mid-unquoted-cell). Cold-path falls back
-                                 // to COMPAT to match its byte-for-byte interpretation.
+  unsigned char skip_cells : 1; // fast engine: skip cell storage, just count rows
 
   /* Column filter for the fast engine. When non-NULL, only columns
    * with needed_cols[col_ix] != 0 get full processing (quote normalization,
@@ -518,6 +515,10 @@ static enum zsv_status zsv_scan(struct zsv_scanner *scanner, unsigned char *buff
     // return zsv_status_row or zsv_status_ok (next call to parse_more)
     return zsv_scan_delim_pull(scanner, buff, bytes_read);
   case ZSV_MODE_DELIM_FAST:
+    // compat continues a cut row's remainder, and any cell it left with quote state beyond
+    // UNCLOSED (the only state the fast engine carries between buffers)
+    if (VERY_UNLIKELY(scanner->buffer_exceeded || (scanner->quoted & ~ZSV_PARSER_QUOTE_UNCLOSED)))
+      return zsv_scan_delim(scanner, buff, bytes_read);
     return zsv_scan_delim_fast(scanner, buff, bytes_read);
   default:
     return zsv_scan_delim(scanner, buff, bytes_read);
