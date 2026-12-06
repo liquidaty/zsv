@@ -626,11 +626,14 @@
       let exitCode = 1;
       console_.disable();
       sheetKeys.length = 0;
+      // keep focus in sheet's terminal while it runs: the console takes it back as it finishes the command
+      const holdFocus = (e) => { if (!overlay.contains(e.target)) sheetTerm.focus(); };
       try {
         const term = await sheetTerminal();
         term.reset();
         overlay.style.display = 'block'; // keys typed from here on reach sheet once it starts
         sheetFit.fit();
+        document.addEventListener('focusin', holdFocus);
         term.focus();
         await loadOnce(iOS() ? 'non-simd/zsv_sheet.em.js' : 'zsv_sheet.em.js');
         exitCode = await new Promise(async (resolve, reject) => {
@@ -689,6 +692,7 @@
       } catch (e) {
         messages.push([true, String(e)]);
       } finally {
+        document.removeEventListener('focusin', holdFocus);
         overlay.style.display = 'none';
         console_.enable();
         console_.focus();

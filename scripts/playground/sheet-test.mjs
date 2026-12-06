@@ -157,6 +157,8 @@ async function test(base) {
     await keys('G'); // typed as sheet starts: reaches it once it reads keys
     await expectScreen('zsv sheet runs again in a new instance, keeping keys typed as it starts',
       (l, s) => /\bid\b/.test(l[0]) && s.includes('row-300'));
+    await page.waitForTimeout(500); // the console finishing the command must not take focus back
+    await until('keys go to sheet on a second run', () => document.activeElement?.classList.contains('xterm-helper-textarea'));
     await command(':q');
     await until('and returns to the console again', () => !window.zsvSheetPage.running());
 
