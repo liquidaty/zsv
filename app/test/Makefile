@@ -118,6 +118,8 @@ TESTS+=test-rename-select
 TESTS+=test-quoted-nonstandard
 TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit
 TESTS+=test-fixed-max-columns
+TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
+TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options
 TESTS+=test-tab-auto-recognize
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
@@ -708,19 +710,96 @@ test-fast-quote-across-buffers: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/b
 	  ${PREFIX} ${BUILD_DIR}/bin/zsv_echo${EXE} --parser compat ${TMP_DIR}/$@.$$f.$$p.raw > ${TMP_DIR}/$@.$$f.$$p || exit 1; \
 	done; ${CMP} ${TMP_DIR}/$@.$$f.fast ${TMP_DIR}/$@.$$f.compat || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
 
-# More fixed-width columns (given or detected) than max columns: select fails with no output
+# More fixed-width columns (given or detected) than max columns: select fails with no output and
+# one error line (the auto-detection preview is not then parsed as CSV)
 test-fixed-max-columns: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
 	@(for o in "--fixed 1,3,5,7,9,11,13,15,17,19" "--fixed-auto"; do \
-	  if ${PREFIX} $< $$o -c 8 ${TEST_DATA_DIR}/test/fixed_ten_columns.txt > ${TMP_DIR}/$@.out 2>/dev/null; then exit 1; fi; \
-	  test ! -s ${TMP_DIR}/$@.out || exit 1; \
-	done) && ${TEST_PASS} || ${TEST_FAIL}
+	  if ${PREFIX} $< $$o -c 8 ${TEST_DATA_DIR}/test/fixed_ten_columns.txt > ${TMP_DIR}/$@.out 2>${TMP_DIR}/$@.err; then exit 1; fi; \
+	  test ! -s ${TMP_DIR}/$@.out && test `wc -l < ${TMP_DIR}/$@.err` -eq 1 || exit 1; \
+	done; \
+	if ${PREFIX} $< --fixed-auto -c 8 ${TEST_DATA_DIR}/loans_1.csv > ${TMP_DIR}/$@.out 2>${TMP_DIR}/$@.err; then exit 1; fi; \
+	test `wc -l < ${TMP_DIR}/$@.err` -eq 1) && ${TEST_PASS} || ${TEST_FAIL}
 
 # -L 1 with an inserted header row: the header is the one row read
 test-header-row-limit: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
 	@${PREFIX} $< -L 1 -0 h1,h2 ${TEST_DATA_DIR}/test/quote_mid_cell.csv > ${TMP_DIR}/$@.out && \
 	printf 'h1,h2\n' | ${CMP} ${TMP_DIR}/$@.out - && ${TEST_PASS} || ${TEST_FAIL}
+
+# count --parser fast gives compat's count: with the row-only scan (from the second buffer on), a
+# CRLF split across 64-byte blocks or buffers is one row end (select-merge.csv is larger than the
+# default buffer); and input that ends with a row end at the end of a 64-byte block has no extra row
+FAST_CRLF_SMALL_BUFFER_FILES=test/crlf-line-ending test/mixed-line-endings stack2-2 test/crlf_quoted_cells
+test-fast-count-row-ends: ${BUILD_DIR}/bin/zsv_count${EXE}
+	@${TEST_INIT}
+	@(for f in ${FAST_CRLF_SMALL_BUFFER_FILES} test/select-merge test/rows_64_bytes; do \
+	  case " ${FAST_CRLF_SMALL_BUFFER_FILES} " in *" $$f "*) b="-r 1024 -B 4096";; *) b="";; esac; \
+	  ${PREFIX} $< ${TEST_DATA_DIR}/$$f.csv --parser fast $$b > ${TMP_DIR}/$@.fast 2>&1 && \
+	  ${PREFIX} $< ${TEST_DATA_DIR}/$$f.csv --parser compat $$b > ${TMP_DIR}/$@.compat 2>&1 && \
+	  ${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# An overwrite value on a header cell is a value: select keeps its quotes under either parser
+test-select-overwrite-header: ${BUILD_DIR}/bin/zsv_select${EXE}
+ifneq ($(ZSV_EXTRAS),)
+	@${TEST_INIT}
+	@rm -rf ${TMP_DIR}/$@ && mkdir -p ${TMP_DIR}/$@/.zsv/data/t.csv && printf 'a,b\n1,2\n' > ${TMP_DIR}/$@/t.csv
+	@sqlite3 ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3 "create table overwrites(row integer, column integer, value string, timestamp varchar(25), author varchar(25)); insert into overwrites values(0, 0, '\"x\"', null, null);"
+	@(for p in fast compat; do ${PREFIX} $< --parser $$p --apply-overwrites ${TMP_DIR}/$@/t.csv | head -1 | grep -qx '"""x""",b' || exit 1; done) && \
+	${TEST_PASS} || ${TEST_FAIL}
+endif
+
+# A quoted header cell: select --parser fast writes and matches it unquoted, as compat does, also
+# when header rows are merged (-d)
+test-fast-header-quoted: ${BUILD_DIR}/bin/zsv_select${EXE} ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv
+	@${TEST_INIT}
+	@(for b in "" "-r 1024 -B 4096"; do for p in fast compat; do \
+	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p $$b 2>/dev/null | head -1 > ${TMP_DIR}/$@.$$p && \
+	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p $$b -- 'Total saldo' 2>/dev/null | head -1 >> ${TMP_DIR}/$@.$$p || exit 1; \
+	done; ${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat || exit 1; done) && \
+	${CMP} ${TMP_DIR}/$@.fast expected/$@.out && \
+	(for p in fast compat; do printf '"A b",c\n"x",y\n1,2\n' | ${PREFIX} $< --parser $$p -d 2 > ${TMP_DIR}/$@.d.$$p || exit 1; done) && \
+	${CMP} ${TMP_DIR}/$@.d.fast ${TMP_DIR}/$@.d.compat && ${TEST_PASS} || ${TEST_FAIL}
+
+# --fixed-auto where a later line starts a word under a space in the first: one column per word
+# start of all lines merged
+test-fixed-auto-merged: ${BUILD_DIR}/bin/zsv_select${EXE}
+	@${TEST_INIT}
+	@${PREFIX} $< --fixed-auto ${TEST_DATA_DIR}/test/fixed_auto_merge.txt > ${TMP_DIR}/$@.out 2>&1 && \
+	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# Invalid UTF-8 (Latin-1 bytes) counts one column per byte; head caps the output if padding runs away
+test-pretty-invalid-utf8: ${BUILD_DIR}/bin/zsv_pretty${EXE}
+	@${TEST_INIT}
+	@(for p in fast compat; do \
+	  ${PREFIX} $< --parser $$p ${TEST_DATA_DIR}/test/latin1.csv | head -c 65536 > ${TMP_DIR}/$@.$$p && \
+	  ${CMP} ${TMP_DIR}/$@.$$p expected/$@.out || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# Rows of only "" fields are blank in both engines: skipped as empty header rows
+test-blank-quoted-rows: ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_select${EXE}
+	@${TEST_INIT}
+	@(for c in count select; do for p in fast compat; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} ${TEST_DATA_DIR}/test/blank_quoted_rows.csv --parser $$p > ${TMP_DIR}/$@.$$c.$$p 2>&1 || exit 1; \
+	done; ${CMP} ${TMP_DIR}/$@.$$c.fast ${TMP_DIR}/$@.$$c.compat || exit 1; done) && \
+	${CMP} ${TMP_DIR}/$@.count.fast expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# Rows 3, 6 and 9 are cut at the buffer size: each warning names its own row
+test-cut-row-numbers: ${BUILD_DIR}/bin/zsv_select${EXE}
+	@${TEST_INIT}
+	@(for p in fast compat; do \
+	  ${PREFIX} $< ${TEST_DATA_DIR}/test/cut_rows.csv --parser $$p -r 1024 -B 4096 2>${TMP_DIR}/$@.$$p >/dev/null && \
+	  ${CMP} ${TMP_DIR}/$@.$$p expected/$@.out || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# The standalone select help lists only options select accepts (-C and -L,--max-row-size are not)
+test-select-help-options: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_select-pull${EXE}
+	@${TEST_INIT}
+	@(for c in select select-pull; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} --help > ${TMP_DIR}/$@.out 2>&1 && \
+	  ! grep -q -e '-L,--max-row-size' -e '-C <' ${TMP_DIR}/$@.out || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
 
 test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-fixed-5-% test-longcell-fixed-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
 

@@ -237,7 +237,7 @@ static size_t is_newline(const unsigned char *utf8, int wchar_len) {
 }
 
 // utf8_bytes_up_to_max_width: return number of bytes used up to a maximum screen width
-// set to the actual width used
+// set to the actual width used. An invalid UTF-8 byte counts as one byte of width 1
 static size_t utf8_bytes_up_to_max_width_and_replace_newlines(unsigned char *str1, size_t len1, size_t max_width,
                                                               size_t *used_width, int *err) {
   utf8proc_int32_t codepoint1;
@@ -246,20 +246,20 @@ static size_t utf8_bytes_up_to_max_width_and_replace_newlines(unsigned char *str
   int this_char_width = 0;
   size_t bytes_so_far = 0;
   while (bytes_so_far < len1) {
-    bytes_read1 = utf8proc_iterate((utf8proc_uint8_t *)str1 + bytes_so_far, len1, &codepoint1);
-    if (!bytes_read1) {
+    bytes_read1 =
+      utf8proc_iterate((utf8proc_uint8_t *)str1 + bytes_so_far, (utf8proc_ssize_t)(len1 - bytes_so_far), &codepoint1);
+    if (bytes_read1 <= 0) { // a negative error code on invalid UTF-8
       bytes_read1 = 1;
       *err = 1;
       this_char_width = 1;
     } else if (is_newline(str1 + bytes_so_far, bytes_read1)) {
       memset((void *)(str1 + bytes_so_far), ' ', bytes_read1);
       continue;
-    } else {
+    } else
       this_char_width = utf8proc_charwidth(codepoint1);
-      if (width_so_far + this_char_width > max_width) {
-        *used_width = width_so_far;
-        return bytes_so_far;
-      }
+    if (width_so_far + this_char_width > max_width) {
+      *used_width = width_so_far;
+      return bytes_so_far;
     }
     width_so_far += this_char_width;
     bytes_so_far += bytes_read1;
@@ -316,7 +316,7 @@ void zsv_pretty_write_cell(unsigned char *buff, size_t bytes, struct zsv_pretty_
     }
 
     if (data->markdown_pad || (!data->markdown && !last_column)) {
-      size_t remaining = max_width - used_width;
+      size_t remaining = used_width < max_width ? max_width - used_width : 0;
       while (remaining) {
         data->write((unsigned char *)" ", 1, 1, data->write_arg);
         data->line.printed++;

@@ -142,6 +142,11 @@ static const struct match_case match_cases[] = {
   {{"cmd", "-u", "xyz"}, zsv_arg_err, 2, NULL},
   {{"cmd", "-0", ""}, zsv_arg_err, 2, NULL},
   {{"cmd", "-L", "0"}, zsv_arg_err, 2, NULL},
+  // values past the field's range are rejected rather than wrapped (unsigned, or a 32-bit long)
+  {{"cmd", "-c", "4294968320"}, zsv_arg_err, 2, NULL},
+  {{"cmd", "-R", "4294967297"}, zsv_arg_err, 2, NULL},
+  {{"cmd", "-r", "4294968320"}, zsv_arg_err, 2, NULL},
+  {{"cmd", "-B", "99999999999999999999"}, zsv_arg_err, 2, NULL},
   {{"cmd", "--stdin-filename"}, zsv_arg_err, 1, NULL},
   {{"cmd", "--stdin-filename", ""}, zsv_arg_err, 2, NULL},
   {{"cmd", "--stdin-filename", "-"}, zsv_arg_err, 2, NULL},

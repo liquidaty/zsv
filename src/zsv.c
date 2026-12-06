@@ -202,12 +202,16 @@ enum zsv_status zsv_set_column_filter(zsv_parser parser, const unsigned int *col
 
 ZSV_EXPORT
 void zsv_set_skip_cells(zsv_parser parser, int skip) {
-  parser->skip_cells = skip ? 1 : 0;
+  if (!skip)
+    zsv_skip_cells_off(parser);
+  else // after a skip-off in the same row handler, zsv_scan() resumes from the next row in skip mode
+    parser->skip_cells = 1;
 }
 
 ZSV_EXPORT
 void zsv_abort(zsv_parser parser) {
   parser->abort = 1;
+  parser->skip_handoff = 0; // a skip-off in the same row handler must not undo this
 }
 
 ZSV_EXPORT
@@ -570,7 +574,9 @@ finish:
     if (!scanner->abort) {
       if (scanner->scanned_length > 0 && scanner->scanned_length >= scanner->cell_start)
         cell_dl(scanner, scanner->buff.buff + scanner->cell_start, scanner->scanned_length - scanner->cell_start);
-      if (scanner->have_cell) {
+      // the fast engine's SIMD path leaves have_cell set after a block that ends a row: also
+      // require a stored cell
+      if (scanner->have_cell && (scanner->row.used || scanner->row.overflow)) {
         if (row_dl(scanner))
           stat = zsv_cancelled_status(scanner);
       }
@@ -667,7 +673,10 @@ enum zsv_status zsv_parse_bytes(struct zsv_scanner *scanner, const unsigned char
   if (VERY_UNLIKELY(scanner->abort || scanner->finished))
     // e.g. after a cancel or the max-rows limit
     return zsv_status_cancelled;
-  enum zsv_status stat = zsv_status_ok;
+  enum zsv_status stat;
+  if (VERY_UNLIKELY(scanner->insert_string != NULL) && (stat = zsv_insert_string(scanner)) != zsv_status_ok)
+    return stat; // as in zsv_parse_more()
+  stat = zsv_status_ok;
   const unsigned char *cursor = bytes;
   while (len && stat == zsv_status_ok) {
     size_t capacity;

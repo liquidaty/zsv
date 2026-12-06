@@ -26,6 +26,7 @@
 #include <zsv/utils/writer.h>
 #include <zsv/utils/utf8.h>
 #include <zsv/utils/string.h>
+#include <zsv/utils/cell_unquote.h>
 #include <zsv/utils/mem.h>
 #include <zsv/utils/memmem.h>
 #include <zsv/utils/arg.h>
@@ -397,10 +398,18 @@ static void zsv_select_header_row(void *ctx) {
   unsigned int max_header_ix = 0;
   for (unsigned int i = 0; i < cols; i++) {
     struct zsv_cell cell = zsv_get_cell(data->parser, i);
+    if (zsv_cell_is_raw_quoted(&cell)) // header names are values: unquote the fast engine's raw cell
+      zsv_cell_unquote_raw(&cell);
     if (UNLIKELY(data->any_clean != 0))
       cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
     if (i < data->opts->max_columns) {
-      data->header_names[i] = zsv_memdup(cell.str, cell.len);
+      if (!(data->header_names[i] = zsv_memdup(cell.str, cell.len))) {
+        zsv_printerr(1, "Out of memory!");
+        data->header_name_count = i; // free the names already copied
+        data->header_failed = 1;
+        data->cancelled = 1;
+        return;
+      }
       max_header_ix = i + 1;
     }
   }
@@ -778,7 +787,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     enum zsv_status p_stat = zsv_status_ok;
     if (data.sample.size && !data.sample.reservoir && !data.cancelled)
       p_stat = stat = zsv_select_sample_count(&data, preview_buff_len);
-    if (p_stat == zsv_status_ok && preview_buff_len)
+    if (p_stat == zsv_status_ok && preview_buff_len && !data.cancelled)
       p_stat = zsv_parse_bytes(data.parser, preview_buff, preview_buff_len);
 
     while (p_stat == zsv_status_ok && !zsv_signal_interrupted && !data.cancelled)

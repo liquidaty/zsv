@@ -155,6 +155,9 @@ struct zsv_opts {
    * before the subsequent row is parsed. Not called when `overflow_error`
    * is set: parsing stops at such a row instead
    *
+   * Unlike the other handlers, it is passed the parser (a `zsv_parser`), not
+   * `ctx`; read the remainder's cells with zsv_cell_count() and zsv_get_cell()
+   *
    * Note: we considered adding a callback that would be called before the initial
    * `row_handler()` call, in the event that a subsequent `overflow_row_handler()`
    * call was anticipated. Because this scenario occurs so infrequently, we
@@ -188,13 +191,15 @@ struct zsv_opts {
 
   /**
    * Caller can specify its own buffer for the parser to use of at least
-   * ZSV_MIN_SCANNER_BUFFSIZE (4096) in size. If not provided, an internal
+   * ZSV_MIN_SCANNER_BUFFSIZE (4096) in size; zsv_new() fails if `buffsize` is
+   * smaller. The parser never resizes it, so `max_row_size` does not apply:
+   * rows longer than the buffer are cut. If not provided, an internal
    * buffer is allocated
    */
   unsigned char *buff;
 
   /**
-   * If caller specifies its own buffer, this should be its size
+   * If caller specifies its own buffer, this must be its size
    * Otherwise, this can be specified as the size of the internal buffer that
    * will be created, subject to increase if/as appropriate if max_row_size
    * is specified. Defaults to 256k

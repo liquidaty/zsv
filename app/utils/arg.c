@@ -11,6 +11,7 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h> // SIZE_MAX
 #include <zsv.h>
 #include <zsv/utils/string.h>
 #include <zsv/utils/arg.h>
@@ -264,45 +265,53 @@ enum zsv_arg_match zsv_arg_to_opts(int argc, const char *argv[], int *arg_i, str
         else
           opts->insert_header_row = argv[i];
       } else {
-        /* arg = 'B', 'c', 'r', 'R', 'd', or 'L' (ZSV_EXTRAS only) */
-        long n = atol(val);
+        /* arg = 'B', 'c', 'r', 'R', 'd', or 'L' (ZSV_EXTRAS only). strtoll() is 64-bit on every
+         * target (long, as atol() returns, is 32-bit on wasm and Windows) and takes the same
+         * syntax as atol() */
+        errno = 0;
+        long long n = strtoll(val, NULL, 10);
+        // the range of the field set: unsigned for -c and -R, size_t for the others
+        unsigned long long n_max = arg == 'c' || arg == 'R' ? UINT_MAX : SIZE_MAX;
         if (n < 0)
-          err = fprintf(stderr, "Error: option %s value may not be less than zero (got %li\n", val, n);
+          err = fprintf(stderr, "Error: option %s value may not be less than zero (got %lli\n", val, n);
+        else if (errno == ERANGE || (unsigned long long)n > n_max)
+          err =
+            fprintf(stderr, "Error: option %s value may not be greater than %llu (got %s)\n", argv[i - 1], n_max, val);
 #ifdef ZSV_EXTRAS
         else if (arg == 'L') {
           if (n < 1)
             err = fprintf(stderr, "Error: max rows may not be less than 1 (got %s)\n", val);
           else
-            opts->max_rows = n;
+            opts->max_rows = (size_t)n;
         } else
 #endif
           if (arg == 'B') {
           if (n < ZSV_MIN_SCANNER_BUFFSIZE)
             err = fprintf(stderr, "Error: buff size may not be less than %u (got %s)\n", ZSV_MIN_SCANNER_BUFFSIZE, val);
           else
-            opts->buffsize = n;
+            opts->buffsize = (size_t)n;
         } else if (arg == 'c') {
           if (n < ZSV_MAX_COLS_MIN)
             err = fprintf(stderr, "Error: max column count may not be less than %u (got %s)\n", ZSV_MAX_COLS_MIN, val);
           else
-            opts->max_columns = n;
+            opts->max_columns = (unsigned)n;
         } else if (arg == 'r') {
           if (n < ZSV_ROW_MAX_SIZE_MIN)
             err =
               fprintf(stderr, "Error: max row size size may not be less than %u (got %s)\n", ZSV_ROW_MAX_SIZE_MIN, val);
-          else if ((unsigned long)n > ZSV_ROW_MAX_SIZE_MAX)
+          else if (n > ZSV_ROW_MAX_SIZE_MAX)
             err =
               fprintf(stderr, "Error: max row size may not be greater than %u (got %s)\n", ZSV_ROW_MAX_SIZE_MAX, val);
           else
-            opts->max_row_size = n;
+            opts->max_row_size = (unsigned)n;
         } else if (arg == 'd') {
           if (n < 8 && n >= 0)
-            opts->header_span = n;
+            opts->header_span = (unsigned)n;
           else
             err = fprintf(stderr, "Error: header_span must be an integer between 0 and 8\n");
         } else if (arg == 'R') {
           if (n >= 0)
-            opts->rows_to_ignore = n;
+            opts->rows_to_ignore = (unsigned)n;
           else
             err = fprintf(stderr, "Error: rows_to_skip must be >= 0\n");
         }

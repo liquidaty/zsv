@@ -6,7 +6,6 @@
 #include "sample.h"
 
 #define ZSV_SELECT_MAX_COLS_DEFAULT 1024
-#define ZSV_SELECT_MAX_COLS_DEFAULT_S "1024"
 
 struct zsv_select_search_str {
   struct zsv_select_search_str *next;

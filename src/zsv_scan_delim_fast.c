@@ -259,6 +259,7 @@ __attribute__((always_inline)) static inline enum zsv_status fast_store_cell_and
 __attribute__((noinline)) static enum zsv_status fast_fallback_compat(struct zsv_scanner *scanner, unsigned char *buff,
                                                                       size_t bytes_read) {
   scanner->mode = ZSV_MODE_DELIM;
+  scanner->skip_scanning = 0; // compat ignores skip_cells: a skip-off from its row handlers just clears it
   scanner->partial_row_length = scanner->cell_start;
   scanner->quoted = 0; // compat restarts at a cell boundary (the skip-to-normal switch may have set UNCLOSED)
   return zsv_scan_delim(scanner, buff, bytes_read - scanner->cell_start);
@@ -297,6 +298,22 @@ __attribute__((always_inline)) static inline int fast_quote_is_stray(struct zsv_
          !fast_quote_can_open_after(i > 0 ? buff[i - 1] : (unsigned char)scanner->last, delimiter);
 }
 #endif
+
+/*
+ * The skip-cells loop saw abort after the row handler for the row ending at pos - 1. Unless that
+ * handler turned skip_cells off (zsv_skip_cells_off()), the parse was cancelled. Otherwise return
+ * ok with skip_handoff still set and the scanner set so that zsv_scan() parses the rest of the
+ * buffer, from the next row, with cells. (A call here back into zsv_scan_delim_fast() would keep
+ * gcc from inlining it into zsv_scan(), which costs every fast parse)
+ */
+__attribute__((noinline)) static enum zsv_status fast_skip_stop(struct zsv_scanner *scanner, size_t pos) {
+  if (!scanner->skip_handoff)
+    return zsv_status_cancelled;
+  scanner->abort = 0;
+  scanner->quoted = 0; // a row end is outside any quoted cell
+  scanner->cell_start = scanner->row_start = scanner->partial_row_length = pos;
+  return zsv_status_ok;
+}
 
 static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
   /* Guard: fall back for unsupported configurations */
@@ -347,13 +364,22 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
 
   /*
    * Skip-cells mode: no cell storage, just count rows.
-   * Used when the caller doesn't need cell data (e.g. count, skip-head).
+   * Used when the caller doesn't need cell data (e.g. count, sample).
    *
-   * Uses SIMD to find row-ends and quotes in bulk. For blocks without
-   * quotes (common case), counts row-ends via popcount. For blocks
-   * with quotes, falls through to scalar processing.
+   * Uses SIMD to find row ends and quotes in bulk (prefix-XOR quote state)
+   * and calls the row handler at each row end; the scalar tail handles the
+   * bytes after the last full 64-byte block.
    */
-  if (scanner->skip_cells) {
+  if (UNLIKELY(scanner->skip_cells)) { // UNLIKELY lays the normal path out first (measured faster)
+    /* the handler sees no cells; zsv_scan() clears skip_scanning when this call returns */
+    scanner->skip_scanning = 1;
+    scanner->have_cell = 0;
+    scanner->row.used = 0;
+    /* an LF whose CR ended the previous buffer ends no row: the next row starts after it */
+    if (i == 0 && bytes_read && buff[0] == '\n' && scanner->last == '\r')
+      scanner->cell_start = scanner->row_start = 1;
+    /* bit 63: the byte before the block is a CR (an LF at bit 0 then ends no row) */
+    uint64_t prev_crs = (uint64_t)((i > 0 ? buff[i - 1] : (unsigned char)scanner->last) == '\r') << 63;
     while (i + 64 <= bytes_read) {
       uint64_t commas, newlines, crs, quotes;
 #ifdef FAST_HAVE_SCAN_BLOCK_PAIRED // all four masks, the delimiters included for the stray-quote check
@@ -382,7 +408,10 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
 
         uint64_t valid_nl = newlines & ~state_mask;
         uint64_t valid_cr = crs & ~state_mask;
-        uint64_t crlf_n = (valid_cr << 1) & valid_nl;
+        /* a CR inside quotes is followed by a byte inside quotes, which valid_nl excludes. One funnel
+         * shift (arm64 extr, x86 shld); measured faster than a bit-0 check or a carried bit */
+        uint64_t crlf_n = ((valid_cr << 1) | (prev_crs >> 63)) & valid_nl;
+        prev_crs = crs;
         uint64_t row_ends = valid_cr | (valid_nl & ~crlf_n);
 
         if (row_ends) {
@@ -398,8 +427,6 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
             scanner->data_row_count++;
             if (VERY_LIKELY(scanner->opts.row_handler != NULL))
               scanner->opts.row_handler(scanner->opts.ctx);
-            scanner->have_cell = 0;
-            scanner->row.used = 0;
 #ifdef ZSV_EXTRAS
             scanner->progress.cum_row_count++;
             if (VERY_UNLIKELY(scanner->progress.max_rows > 0 &&
@@ -409,7 +436,7 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
             }
 #endif
             if (VERY_UNLIKELY(scanner->abort))
-              return zsv_status_cancelled;
+              return fast_skip_stop(scanner, rowend_pos + 1);
             re &= re - 1; /* clear lowest set bit */
           }
           int last_bit = 63 - __builtin_clzll(row_ends);
@@ -418,85 +445,66 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
         }
 
         i += 64;
-        if (!scanner->skip_cells)
-          break;
-        continue;
       }
     }
 
     /* Scalar tail for skip_cells: handles remaining bytes */
-    if (scanner->skip_cells) {
-      for (; i < bytes_read; i++) {
-        unsigned char c = buff[i];
-        if (c == '"' && quote_char > 0) {
-          if (inside_quote) {
-            if (i + 1 < bytes_read && buff[i + 1] == '"')
-              i++;
-            else
-              inside_quote = 0;
-          } else {
+    for (; i < bytes_read; i++) {
+      unsigned char c = buff[i];
+      if (c == '"' && quote_char > 0) {
+        if (inside_quote) {
+          if (i + 1 < bytes_read && buff[i + 1] == '"')
+            i++;
+          else
+            inside_quote = 0;
+        } else {
 #ifndef ZSV_NO_NONSTANDARD_CHECK
-            if (UNLIKELY(fast_quote_is_stray(scanner, buff, i, delimiter)))
-              return fast_fallback_compat(scanner, buff, bytes_read);
+          if (UNLIKELY(fast_quote_is_stray(scanner, buff, i, delimiter)))
+            return fast_fallback_compat(scanner, buff, bytes_read);
 #endif
-            inside_quote = 1;
-          }
-          continue;
+          inside_quote = 1;
         }
-        if (inside_quote)
-          continue;
-        if (c == '\r' || (c == '\n' && (i == 0 ? scanner->last != '\r' : buff[i - 1] != '\r'))) {
-          scanner->data_row_count++;
-          scanner->cell_start = i + 1;
-          scanner->row_start = i + 1;
-          scanner->scanned_length = i + 1;
-          if (VERY_LIKELY(scanner->opts.row_handler != NULL))
-            scanner->opts.row_handler(scanner->opts.ctx);
-          scanner->have_cell = 0;
-          scanner->row.used = 0;
-#ifdef ZSV_EXTRAS
-          scanner->progress.cum_row_count++;
-          if (VERY_UNLIKELY(scanner->progress.max_rows > 0 &&
-                            scanner->progress.cum_row_count == scanner->progress.max_rows)) {
-            scanner->abort = 1;
-            return zsv_status_max_rows_read;
-          }
-#endif
-          if (VERY_UNLIKELY(scanner->abort))
-            return zsv_status_cancelled;
-          if (!scanner->skip_cells)
-            break;
-        } else if (c == '\n') {
-          scanner->cell_start = i + 1;
-          scanner->row_start = i + 1;
-        }
+        continue;
       }
-    }
-
-    if (!scanner->skip_cells && i < bytes_read) {
-      /* Sync scanner->quoted with the locally-tracked inside_quote state.
-       * The SIMD skip_cells loop updates inside_quote via prefix-XOR but
-       * does not update scanner->quoted until function exit. When skip_cells
-       * is cleared mid-buffer (e.g. at a parallel chunk boundary), we must
-       * persist the current state before transitioning to normal_parse,
-       * which reads scanner->quoted for its own quote tracking. */
       if (inside_quote)
-        scanner->quoted |= ZSV_PARSER_QUOTE_UNCLOSED;
-      else
-        scanner->quoted &= ~ZSV_PARSER_QUOTE_UNCLOSED;
-      goto normal_parse;
+        continue;
+      if (c == '\r' || (c == '\n' && (i == 0 ? scanner->last != '\r' : buff[i - 1] != '\r'))) {
+        scanner->data_row_count++;
+        scanner->cell_start = i + 1;
+        scanner->row_start = i + 1;
+        scanner->scanned_length = i + 1;
+        if (VERY_LIKELY(scanner->opts.row_handler != NULL))
+          scanner->opts.row_handler(scanner->opts.ctx);
+#ifdef ZSV_EXTRAS
+        scanner->progress.cum_row_count++;
+        if (VERY_UNLIKELY(scanner->progress.max_rows > 0 &&
+                          scanner->progress.cum_row_count == scanner->progress.max_rows)) {
+          scanner->abort = 1;
+          return zsv_status_max_rows_read;
+        }
+#endif
+        if (VERY_UNLIKELY(scanner->abort))
+          return fast_skip_stop(scanner, i + 1);
+      } else if (c == '\n') {
+        scanner->cell_start = i + 1;
+        scanner->row_start = i + 1;
+      }
     }
 
     if (inside_quote)
       scanner->quoted |= ZSV_PARSER_QUOTE_UNCLOSED;
     else
       scanner->quoted &= ~ZSV_PARSER_QUOTE_UNCLOSED;
+    /* the SIMD loop ends a CRLF row at the CR: start the next row after the LF, so that the LF is
+     * not carried into the next buffer as a row of its own */
+    if (scanner->row_start > 0 && scanner->row_start < bytes_read && buff[scanner->row_start] == '\n' &&
+        buff[scanner->row_start - 1] == '\r')
+      scanner->cell_start = ++scanner->row_start;
     scanner->scanned_length = i;
     scanner->old_bytes_read = bytes_read;
     return zsv_status_ok;
   }
 
-normal_parse:
   /* Process 64 bytes at a time */
   while (i + 64 <= bytes_read) {
     uint64_t commas, newlines, crs, quotes;

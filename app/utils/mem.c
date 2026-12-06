@@ -9,10 +9,10 @@
 #include <stdlib.h> // calloc
 #include <string.h> // memcpy
 
-/* zsv_memdup(): return copy with double-NULL terminator. caller must free() */
+/* zsv_memdup(): return copy with double-NULL terminator, or NULL if out of memory. caller must free() */
 void *zsv_memdup(const void *src, size_t n) {
   void *m = calloc(1, n + 2);
-  if (n)
+  if (m && n)
     memcpy(m, src, n);
   return m;
 }

@@ -522,7 +522,6 @@ static void zsv_select_header_row(struct zsv_select_data *data, zsv_parser p) {
 }
 
 #define ZSV_SELECT_MAX_COLS_DEFAULT 1024
-#define ZSV_SELECT_MAX_COLS_DEFAULT_S "1024"
 
 const char *zsv_select_usage_msg[] = {
   ZSV_USAGE_PROG " " APPNAME ": extracts and outputs specified columns",
@@ -572,11 +571,6 @@ const char *zsv_select_usage_msg[] = {
   "                                 occurrences",
   "  --whitespace-clean-no-newline: clean whitespace and remove embedded newlines",
   "  -W,--no-trim                 : do not trim whitespace",
-#ifndef ZSV_CLI
-  "  -C <max_num_of_columns>      : defaults to " ZSV_SELECT_MAX_COLS_DEFAULT_S,
-  "  -L,--max-row-size <n>        : set the maximum memory used for a single row",
-  "                                 Default: " ZSV_ROW_MAX_SIZE_MIN_S " (min), " ZSV_ROW_MAX_SIZE_DEFAULT_S " (max)",
-#endif
   "  -o <filename>                : filename to save output to",
   NULL,
 };
