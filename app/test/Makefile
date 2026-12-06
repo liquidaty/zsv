@@ -4,6 +4,8 @@
 # the harness running these tests may set) for all recipes. Tests that exercise
 # the AI_AGENT=TOON default set it explicitly per command (e.g. `AI_AGENT=1 ...`).
 unexport AI_AGENT
+# Tests assume the built-in column and row size limits
+unexport ZSV_MAX_COLUMN_COUNT ZSV_MAX_ROW_SIZE
 
 THIS_MAKEFILE_DIR:=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
 THIS_DIR:=$(shell basename "${THIS_MAKEFILE_DIR}")
@@ -131,6 +133,8 @@ TESTS+=test-2db-csv
 # Uniform unrecognized-option rejection across commands; execs the standalone
 # binaries directly, so native-only (like the redline/2db-csv orchestration above).
 TESTS+=test-unrecognized-option
+# the limit variables need the host environment, which emscripten's getenv does not see
+TESTS+=test-env-limits
 # --stdin-filename applies saved props to stdin input, so its tests pipe data via
 # stdin (< data.csv); emscripten's node sandbox has no usable stdin, so wire these
 # into the select/sql aggregates on native builds only. Left empty under emcc.
@@ -330,6 +334,10 @@ test-check-2: ${BUILD_DIR}/bin/zsv_check${EXE}
 test-overflow-error: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
 	@sh overflow-error.sh "$<" "${TMP_DIR}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
+
+test-env-limits: ${BUILD_DIR}/bin/zsv_echo${EXE} ${BUILD_DIR}/bin/zsv_prop${EXE}
+	@${TEST_INIT}
+	@sh env-limits.sh $^ "${TMP_DIR}" && ${TEST_PASS} || ${TEST_FAIL}
 
 test-overflow-error-api: ${TMP_DIR}/test_overflow_error${HOST_EXE}
 	@${TEST_INIT}

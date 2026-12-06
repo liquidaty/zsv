@@ -206,7 +206,8 @@ struct zsv_opts {
   /**
    * Maximum number of columns to parse. defaults to 1024
    *
-   * cli option: -c,--max-column-count
+   * cli option: -c,--max-column-count; zsv_get_default_opts() takes it from
+   * environment variable ZSV_MAX_COLUMN_COUNT if set
    */
   unsigned max_columns;
 
@@ -214,7 +215,8 @@ struct zsv_opts {
    * maximum row size can be used as an alternative way to specify the
    * internal buffer size, which will be at least as large as max_row_size * 2
    *
-   * cli option: -r,--max-row-size
+   * cli option: -r,--max-row-size; zsv_get_default_opts() takes it from
+   * environment variable ZSV_MAX_ROW_SIZE if set
    */
   unsigned max_row_size;
 

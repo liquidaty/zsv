@@ -30,6 +30,9 @@ static int max_columns(const struct zsv_opts *o) {
 static int max_row_size(const struct zsv_opts *o) {
   return o->max_row_size == ZSV_ROW_MAX_SIZE_MIN;
 }
+static int max_row_size_max(const struct zsv_opts *o) {
+  return o->max_row_size == ZSV_ROW_MAX_SIZE_MAX;
+}
 static int tab(const struct zsv_opts *o) {
   return o->delimiter == '\t';
 }
@@ -96,6 +99,8 @@ static const struct match_case match_cases[] = {
   {{"cmd", "--max-column-count", "9"}, zsv_arg_ok, 2, max_columns},
   {{"cmd", "-r", "1024"}, zsv_arg_ok, 2, max_row_size},
   {{"cmd", "--max-row-size", "1024"}, zsv_arg_ok, 2, max_row_size},
+  {{"cmd", "-r", "1073741824"}, zsv_arg_ok, 2, max_row_size_max},
+  {{"cmd", "-r", "1073741825"}, zsv_arg_err, 2, NULL},
   {{"cmd", "-t", "x"}, zsv_arg_ok, 1, tab},
   {{"cmd", "--tab-delim"}, zsv_arg_ok, 1, tab},
   {{"cmd", "-O", ";"}, zsv_arg_ok, 2, other_delim},
@@ -249,10 +254,32 @@ static void test_args_to_opts(void) {
   CHECK(zsv_args_to_opts(ARGC(missing), missing, &n, out, &o) == zsv_status_error, "-c without a value: error");
 }
 
+// ZSV_MAX_COLUMN_COUNT is read on first use and again after zsv_clear_default_opts()
+static void test_env_limit_reload(void) {
+  static char bad[] = "ZSV_MAX_COLUMN_COUNT=7", good[] = "ZSV_MAX_COLUMN_COUNT=2000", unset[] = "ZSV_MAX_COLUMN_COUNT=";
+  const char *argv[] = {"cmd"};
+  const char *out[1];
+  struct zsv_opts o;
+  int n;
+  putenv(bad);
+  zsv_clear_default_opts();
+  CHECK(zsv_args_to_opts(1, argv, &n, out, &o) == zsv_status_error && o.max_columns == ZSV_MAX_COLS_DEFAULT,
+        "invalid ZSV_MAX_COLUMN_COUNT: error, default kept");
+  putenv(good);
+  zsv_clear_default_opts();
+  CHECK(zsv_args_to_opts(1, argv, &n, out, &o) == zsv_status_ok && o.max_columns == 2000,
+        "after clear, ZSV_MAX_COLUMN_COUNT=2000 applied");
+  putenv(unset);
+  zsv_clear_default_opts();
+  CHECK(zsv_args_to_opts(1, argv, &n, out, &o) == zsv_status_ok && o.max_columns == ZSV_MAX_COLS_DEFAULT,
+        "after clear, empty ZSV_MAX_COLUMN_COUNT gives the default");
+}
+
 int main(void) {
   test_match();
   test_command_owns_its_values();
   test_args_to_opts();
+  test_env_limit_reload();
   if (failures)
     fprintf(stderr, "%d check(s) failed\n", failures);
   return failures;
