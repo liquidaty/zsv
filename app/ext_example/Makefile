@@ -183,8 +183,9 @@ test-extension-2: test-%: ${CLI} ${TARGET}
 # an invalid limit variable fails an extension command before it reads input
 test-extension-env-limits: ${CLI} ${TARGET}
 	@${TEST_INIT}
-	@ZSV_MAX_COLUMN_COUNT=7 ${RUN_CLI} my-echo < ${TEST_DATA_DIR}/quoted.csv > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
-	  [ $$? -eq 5 ] && [ ! -s ${TMP_DIR}/$@.out ] && \
+	@# .POSIX runs recipes under sh -e, so capture the expected failure rather than end the recipe
+	@rc=0; ZSV_MAX_COLUMN_COUNT=7 ${RUN_CLI} my-echo < ${TEST_DATA_DIR}/quoted.csv > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err || rc=$$?; \
+	  [ $$rc -eq 5 ] && [ ! -s ${TMP_DIR}/$@.out ] && \
 	  grep -q 'ZSV_MAX_COLUMN_COUNT may not be less than 8 (got 7)' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
 
 test-extension-3: test-%: ${CLI} ${TARGET}
