@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Serve the playground and test its sheet page (playground/sheet.html) in headless Chromium.
+// Serve the playground and test `zsv sheet` in its console (playground/index.html) in headless Chromium.
 //
 //   node scripts/playground/sheet-test.mjs [--serve] [--port N] [playground-dir]
 //
-// --serve only serves the directory, for trying the page in a browser. The test loads the
+// --serve only serves the directory, for trying the playground in a browser. The test loads the
 // playwright package from the current directory's node_modules; install it and its Chromium
 // there first (npm install playwright && npx playwright install chromium).
-// The directory must hold sheet.html and the emcc build's zsv_sheet.em.js and zsv_sheet.em.wasm
+// The directory must hold index.html and the emcc build's cli.em.{js,wasm} and zsv_sheet.em.{js,wasm}
 
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -22,7 +22,7 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.csv': 'text/csv; charset=utf-8',
 };
-const WAIT_MS = 15000; // longest any one check waits for the screen to show what it expects
+const WAIT_MS = 15000; // longest any one check waits for what it expects
 
 const args = process.argv.slice(2);
 const serveOnly = args.includes('--serve');
@@ -64,71 +64,105 @@ async function test(base) {
   page.on('pageerror', (e) => errors.push(String(e)));
   let failed = 0;
 
-  const screen = () => page.evaluate(() => window.zsvSheetPage.screen());
-  async function expect(name, predicate) {
+  const report = (ok, name, detail) => {
+    if (ok)
+      console.log(`ok   ${name}`);
+    else {
+      failed++;
+      console.log(`FAIL ${name}${detail ? '; ' + detail : ''}`);
+    }
+  };
+  const consoleTail = async () =>
+    `the console ends:\n${(await page.evaluate(() => $('body').terminal().get_output())).split('\n').slice(-8).join('\n')}`;
+  // Wait until probe(arg), run in the page, returns a truthy value
+  async function until(name, probe, arg) {
     const deadline = Date.now() + WAIT_MS;
-    let lines;
     while (Date.now() < deadline) {
-      lines = await screen();
-      if (predicate(lines, lines.join('\n'))) {
-        console.log(`ok   ${name}`);
-        return;
-      }
+      if (await page.evaluate(probe, arg))
+        return report(true, name);
       await page.waitForTimeout(100);
     }
-    failed++;
-    console.log(`FAIL ${name}; the screen shows:\n${lines.map((l) => '  |' + l).join('\n')}`);
+    report(false, name, await consoleTail());
+  }
+  // Wait until sheet's screen satisfies predicate(lines, text)
+  async function expectScreen(name, predicate) {
+    const deadline = Date.now() + WAIT_MS;
+    let lines = [];
+    while (Date.now() < deadline) {
+      lines = await page.evaluate(() => window.zsvSheetPage.screen()).catch(() => []);
+      if (predicate(lines, lines.join('\n')))
+        return report(true, name);
+      await page.waitForTimeout(100);
+    }
+    report(false, name, `the screen shows:\n${lines.map((l) => '  |' + l).join('\n')}`);
   }
   const keys = async (...seq) => {
     for (const k of seq)
       await (k.length > 1 && /^[A-Z]/.test(k) ? page.keyboard.press(k) : page.keyboard.type(k));
   };
+  const command = (text) => keys(text, 'Enter');
 
   try {
-    await page.goto(`${base}/sheet.html`);
-    await page.waitForFunction(() => window.zsvSheetPage && typeof createZsvSheet === 'function');
-    await page.evaluate((csv) => window.zsvSheetPage.run('t.csv', new TextEncoder().encode(csv)), testCsv());
+    await page.goto(`${base}/index.html`);
+    await page.waitForFunction(() => window.zsvAutocompletionsPopulated === true, null, { timeout: WAIT_MS });
+    await page.evaluate((csv) => FS.writeFile('t.csv', csv), testCsv());
 
-    await expect('opens the file', (l, s) => /\bid\b.*\bname\b.*\bcity\b/.test(l[0]) && s.includes('row-1'));
+    await command('zsv help');
+    await until('zsv help lists sheet', () => /\n  sheet +: /.test($('body').terminal().get_output()));
+    await command('zsv help sheet');
+    await until('zsv help sheet shows its usage', () => /sheet: opens interactive/.test($('body').terminal().get_output()));
+
+    await command('zsv sheet missing.csv');
+    await until('an error from sheet reaches the console', (cmd) => !window.zsvSheetPage.running() &&
+      /missing\.csv: No such file/.test($('body').terminal().get_output().split(cmd).pop()), 'zsv sheet missing.csv');
+
+    await command('zsv sheet t.csv');
+    await expectScreen('zsv sheet opens the file over the console',
+      (l, s) => /\bid\b.*\bname\b.*\bcity\b/.test(l[0]) && s.includes('row-1'));
     await keys('G');
-    await expect('G moves to the last row', (l, s) => s.includes('row-300'));
+    await expectScreen('G moves to the last row', (l, s) => s.includes('row-300'));
     await keys('g', 'g');
-    await expect('g g moves to the first row', (l, s) => s.includes('row-1 ') && !s.includes('row-300'));
+    await expectScreen('g g moves to the first row', (l, s) => s.includes('row-1 ') && !s.includes('row-300'));
     await keys('/', 'needle', 'Enter');
-    await expect('find reaches row 237', (l, s) => s.includes('needle-237'));
+    await expectScreen('find reaches row 237', (l, s) => s.includes('needle-237'));
     await keys('f', '東京', 'Enter');
-    await expect('filter keeps only the 東京 rows, drawn as wide characters', (l) => {
+    await expectScreen('filter keeps only the 東京 rows, drawn as wide characters', (l) => {
       const rows = l.filter((x) => /\brow-\d+/.test(x));
       return rows.length > 0 && rows.every((x) => /東京\s+\d+/.test(x)) && !l.some((x) => x.includes('Zürich'));
     });
     await keys('Escape');
-    await expect('Escape returns to the file', (l, s) => s.includes('Zürich'));
+    await expectScreen('Escape returns to the file', (l, s) => s.includes('Zürich'));
 
-    const rowsBefore = await page.evaluate(() => window.zsvSheetPage.term.rows);
+    const rowsBefore = await page.evaluate(() => window.zsvSheetPage.rows());
     await page.setViewportSize({ width: 700, height: 300 });
-    await expect('a smaller window redraws to fit', (l) => {
+    await expectScreen('a smaller window redraws to fit', (l) => {
       const n = l.length;
       return n < rowsBefore && /\bid\b/.test(l[0]) && l.filter((x) => /Zürich|東京/.test(x)).length <= n - 2;
     });
 
-    await keys(':q', 'Enter');
-    await expect(':q ends sheet', (l, s) => s.includes('sheet exited'));
-    await keys('Enter');
-    await expect('Enter reopens the file in a new instance', (l, s) => /\bid\b/.test(l[0]) && s.includes('row-1'));
+    await command(':w out.csv');
+    await expectScreen(':w saves a copy', (l) => /out\.csv/.test(l[l.length - 1]));
+    await command(':q');
+    await until(':q returns to the console', () => !window.zsvSheetPage.running());
+    await until('the saved file is in the console', (csv) =>
+      FS.analyzePath('out.csv').exists && FS.readFile('out.csv', { encoding: 'utf8' }) === csv, testCsv());
+
+    await command('zsv sheet out.csv');
+    await expectScreen('zsv sheet runs again in a new instance', (l, s) => /\bid\b/.test(l[0]) && s.includes('row-1'));
+    await command(':q');
+    await until('and returns to the console again', () => !window.zsvSheetPage.running());
   } finally {
     await browser.close();
   }
-  for (const e of errors) {
-    failed++;
-    console.log(`FAIL page error: ${e}`);
-  }
+  for (const e of errors)
+    report(false, `page error: ${e}`);
   return failed;
 }
 
 const server = await serve();
 const base = `http://127.0.0.1:${server.address().port}`;
 if (serveOnly) {
-  console.log(`Serving ${root} at ${base}/sheet.html (Ctrl-C to stop)`);
+  console.log(`Serving ${root} at ${base}/ (Ctrl-C to stop)`);
 } else {
   let failed = 1;
   try {

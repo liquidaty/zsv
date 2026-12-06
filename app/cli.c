@@ -70,6 +70,9 @@ static int config_init_2(struct cli_config *c, char err_if_dl_not_found, char do
 
 CLI_BUILTIN_DECL_STATIC(version);
 CLI_BUILTIN_DECL_STATIC(help);
+#if !defined(ZSVSHEET_BUILD) && defined(ZSV_HELP_SHEET)
+CLI_BUILTIN_DECL_STATIC(sheet);
+#endif
 CLI_BUILTIN_DECL_STATIC(thirdparty);
 
 #ifndef __EMSCRIPTEN__
@@ -149,6 +152,8 @@ struct builtin_cmd builtin_cmds[] = {
   CLI_BUILTIN_COMMAND(compare),
 #ifdef ZSVSHEET_BUILD
   CLI_BUILTIN_COMMANDEXT(sheet),
+#elif defined(ZSV_HELP_SHEET)
+  CLI_BUILTIN_CMD(sheet), // usage only: see builtin/sheet.c
 #endif
   CLI_BUILTIN_COMMAND(echo),
 #ifdef ZSV_EXTRAS
@@ -552,6 +557,9 @@ static struct builtin_cmd *find_builtin(const char *cmd_name) {
 #include "builtin/license.c"
 #include "builtin/thirdparty.c"
 #include "builtin/help.c"
+#if !defined(ZSVSHEET_BUILD) && defined(ZSV_HELP_SHEET)
+#include "builtin/sheet.c"
+#endif
 #include "builtin/version.c"
 #include "builtin/register.c"
 

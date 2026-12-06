@@ -189,6 +189,8 @@
 
 <body>
   <input id="load" type="file" accept=".csv" multiple style="display: none;" onchange="loadFiles(event);" />
+  <!-- `zsv sheet` draws here, over the console, until it exits -->
+  <div id="sheet" style="display: none; position: fixed; inset: 0; z-index: 1000; background: #000; padding: 4px;"></div>
 
   <script type="text/javascript">
     // Logo generated from:
@@ -521,6 +523,161 @@
       console.log(status);
     }
 
+    // `zsv sheet`: sheet is its own wasm module (zsv_sheet.em.js), drawn by app/sheet/vtcurses.c in
+    // an xterm.js terminal over the console. vtcurses calls vtWrite, vtReadByte, vtRows and vtCols on
+    // the module. xterm.js and the module load on first use
+    const sheetAssets = {};
+    function loadOnce(src, css) {
+      if (!sheetAssets[src])
+        sheetAssets[src] = new Promise((resolve, reject) => {
+          const el = document.createElement(css ? 'link' : 'script');
+          if (css) {
+            el.rel = 'stylesheet';
+            el.href = src;
+          } else
+            el.src = src;
+          el.onload = resolve;
+          el.onerror = () => { delete sheetAssets[src]; reject(new Error(`unable to load ${src}`)); };
+          document.head.appendChild(el);
+        });
+      return sheetAssets[src];
+    }
+
+    let sheetTerm = null, sheetFit = null;
+    const sheetKeys = [];
+    let wakeSheetReader = null;
+
+    // The next key byte, or -1 once timeoutMs passes (a negative timeout waits for a key)
+    function sheetReadByte(timeoutMs) {
+      if (sheetKeys.length)
+        return Promise.resolve(sheetKeys.shift());
+      return new Promise((resolve) => {
+        let timer = null;
+        wakeSheetReader = () => {
+          wakeSheetReader = null;
+          clearTimeout(timer);
+          resolve(sheetKeys.shift());
+        };
+        if (timeoutMs >= 0)
+          timer = setTimeout(() => { wakeSheetReader = null; resolve(-1); }, timeoutMs);
+      });
+    }
+
+    async function sheetTerminal() {
+      if (sheetTerm)
+        return sheetTerm;
+      await Promise.all([
+        loadOnce('https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css', true),
+        loadOnce('https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js'),
+        loadOnce('https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js'),
+      ]);
+      sheetTerm = new Terminal({ fontFamily: 'Menlo, Consolas, monospace', fontSize: 14, cursorBlink: true });
+      sheetFit = new FitAddon.FitAddon();
+      sheetTerm.loadAddon(sheetFit);
+      sheetTerm.open(document.getElementById('sheet'));
+      const encoder = new TextEncoder();
+      sheetTerm.onData((data) => {
+        sheetKeys.push(...encoder.encode(data));
+        if (wakeSheetReader)
+          wakeSheetReader();
+      });
+      window.addEventListener('resize', () => {
+        if (document.getElementById('sheet').style.display !== 'none')
+          sheetFit.fit();
+      });
+      return sheetTerm;
+    }
+
+    // Copy the regular files of directory dir from one emscripten FS to another, all of them or only
+    // those that are new or changed
+    function copyFiles(fromFS, toFS, dir, onlyChanged) {
+      for (const name of fromFS.readdir(dir)) {
+        const path = `${dir}/${name}`;
+        if (!fromFS.isFile(fromFS.stat(path).mode))
+          continue;
+        const bytes = fromFS.readFile(path);
+        if (onlyChanged && toFS.analyzePath(path).exists) {
+          const old = toFS.readFile(path);
+          if (old.length === bytes.length && old.every((b, i) => b === bytes[i]))
+            continue;
+        }
+        toFS.writeFile(path, bytes);
+      }
+    }
+
+    // Run `zsv sheet <args>` (args[0] is 'sheet') on the console's files, in a fresh module instance so
+    // no state carries over from a previous run. Files sheet saves come back to the console
+    async function runSheet(args) {
+      const console_ = $('body').terminal();
+      const start = performance.now();
+      const messages = [];
+      const overlay = document.getElementById('sheet');
+      let exitCode = 1;
+      console_.disable();
+      try {
+        const term = await sheetTerminal();
+        await loadOnce(iOS() ? 'non-simd/zsv_sheet.em.js' : 'zsv_sheet.em.js');
+        sheetKeys.length = 0;
+        term.reset();
+        overlay.style.display = 'block';
+        sheetFit.fit();
+        term.focus();
+        exitCode = await new Promise(async (resolve, reject) => {
+          try {
+            const sheet = await createZsvSheet({
+              noInitialRun: true,
+              print: (text) => messages.push(text),
+              printErr: (text) => messages.push(text),
+              vtWrite: (bytes) => term.write(bytes),
+              vtReadByte: sheetReadByte,
+              vtRows: () => term.rows,
+              vtCols: () => term.cols,
+              onExit: (code) => {
+                copyFiles(sheet.FS, FS, dir, true);
+                resolve(code);
+              },
+            });
+            const dir = FS.cwd();
+            sheet.ENV.ZSV_PROG_NAME = 'zsv';
+            sheet.FS.mkdirTree(dir);
+            sheet.FS.chdir(dir);
+            copyFiles(FS, sheet.FS, dir, false);
+            sheet.callMain(args.slice(1));
+          } catch (e) {
+            if (e && e.name === 'ExitStatus')
+              resolve(e.status);
+            else
+              reject(e);
+          }
+        });
+      } catch (e) {
+        messages.push(String(e));
+      } finally {
+        overlay.style.display = 'none';
+        console_.enable();
+        console_.focus();
+      }
+      for (const text of messages)
+        console_.error(text);
+      const elapsed = (performance.now() - start).toFixed(2);
+      const status = `>> zsv ${args.join(' ')} [exit code: ${exitCode}, elapsed time: ${elapsed} ms]`;
+      if (configuration.isZsvPrintElapsedTimeEnabled())
+        console_.error(status);
+      console.log(status);
+    }
+
+    // for tests and debugging
+    window.zsvSheetPage = {
+      running: () => document.getElementById('sheet').style.display !== 'none',
+      screen: () => {
+        const buf = sheetTerm.buffer.active, lines = [];
+        for (let i = 0; i < sheetTerm.rows; i++)
+          lines.push(buf.getLine(buf.viewportY + i).translateToString(true));
+        return lines;
+      },
+      rows: () => sheetTerm.rows,
+    };
+
     $('body').terminal(function (command) {
       const parsedCommand = $.terminal.parse_command(command);
       const name = parsedCommand.name;
@@ -563,6 +720,8 @@
           break;
 
         case 'zsv':
+          if (args[0] === 'sheet' && !args.includes('-h') && !args.includes('--help'))
+            return runSheet(args); // the console waits until sheet exits
           zsv(args);
           break;
 

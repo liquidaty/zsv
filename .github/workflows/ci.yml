@@ -783,7 +783,7 @@ jobs:
         emconfigure ./configure --enable-pic --disable-pie
         emmake make test CONFIGFILE=config.emcc
 
-  # Runs on pull requests too, so the playground build and its sheet page test run before merge;
+  # Runs on pull requests too, so the playground build and its `zsv sheet` test run before merge;
   # the Pages upload and deploy jobs below run only for main and tags
   wasm-playground:
     needs: [ci-wasm]
@@ -840,7 +840,7 @@ jobs:
       if: ${{ matrix.test }}
       uses: actions/setup-node@v7
 
-    - name: Test sheet page
+    - name: Test zsv sheet in the playground
       if: ${{ matrix.test }}
       run: |
         npm install --no-save --no-audit --no-fund playwright@1.64.1

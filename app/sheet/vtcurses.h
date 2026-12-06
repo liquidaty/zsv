@@ -4,7 +4,7 @@
 // vtcurses: the subset of curses that sheet uses, drawn with ANSI/VT escape sequences. Needs no
 // terminfo and no curses library. Natively it reads and writes the controlling terminal; under
 // emscripten it calls the page's terminal through Module.vtReadByte, vtWrite, vtRows and vtCols
-// (see playground/sheet.html), and getch() yields to the browser while it waits (-sASYNCIFY)
+// (see runSheet() in playground/index.html), and getch() yields to the browser while it waits (-sASYNCIFY)
 
 #include <stdbool.h>
 #include <stddef.h>

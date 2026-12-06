@@ -15,8 +15,7 @@ npm:
 [npm-url]: https://npmjs.org/package/zsv-lib
 [npm-version-image]: https://badgen.net/npm/v/zsv-lib
 
-Playground: https://liquidaty.github.io/zsv (the `sheet` viewer has its own page:
-https://liquidaty.github.io/zsv/sheet.html)
+Playground: https://liquidaty.github.io/zsv
 
 zsv+lib is [the world's fastest CSV parser](./app/benchmark/README.md) library and extensible command-line utility. It
 achieves high performance using SIMD operations, [efficient memory
@@ -66,8 +65,8 @@ Binding [contributions](#contribute) are welcome!
 
 ## Playground
 
-An [online playground](https://liquidaty.github.io/zsv) is available as well. The `sheet`
-viewer runs on [its own page](https://liquidaty.github.io/zsv/sheet.html).
+An [online playground](https://liquidaty.github.io/zsv) is available as well, including the
+`sheet` viewer (`zsv sheet <file>`).
 
 If you like zsv+lib, do not forget to give it a star! 🌟
 

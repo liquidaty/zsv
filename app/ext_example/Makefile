@@ -43,6 +43,12 @@ ifeq ($(ZSV_NO_TOON),1)
 else
   TOON_HELP_FILTER=cat
 endif
+# likewise the sheet command's line, which exists only when sheet is built
+ifeq ($(ZSVSHEET_BUILD),1)
+  SHEET_HELP_FILTER=cat
+else
+  SHEET_HELP_FILTER=grep -v '^  sheet '
+endif
 
 ifeq ($(WIN),1)
   # Windows programs end their output lines in \r\n
@@ -183,9 +189,9 @@ test-extension-3: test-%: ${CLI} ${TARGET}
 	@${RUN_CLI} register my >>${TMP_DIR}/$@.out 2>>${TMP_DIR}/$@.err || true
 	@${RUN_CLI} help >>${TMP_DIR}/$@.out 2>>${TMP_DIR}/$@.err || true
 	@grep -v [.]${SO} ${TMP_DIR}/$@.err >${TMP_DIR}/$@.err.filtered && mv ${TMP_DIR}/$@.err.filtered ${TMP_DIR}/$@.err
-	@# 2toon's help line is present only in TOON-enabled builds; TOON_HELP_FILTER
-	@# strips it from the expected when --disable-toon (actual is compared as-is)
-	@${TOON_HELP_FILTER} test/expected/$@.out${EXT} >${TMP_DIR}/$@.out.expected
+	@# the 2toon and sheet help lines are present only in builds with them; the filters
+	@# strip them from the expected otherwise (actual is compared as-is)
+	@${TOON_HELP_FILTER} test/expected/$@.out${EXT} | ${SHEET_HELP_FILTER} >${TMP_DIR}/$@.out.expected
 	@${CMP} ${TMP_DIR}/$@.out 2>&1 ${TMP_DIR}/$@.out.expected && ${TEST_PASS} || ${TEST_FAIL}
 	@${CMP} ${TMP_DIR}/$@.err 2>&1 test/expected/$@.err${EXT} && ${TEST_PASS} || ${TEST_FAIL}
 

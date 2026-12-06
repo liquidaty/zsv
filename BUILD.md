@@ -33,10 +33,10 @@ seems to produce faster code for reasons we have not yet determined.
 
 ## Building and testing the online playground
 
-The playground in `playground/` is built with emscripten. `index.html` runs the CLI
-(`cli.em.js`); `sheet.html` runs `sheet` (`zsv_sheet.em.js`), drawn by
-`app/sheet/vtcurses.c` in an [xterm.js](https://xtermjs.org) terminal. To build both into
-`playground/`:
+The playground in `playground/` is built with emscripten. Its console runs the CLI
+(`cli.em.js`). `zsv sheet` runs in a separate module (`zsv_sheet.em.js`), drawn by
+`app/sheet/vtcurses.c` in an [xterm.js](https://xtermjs.org) terminal over the console. To
+build both into `playground/`:
 
 ```shell
 CC=emcc CONFIGFILE=config.emcc CROSS_COMPILING=yes NO_THREADING=1 STATIC_BUILD=1 \
@@ -46,7 +46,7 @@ emmake make -C app build-sheet CONFIGFILE=config.emcc NO_STDIN=1 NO_PLAYGROUND=0
 cp /tmp/zsv-wasm/bin/cli.em.{js,wasm} build/*/rel/emcc/bin/zsv_sheet.em.{js,wasm} playground/
 ```
 
-To try it in a browser, serve the directory and open http://127.0.0.1:8000/sheet.html:
+To try it in a browser, serve the directory and open http://127.0.0.1:8000:
 
 ```shell
 node scripts/playground/sheet-test.mjs --serve playground

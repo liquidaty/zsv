@@ -138,6 +138,7 @@ ifeq ($(WIN),0)
       LDFLAGS += -s EXIT_RUNTIME=1 -s NODERAWFS=1
       LDFLAGS += -s STACK_SIZE=128KB # for 2tsv test
     else ifeq ($(NO_PLAYGROUND),0) # wasm playground
+      CFLAGS += -DZSV_HELP_SHEET # zsv help lists sheet, which the playground page runs (zsv_sheet.em.js)
       LDFLAGS += -s ENVIRONMENT=web
       LDFLAGS += -s EXPORTED_RUNTIME_METHODS="['callMain']" -s INVOKE_RUN=0 -s MAIN_MODULE=2
     else
@@ -319,7 +320,7 @@ else
 endif
 
 STANDALONE_PFX=${BUILD_DIR}/bin/zsv_
-# Under emcc, the standalone vtcurses zsv_sheet is the playground's sheet page (playground/sheet.html):
+# Under emcc, the standalone vtcurses zsv_sheet runs `zsv sheet` in the playground console (playground/index.html):
 # getch() awaits the page's keys (ASYNCIFY), each run is a fresh instance (MODULARIZE), and the
 # page sees sheet's exit (EXIT_RUNTIME)
 ifeq ($(ZSVSHEET_VTCURSES),1)
