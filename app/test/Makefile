@@ -116,6 +116,8 @@ ifneq ($(ZSV_EXTRAS),)
 endif
 TESTS+=test-rename-select
 TESTS+=test-quoted-nonstandard
+TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit
+TESTS+=test-fixed-max-columns
 TESTS+=test-tab-auto-recognize
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
@@ -180,6 +182,7 @@ ifneq ($(CROSS_COMPILING),1)
   ifneq ($(shell command -v clang 2>/dev/null),)
     TESTS+=test-vuln-finish-cell-dl-oob
     TESTS+=test-vuln-fast-nonstandard-oob
+    TESTS+=test-vuln-parser-state
   endif
   # SQL-command security regressions. The 2db/crossjoin cases exec the
   # standalone binaries directly (like the redline/2db-csv orchestration); the
@@ -417,6 +420,10 @@ ${TMP_DIR}/sec_repro_fast_nonstandard_oob: sec/repro_fast_nonstandard_OOB.c ${TH
 	@mkdir -p ${TMP_DIR}
 	@${SAN_CC} ${SAN_BUILD_FLAGS} ${THIS_LIB_BASE}/src/zsv.c sec/repro_fast_nonstandard_OOB.c -o $@
 
+${TMP_DIR}/sec_repro_parser_state: sec/repro_parser_state.c $(wildcard ${THIS_LIB_BASE}/src/*.c ${THIS_LIB_BASE}/src/*.h)
+	@mkdir -p ${TMP_DIR}
+	@${SAN_CC} ${SAN_BUILD_FLAGS} sec/repro_parser_state.c -o $@
+
 test-vuln-asan-repro: ${TMP_DIR}/sec_repro
 	@${TEST_INIT}
 	@for f in sec/poc/*.bin; do \
@@ -435,10 +442,16 @@ test-vuln-finish-cell-dl-oob: ${TMP_DIR}/sec_repro_finish_oob
 # Regression for the FAST SIMD scanner OOB on non-standard CSV (mid-cell
 # quote that fills the buffer with no row terminator). Verifies that:
 #   (a) ASan does not report heap-buffer-overflow in zsv_finish, AND
-#   (b) the fast engine returns zsv_status_nonstandard_csv (detection on).
+#   (b) the fast engine falls back to compat: same status and cells (detection on).
 test-vuln-fast-nonstandard-oob: ${TMP_DIR}/sec_repro_fast_nonstandard_oob
 	@${TEST_INIT}
 	@${TMP_DIR}/sec_repro_fast_nonstandard_oob && ${TEST_PASS} || ${TEST_FAIL}
+
+# Parser state under ASan+UBSan: fixed-width offsets beyond max_columns, the remainder of a cut
+# row, and an inserted header after a buffered partial row
+test-vuln-parser-state: ${TMP_DIR}/sec_repro_parser_state
+	@${TEST_INIT}
+	@${TMP_DIR}/sec_repro_parser_state && ${TEST_PASS} || ${TEST_FAIL}
 
 test-vuln-asan-fuzz: ${TMP_DIR}/sec_fuzz
 	@${TEST_INIT}
@@ -659,6 +672,55 @@ test-quoted-nonstandard: ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_s
 	@${CMP} ${TMP_DIR}/$@-count-compat.out expected/test-quoted-nonstandard-count.out && ${TEST_PASS} || ${TEST_FAIL}
 	@${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} --parser compat ${TEST_DATA_DIR}/test/quoted_nonstandard.csv ${REDIRECT} ${TMP_DIR}/$@-select-compat.out
 	@${CMP} ${TMP_DIR}/$@-select-compat.out expected/test-quoted-nonstandard-select.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# The fast engine meets a quote inside an unquoted cell: it hands the rest of the parse to the
+# compat engine, so echo, select and count give compat's output byte for byte. Cases: the quote
+# in a SIMD block, in the scalar tail, in a row that crosses a buffer boundary, after a cut row
+# (whose remainder compat parses before the fast engine resumes), and in count's row-only scan
+# past the first buffer, in a SIMD block and in the scalar tail of the last buffer
+FAST_FALLBACK_FILES=quote_mid_cell quote_mid_cell_short
+FAST_FALLBACK_SMALL_BUFFER_FILES=quote_mid_cell_buffer cut_row_then_quote cut_quoted_cell count_stray_quote count_stray_quote_tail
+test-fast-fallback: ${BUILD_DIR}/bin/zsv_echo${EXE} ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_count${EXE}
+	@${TEST_INIT}
+	@(for f in ${FAST_FALLBACK_FILES} ${FAST_FALLBACK_SMALL_BUFFER_FILES}; do for c in echo select count; do \
+	  case " ${FAST_FALLBACK_SMALL_BUFFER_FILES} " in *" $$f "*) b="-r 1024 -B 4096";; *) b="";; esac; \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} ${TEST_DATA_DIR}/test/$$f.csv --parser fast $$b > ${TMP_DIR}/$@.$$f.$$c.fast 2>&1 && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} ${TEST_DATA_DIR}/test/$$f.csv --parser compat $$b > ${TMP_DIR}/$@.$$f.$$c.compat 2>&1 && \
+	  ${CMP} ${TMP_DIR}/$@.$$f.$$c.fast ${TMP_DIR}/$@.$$f.$$c.compat || exit 1; \
+	done; done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# Rows longer than the buffer are cut, the remainder discarded: both engines give the same rows.
+# Outputs pass through the compat echo, which drops the fast engine's passthrough of unneeded
+# quotes; a difference in quoting alone is therefore not detected
+test-fast-cut-row: ${BUILD_DIR}/bin/zsv_echo${EXE} ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv
+	@${TEST_INIT}
+	@(for p in fast compat; do \
+	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p -r 1024 -B 4096 2>/dev/null > ${TMP_DIR}/$@.$$p.raw && \
+	  ${PREFIX} $< --parser compat ${TMP_DIR}/$@.$$p.raw > ${TMP_DIR}/$@.$$p || exit 1; \
+	done) && ${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat && ${TEST_PASS} || ${TEST_FAIL}
+
+# A quoted cell crossing a buffer boundary, followed by a 1-byte last cell (select's column
+# filter path): select exits 0 and gives the compat engine's rows (normalized as above)
+test-fast-quote-across-buffers: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_echo${EXE}
+	@${TEST_INIT}
+	@(for f in stack2-1 stack2-2; do for p in fast compat; do \
+	  ${PREFIX} $< ${TEST_DATA_DIR}/$$f.csv --parser $$p -r 1024 -B 4096 > ${TMP_DIR}/$@.$$f.$$p.raw && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_echo${EXE} --parser compat ${TMP_DIR}/$@.$$f.$$p.raw > ${TMP_DIR}/$@.$$f.$$p || exit 1; \
+	done; ${CMP} ${TMP_DIR}/$@.$$f.fast ${TMP_DIR}/$@.$$f.compat || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# More fixed-width columns (given or detected) than max columns: select fails with no output
+test-fixed-max-columns: ${BUILD_DIR}/bin/zsv_select${EXE}
+	@${TEST_INIT}
+	@(for o in "--fixed 1,3,5,7,9,11,13,15,17,19" "--fixed-auto"; do \
+	  if ${PREFIX} $< $$o -c 8 ${TEST_DATA_DIR}/test/fixed_ten_columns.txt > ${TMP_DIR}/$@.out 2>/dev/null; then exit 1; fi; \
+	  test ! -s ${TMP_DIR}/$@.out || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# -L 1 with an inserted header row: the header is the one row read
+test-header-row-limit: ${BUILD_DIR}/bin/zsv_echo${EXE}
+	@${TEST_INIT}
+	@${PREFIX} $< -L 1 -0 h1,h2 ${TEST_DATA_DIR}/test/quote_mid_cell.csv > ${TMP_DIR}/$@.out && \
+	printf 'h1,h2\n' | ${CMP} ${TMP_DIR}/$@.out - && ${TEST_PASS} || ${TEST_FAIL}
 
 test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-fixed-5-% test-longcell-fixed-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
 

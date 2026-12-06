@@ -61,6 +61,33 @@ __attribute__((always_inline)) static inline void fast_scan_block(const unsigned
   }
 }
 
+/*
+ * fast_scan_block() with each 64-bit mask built by one pairwise-add reduction over the four
+ * 16-byte compares, in place of four fast_neon_movemask() calls. Same masks, fewer instructions.
+ */
+#define FAST_HAVE_SCAN_BLOCK_PAIRED 1
+
+__attribute__((always_inline)) static inline uint64_t fast_neon_mask64(uint8x16_t c0, uint8x16_t c1, uint8x16_t c2,
+                                                                       uint8x16_t c3, uint8x16_t bit_weights) {
+  uint8x16_t s = vpaddq_u8(vpaddq_u8(vandq_u8(c0, bit_weights), vandq_u8(c1, bit_weights)),
+                           vpaddq_u8(vandq_u8(c2, bit_weights), vandq_u8(c3, bit_weights)));
+  s = vpaddq_u8(s, s);
+  return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+}
+
+__attribute__((always_inline)) static inline void fast_scan_block_paired(const unsigned char *p, fast_vec_t v0,
+                                                                         fast_vec_t v1, fast_vec_t v2, fast_vec_t v3,
+                                                                         uint64_t *m0, uint64_t *m1, uint64_t *m2,
+                                                                         uint64_t *m3) {
+  static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t bw = vld1q_u8(weights);
+  uint8x16_t b0 = vld1q_u8(p), b1 = vld1q_u8(p + 16), b2 = vld1q_u8(p + 32), b3 = vld1q_u8(p + 48);
+  *m0 = fast_neon_mask64(vceqq_u8(b0, v0), vceqq_u8(b1, v0), vceqq_u8(b2, v0), vceqq_u8(b3, v0), bw);
+  *m1 = fast_neon_mask64(vceqq_u8(b0, v1), vceqq_u8(b1, v1), vceqq_u8(b2, v1), vceqq_u8(b3, v1), bw);
+  *m2 = fast_neon_mask64(vceqq_u8(b0, v2), vceqq_u8(b1, v2), vceqq_u8(b2, v2), vceqq_u8(b3, v2), bw);
+  *m3 = fast_neon_mask64(vceqq_u8(b0, v3), vceqq_u8(b1, v3), vceqq_u8(b2, v3), vceqq_u8(b3, v3), bw);
+}
+
 /* Cumulative XOR (prefix XOR) — portable 6-round shift-XOR cascade. */
 __attribute__((always_inline)) static inline uint64_t fast_prefix_xor(uint64_t x) {
   x ^= x << 1;

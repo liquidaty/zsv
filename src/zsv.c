@@ -93,6 +93,7 @@ inline static enum zsv_status scanner_pre_parse(struct zsv_scanner *scanner, siz
     scanner->opts.ctx = scanner;
 
     scanner->partial_row_length = 0;
+    scanner->cell_start = 0;
     capacity = scanner->buff.size;
   }
   if (capacityp)
@@ -107,17 +108,20 @@ static enum zsv_status zsv_insert_string(struct zsv_scanner *scanner) {
   // to do: replace below with
   // return parse_bytes(scanner, bytes, len);
   size_t len = strlen(scanner->insert_string);
-  if (len >= scanner->buff.size - scanner->partial_row_length) { // the row end below needs one byte
+  size_t room = scanner->buff.size - scanner->partial_row_length; // >= 1: called before input fills the buffer
+  // the row end below needs one byte
+  if (len >= room) {
     if (scanner->opts.overflow_error) {
       enum zsv_status stat = zsv_row_truncated(scanner);
       if (stat != zsv_status_ok)
         return stat;
     }
-    len = scanner->buff.size - 1;
+    len = room - 1;
   }
-  memcpy(scanner->buff.buff + scanner->partial_row_length, scanner->insert_string, len);
-  if (scanner->buff.buff[len] != '\n')
-    scanner->buff.buff[len] = '\n';
+  unsigned char *row_end = scanner->buff.buff + scanner->partial_row_length + len;
+  memcpy(row_end - len, scanner->insert_string, len);
+  *row_end = '\n';
+  // zsv_scan() adds partial_row_length
   enum zsv_status stat = zsv_scan(scanner, scanner->buff.buff, len + 1);
   scanner->insert_string = NULL;
   if (VERY_UNLIKELY(stat == zsv_status_cancelled))
@@ -132,8 +136,8 @@ static enum zsv_status zsv_insert_string(struct zsv_scanner *scanner) {
 ZSV_EXPORT
 enum zsv_status zsv_parse_more(struct zsv_scanner *scanner) {
   enum zsv_status stat;
-  if (VERY_UNLIKELY(scanner->insert_string != NULL) && (stat = zsv_insert_string(scanner)) == zsv_status_overflow)
-    return stat;
+  if (VERY_UNLIKELY(scanner->insert_string != NULL) && (stat = zsv_insert_string(scanner)) != zsv_status_ok)
+    return stat; // e.g. overflow, or the inserted header was the last row allowed
 
   size_t capacity;
   stat = scanner_pre_parse(scanner, &capacity);
@@ -367,6 +371,10 @@ ZSV_EXPORT enum zsv_status zsv_set_fixed_offsets(zsv_parser parser, size_t count
       parser->errprintf(parser->errf, "Warning: offset %zu repeated, will always yield empty cell\n", offsets[i - 1]);
   }
 
+  if (count > parser->row.allocated) {
+    parser->errprintf(parser->errf, "Fixed offset count %zu exceeds max columns %zu\n", count, parser->row.allocated);
+    return zsv_status_invalid_option;
+  }
   if (offsets[count - 1] > parser->buff.size) {
     parser->errprintf(parser->errf, "Offset %zu exceeds total buffer size %zu\n", offsets[count - 1],
                       parser->buff.size);
@@ -622,7 +630,7 @@ const unsigned char *zsv_parse_status_desc(enum zsv_status status) {
   case zsv_status_error:
     return (unsigned char *)"Unexpected error";
   case zsv_status_nonstandard_csv:
-    return (unsigned char *)"Non-standard CSV detected by fast SIMD engine; retry with ZSV_MODE_COMPAT";
+    return (unsigned char *)"Non-standard CSV detected by fast SIMD engine";
   case zsv_status_overflow:
     return (unsigned char *)"Row exceeds the maximum column count or row size";
 #ifdef ZSV_EXTRAS
@@ -657,7 +665,7 @@ size_t zsv_row_length_raw_bytes(zsv_parser parser) {
  */
 enum zsv_status zsv_parse_bytes(struct zsv_scanner *scanner, const unsigned char *bytes, size_t len) {
   if (VERY_UNLIKELY(scanner->abort || scanner->finished))
-    // e.g. from nonstandard-CSV detection, etc
+    // e.g. after a cancel or the max-rows limit
     return zsv_status_cancelled;
   enum zsv_status stat = zsv_status_ok;
   const unsigned char *cursor = bytes;

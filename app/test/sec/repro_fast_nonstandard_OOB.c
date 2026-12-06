@@ -19,12 +19,12 @@
  * ---
  * (1) End-of-scan safety gate: only carry UNCLOSED out of zsv_scan_delim_fast
  *     if buff[cell_start] is actually `"`. Restores COMPAT's invariant.
- * (2) Per-block non-standard detection: opening quote whose previous byte is
- *     not a delim/CR/LF/`"` triggers an abort with zsv_status_nonstandard_csv.
+ * (2) Per-block non-standard detection: an opening quote whose previous byte
+ *     is not a delim/CR/LF/`"` hands the rest of the parse to the compat engine.
  *
  * This PoC is built under -fsanitize=address,undefined. Pre-fix it aborts
- * with an ASan heap-buffer-overflow. Post-fix it exits 0 and the parser
- * returns zsv_status_nonstandard_csv (with detection enabled).
+ * with an ASan heap-buffer-overflow. Post-fix it exits 0, and the fast engine
+ * (with detection enabled) gives the same status and cells as compat.
  */
 
 #include <stdio.h>
@@ -34,10 +34,12 @@
 #include <zsv.h>
 
 static volatile unsigned int g_sink;
+static size_t g_rows;
 
 static void row_handler(void *ctx) {
   zsv_parser p = (zsv_parser)ctx;
   size_t n = zsv_cell_count(p);
+  g_rows++;
   for (size_t i = 0; i < n; i++) {
     struct zsv_cell c = zsv_get_cell(p, i);
     for (size_t j = 0; j < c.len; j++)
@@ -83,6 +85,8 @@ static int run_one(unsigned char *input, size_t N, unsigned char *user_buff, uns
   opts.scan_engine = engine;
   opts.keep_empty_header_rows = 1;
 
+  g_sink = 0;
+  g_rows = 0;
   zsv_parser p = zsv_new(&opts);
   if (!p)
     return 2;
@@ -106,8 +110,7 @@ int main(void) {
 
   build_input(input, N);
 
-  /* 1) Fast SIMD on non-standard input must not OOB. With detection on
-   * (the default), the parser should return zsv_status_nonstandard_csv. */
+  /* 1) Fast SIMD on non-standard input must not OOB. */
   enum zsv_status st_fast = zsv_status_ok;
   if (run_one(input, N, user_buff, 3 /* ZSV_MODE_DELIM_FAST */, &st_fast) != 0) {
     fprintf(stderr, "FAIL: fast-engine setup failed\n");
@@ -115,6 +118,8 @@ int main(void) {
     free(user_buff);
     return 1;
   }
+  unsigned int fast_sink = g_sink;
+  size_t fast_rows = g_rows;
 
 #ifdef ZSV_NO_NONSTANDARD_CHECK
   /* Detection compiled out: success is "no OOB" (ASan would have caught it).
@@ -125,20 +130,10 @@ int main(void) {
     free(user_buff);
     return 1;
   }
-#else
-  if (st_fast != zsv_status_nonstandard_csv) {
-    fprintf(stderr,
-            "FAIL: fast engine should detect non-standard CSV and return "
-            "zsv_status_nonstandard_csv (%d); got %d\n",
-            (int)zsv_status_nonstandard_csv, (int)st_fast);
-    free(input);
-    free(user_buff);
-    return 1;
-  }
 #endif
 
-  /* 2) COMPAT engine on the same input must continue to parse without OOB
-   * (different output is fine; we only care about safety). */
+  /* 2) COMPAT engine on the same input must parse without OOB. With detection
+   * on, the fast engine falls back to compat, so cells and status match. */
   enum zsv_status st_compat = zsv_status_ok;
   if (run_one(input, N, user_buff, 255 /* ZSV_MODE_COMPAT */, &st_compat) != 0) {
     fprintf(stderr, "FAIL: compat-engine setup failed\n");
@@ -152,6 +147,15 @@ int main(void) {
     free(user_buff);
     return 1;
   }
+#ifndef ZSV_NO_NONSTANDARD_CHECK
+  if (st_fast != st_compat || fast_rows != g_rows || fast_sink != g_sink) {
+    fprintf(stderr, "FAIL: fast engine should fall back to compat; status %d/%d, rows %zu/%zu\n", (int)st_fast,
+            (int)st_compat, fast_rows, g_rows);
+    free(input);
+    free(user_buff);
+    return 1;
+  }
+#endif
 
   free(input);
   free(user_buff);
