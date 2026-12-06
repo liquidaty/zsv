@@ -69,5 +69,6 @@ not rebuild it when only the flag changes:
 
 ```shell
 rm -f build/*/rel/*/bin/zsv_sheet
+make -C app/test worldcitiespop_mil.csv # test data, which test-sheet alone fetches too late
 make -C app/test test-sheet ZSVSHEET_VTCURSES=1
 ```

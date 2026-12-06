@@ -804,6 +804,8 @@ jobs:
     - name: Test sheet on vtcurses
       run: |
         ./configure --disable-termcap
+        # test-sheet runs its tests before fetching their data file (.SECONDARY), so fetch it first
+        make -C app/test worldcitiespop_mil.csv
         make -C app/test test-sheet ZSVSHEET_VTCURSES=1
 
   # Runs on pull requests too, so the playground build and its `zsv sheet` test run before merge;
