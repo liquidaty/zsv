@@ -783,8 +783,9 @@ jobs:
         emconfigure ./configure --enable-pic --disable-pie
         emmake make test CONFIGFILE=config.emcc
 
+  # Runs on pull requests too, so the playground build and its sheet page test run before merge;
+  # the Pages upload and deploy jobs below run only for main and tags
   wasm-playground:
-    if: ${{ github.ref_name == 'main' || startsWith(github.ref, 'refs/tags/v') }}
     needs: [ci-wasm]
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 15
@@ -796,9 +797,11 @@ jobs:
           - name: simd
             cflags: "-msse2 -msimd128"
             plgdir: playground
+            test: true
           - name: non-simd
             cflags: ""
             plgdir: playground/non-simd
+            test: false
 
     name: wasm-playground (${{ matrix.name }})
 
@@ -828,8 +831,21 @@ jobs:
       run: |
         emconfigure ./configure --enable-pic --disable-pie
         emmake make install NO_STDIN=1 NO_PLAYGROUND=0
+        emmake make -C app build-sheet NO_STDIN=1 NO_PLAYGROUND=0 ZSVSHEET_VTCURSES=1
         mkdir -p ${{ matrix.plgdir }}
         cp "$PREFIX"/bin/cli.em.{js,wasm} ${{ matrix.plgdir }}
+        cp build/Linux/rel/emcc/bin/zsv_sheet.em.{js,wasm} ${{ matrix.plgdir }}
+
+    - name: Set up NodeJS
+      if: ${{ matrix.test }}
+      uses: actions/setup-node@v7
+
+    - name: Test sheet page
+      if: ${{ matrix.test }}
+      run: |
+        npm install --no-save --no-audit --no-fund playwright@1.64.1
+        npx playwright install --with-deps chromium
+        node scripts/playground/sheet-test.mjs playground
 
     - name: Upload playground artifact
       uses: actions/upload-artifact@v7

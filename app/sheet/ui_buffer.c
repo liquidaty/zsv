@@ -106,10 +106,17 @@ int zsvsheet_ui_buffer_create_worker(struct zsvsheet_ui_buffer *ub, void *(*star
   assert(!ub->worker_active);
   assert(ub->mutex_inited);
 
+#ifdef ZSV_NO_THREADS
+  // run the work now; with worker_active unset there is nothing to join or cancel
+  (void)ub; // unused once NDEBUG removes the asserts
+  start_func(arg);
+  return 0;
+#else
   int rc = pthread_create(&ub->worker_thread, NULL, start_func, arg);
   if (rc == 0) // on failure, worker_thread is indeterminate and must never be joined
     ub->worker_active = 1;
   return rc;
+#endif
 }
 
 // Free the buffer's status and reset the owner that says whose string it was. The caller holds

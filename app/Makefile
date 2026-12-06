@@ -291,6 +291,14 @@ ifneq ($(ZSV_NO_TOON),1)
   CLI_SOURCES+=2toon
 endif
 
+# ZSVSHEET_VTCURSES=1: build sheet on sheet/vtcurses.c (ANSI escapes, no terminfo) instead of a
+# curses library
+ifeq ($(ZSVSHEET_VTCURSES),1)
+  ZSVSHEET_BUILD=1
+  CFLAGS_NCURSES=-DHAVE_VTCURSES
+  LDFLAGS_NCURSES=
+endif
+
 ifeq ($(ZSVSHEET_BUILD),1)
   SOURCES+=sheet
   CLI_SOURCES+=sheet
@@ -311,6 +319,15 @@ else
 endif
 
 STANDALONE_PFX=${BUILD_DIR}/bin/zsv_
+# Under emcc, the standalone vtcurses zsv_sheet is the playground's sheet page (playground/sheet.html):
+# getch() awaits the page's keys (ASYNCIFY), each run is a fresh instance (MODULARIZE), and the
+# page sees sheet's exit (EXIT_RUNTIME)
+ifeq ($(ZSVSHEET_VTCURSES),1)
+  ifneq ($(findstring emcc,$(CC)),)
+    ${STANDALONE_PFX}sheet${EXE}: LDFLAGS+= -sASYNCIFY -sASYNCIFY_STACK_SIZE=65536 -sMODULARIZE -sEXPORT_NAME=createZsvSheet \
+      -sEXIT_RUNTIME=1 -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV
+  endif
+endif
 
 TARGETS=$(addprefix ${STANDALONE_PFX},$(addsuffix ${EXE},${SOURCES})) ${CLI}
 
@@ -418,6 +435,8 @@ help:
 	@echo
 	@echo "If JQ_PREFIX is not defined, libjq will be built in the build dir"
 	@echo "If STATIC_BUILD is set to 1, will build with -static flag, if the compiler supports it"
+	@echo "If ZSVSHEET_VTCURSES is set to 1, sheet is built on its own ANSI terminal code instead of curses;"
+	@echo "  with CC=emcc, '${MAKE} build-sheet ZSVSHEET_VTCURSES=1 NO_PLAYGROUND=0' builds the playground's sheet"
 	@echo
 	@echo "To build and/or test individual apps, run:"
 	@echo "  ${MAKE} test"

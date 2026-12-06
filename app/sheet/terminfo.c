@@ -5,6 +5,9 @@
 
 // check_or_set_terminfo: return 1 if ok, 0 if not
 static int terminfo_ok(void) {
+#ifdef HAVE_VTCURSES
+  return 1; // vtcurses uses no terminfo
+#endif
   // Check if TERMINFO environment variable is set
   char *terminfo_env = getenv("TERMINFO");
   if (terminfo_env != NULL)

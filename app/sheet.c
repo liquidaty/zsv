@@ -22,6 +22,9 @@
 #include <zsv.h>
 
 #include "sheet/curses.h"
+#ifdef HAVE_VTCURSES
+#include "sheet/vtcurses.c"
+#endif
 #include "sheet/terminal.h"
 
 #include <locale.h>

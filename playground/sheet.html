@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en-us">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+  <title>zsv sheet playground</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+
+  <style>
+    html, body { height: 100%; margin: 0; background: #1e1e1e; color: #ddd; font-family: sans-serif; }
+    body { display: flex; flex-direction: column; }
+    header { display: flex; gap: 0.75em; align-items: center; padding: 0.5em 0.75em; font-size: 14px; }
+    header a { color: #8cf; }
+    header button { font-size: 13px; }
+    #status { color: #aaa; }
+    #terminal { flex: 1; min-height: 0; padding: 0 0.5em 0.5em; }
+  </style>
+</head>
+
+<body>
+  <header>
+    <strong>zsv sheet</strong>
+    <button id="open">Open CSV…</button>
+    <button id="sample">Sample</button>
+    <input id="file" type="file" accept=".csv,.tsv,.txt" style="display: none;" />
+    <span id="status">Loading…</span>
+    <span style="flex: 1"></span>
+    <span><kbd>?</kbd> help, <kbd>:q</kbd> quit</span>
+    <a href="./index.html">playground</a>
+  </header>
+  <div id="terminal"></div>
+
+  <script>
+    // The terminal sheet draws on. vtcurses (app/sheet/vtcurses.c) calls vtWrite, vtReadByte,
+    // vtRows and vtCols on the module object
+    const term = new Terminal({ fontFamily: 'Menlo, Consolas, monospace', fontSize: 14, cursorBlink: true });
+    const fit = new FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(document.getElementById('terminal'));
+    fit.fit();
+    window.addEventListener('resize', () => fit.fit());
+
+    // The SIMD build, where the browser supports wasm SIMD (this module uses one SIMD instruction)
+    const simd = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0,
+      10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+    const sheetLoaded = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = simd ? 'zsv_sheet.em.js' : 'non-simd/zsv_sheet.em.js';
+      script.onload = resolve;
+      script.onerror = () => reject(new Error(`unable to load ${script.src}`));
+      document.head.appendChild(script);
+    });
+
+    const statusEl = document.getElementById('status');
+    const setStatus = (text) => { statusEl.textContent = text; };
+
+    // Keys typed into the terminal, as UTF-8 bytes, until sheet reads them
+    const keys = [];
+    let wakeReader = null;
+    const encoder = new TextEncoder();
+    term.onData((data) => {
+      if (!running) {
+        if (data === '\r' && lastFile)
+          runSheet(lastFile.name, lastFile.bytes);
+        return;
+      }
+      keys.push(...encoder.encode(data));
+      if (wakeReader)
+        wakeReader();
+    });
+
+    // The next key byte, or -1 once timeoutMs passes (a negative timeout waits for a key)
+    function readByte(timeoutMs) {
+      if (keys.length)
+        return Promise.resolve(keys.shift());
+      return new Promise((resolve) => {
+        let timer = null;
+        wakeReader = () => {
+          wakeReader = null;
+          clearTimeout(timer);
+          resolve(keys.shift());
+        };
+        if (timeoutMs >= 0)
+          timer = setTimeout(() => { wakeReader = null; resolve(-1); }, timeoutMs);
+      });
+    }
+
+    const toTerminal = (text) => term.write(text.replace(/\n/g, '\r\n') + '\r\n');
+    let running = false;
+    let lastFile = null;
+
+    // Run sheet on one file in a fresh module instance, so no state carries over from a previous run
+    async function runSheet(name, bytes) {
+      if (running)
+        return;
+      running = true;
+      lastFile = { name, bytes };
+      keys.length = 0;
+      term.reset();
+      term.focus();
+      setStatus(name);
+      try {
+        await sheetLoaded;
+        const sheet = await createZsvSheet({
+          noInitialRun: true,
+          print: toTerminal,
+          printErr: toTerminal,
+          vtWrite: (bytes) => term.write(bytes),
+          vtReadByte: readByte,
+          vtRows: () => term.rows,
+          vtCols: () => term.cols,
+          onExit: (code) => sheetExited(code),
+        });
+        sheet.ENV.ZSV_PROG_NAME = 'zsv';
+        const home = '/home/web_user';
+        sheet.FS.chdir(home);
+        sheet.FS.writeFile(name, bytes);
+        sheet.callMain([name]);
+      } catch (e) {
+        if (e && e.name === 'ExitStatus')
+          sheetExited(e.status);
+        else {
+          toTerminal(`Error: ${e}`);
+          sheetExited(1);
+        }
+      }
+    }
+
+    function sheetExited(code) {
+      if (!running)
+        return;
+      running = false;
+      term.write(`\r\n[sheet exited${code ? ' with status ' + code : ''}. Press Enter to reopen ${lastFile.name}, or open another file]\r\n`);
+      setStatus('');
+    }
+
+    // A sample file with enough rows to scroll and a few wide (CJK) characters
+    function sampleCsv() {
+      const cities = [
+        ['Tokyo', '東京', 'JP', 37400068], ['Delhi', 'दिल्ली', 'IN', 28514000], ['Shanghai', '上海', 'CN', 25582000],
+        ['São Paulo', 'São Paulo', 'BR', 21650000], ['Mexico City', 'Ciudad de México', 'MX', 21581000],
+        ['Cairo', 'القاهرة', 'EG', 20076000], ['Mumbai', 'मुंबई', 'IN', 19980000], ['Beijing', '北京', 'CN', 19618000],
+        ['Osaka', '大阪', 'JP', 19281000], ['New York', 'New York', 'US', 18819000], ['Zürich', 'Zürich', 'CH', 1395000],
+        ['Seoul', '서울', 'KR', 9963000],
+      ];
+      const lines = ['id,city,local_name,country,population,year'];
+      let id = 1;
+      for (let year = 2000; year <= 2024; year++)
+        for (const [city, local, country, pop] of cities)
+          lines.push([id++, `"${city}"`, `"${local}"`, country, Math.round(pop * (0.8 + (year - 2000) / 120)), year].join(','));
+      return encoder.encode(lines.join('\n') + '\n');
+    }
+
+    document.getElementById('sample').addEventListener('click', () => runSheet('sample.csv', sampleCsv()));
+    document.getElementById('open').addEventListener('click', () => document.getElementById('file').click());
+    document.getElementById('file').addEventListener('change', async (event) => {
+      const file = event.target.files[0];
+      event.target.value = '';
+      if (file && !running)
+        runSheet(file.name, new Uint8Array(await file.arrayBuffer()));
+    });
+
+    // for tests and debugging
+    window.zsvSheetPage = {
+      term,
+      run: runSheet,
+      running: () => running,
+      screen: () => {
+        const buf = term.buffer.active, lines = [];
+        for (let i = 0; i < term.rows; i++)
+          lines.push(buf.getLine(buf.viewportY + i).translateToString(true));
+        return lines;
+      },
+    };
+
+    sheetLoaded.then(() => {
+      setStatus('Open a CSV file, or try the sample');
+      term.write('Open a CSV file, or click Sample.\r\n');
+    }, (e) => setStatus(String(e)));
+  </script>
+</body>
+
+</html>

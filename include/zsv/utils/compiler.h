@@ -66,4 +66,14 @@
 #endif
 #endif
 
+/* Check a printf-style call's arguments against its format: fmt_idx is the format's 1-based
+ * parameter position, arg_idx that of the first variadic argument */
+#ifndef ZSV_PRINTF_FORMAT
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_PRINTF_FORMAT(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#define ZSV_PRINTF_FORMAT(fmt_idx, arg_idx)
+#endif
+#endif
+
 #endif /* ZSV_UTILS_COMPILER */
