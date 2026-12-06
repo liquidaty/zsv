@@ -32,7 +32,13 @@ const root = resolve(args.filter((a, i) => !a.startsWith('--') && args[i - 1] !=
 
 function serve() {
   const server = createServer(async (req, res) => {
-    const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    let path;
+    try {
+      path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
     const file = resolve(root, '.' + (path.endsWith('/') ? path + 'index.html' : path));
     if (file !== root && !file.startsWith(root + sep)) {
       res.writeHead(403).end();
@@ -148,9 +154,43 @@ async function test(base) {
       FS.analyzePath('out.csv').exists && FS.readFile('out.csv', { encoding: 'utf8' }) === csv, testCsv());
 
     await command('zsv sheet out.csv');
-    await expectScreen('zsv sheet runs again in a new instance', (l, s) => /\bid\b/.test(l[0]) && s.includes('row-1'));
+    await keys('G'); // typed as sheet starts: reaches it once it reads keys
+    await expectScreen('zsv sheet runs again in a new instance, keeping keys typed as it starts',
+      (l, s) => /\bid\b/.test(l[0]) && s.includes('row-300'));
     await command(':q');
     await until('and returns to the console again', () => !window.zsvSheetPage.running());
+
+    // files outside the working directory, both ways
+    await page.evaluate((csv) => { FS.writeFile('/tmp/abs.csv', csv); FS.mkdirTree('sub'); FS.writeFile('sub/s.csv', csv); }, testCsv());
+    await command('zsv sheet /tmp/abs.csv');
+    await expectScreen('zsv sheet opens a file in /tmp', (l, s) => /\bid\b/.test(l[0]) && s.includes('row-1'));
+    await command(':w /tmp/saved.csv');
+    await expectScreen(':w saves to /tmp', (l) => /saved\.csv/.test(l[l.length - 1]));
+    await command(':q');
+    await until('the file saved in /tmp is in the console', (csv) =>
+      !window.zsvSheetPage.running() && FS.analyzePath('/tmp/saved.csv').exists &&
+      FS.readFile('/tmp/saved.csv', { encoding: 'utf8' }) === csv, testCsv());
+    await command('zsv sheet sub/s.csv');
+    await expectScreen('zsv sheet opens a file in a subdirectory', (l, s) => /\bid\b/.test(l[0]) && s.includes('row-1'));
+    await command(':q');
+    await until('and returns to the console', () => !window.zsvSheetPage.running());
+    await until('sheet leaves no temp files in the console', () =>
+      !FS.readdir('/tmp').some((f) => /^zsv/.test(f)) && !FS.readdir('.').some((f) => /^zsv/.test(f)));
+
+    // help is sheet's own reading of its first argument
+    await command('zsv sheet t.csv --help');
+    await until('an option after the file goes to sheet', (cmd) => !window.zsvSheetPage.running() &&
+      /Unrecognized option: --help/.test($('body').terminal().get_output().split(cmd).pop()), 'zsv sheet t.csv --help');
+
+    // a failure in the page's terminal ends the run with an error rather than a clean exit
+    await command('zsv sheet t.csv');
+    await expectScreen('zsv sheet opens the file once more', (l, s) => s.includes('row-1'));
+    await page.evaluate(() => { sheetTerm.write = () => { throw new Error('injected write failure'); }; });
+    await keys('G');
+    await until('a failure ends sheet and is reported', (cmd) => !window.zsvSheetPage.running() &&
+      /sheet stopped: injected write failure/.test($('body').terminal().get_output().split(cmd).pop()), 'zsv sheet t.csv');
+    await page.evaluate(() => { delete sheetTerm.write; });
+    errors.splice(0, errors.length, ...errors.filter((e) => !e.includes('injected write failure')));
   } finally {
     await browser.close();
   }

@@ -40,7 +40,7 @@ extern int LINES, COLS;
 #define A_BLINK (1u << 19)
 #define A_DIM (1u << 20)
 #define A_BOLD (1u << 21)
-#define A_ITALIC (1u << 23)
+#define A_ITALIC (1u << 31)
 #define COLOR_PAIR(n) ((attr_t)((n)&0xff) << 8)
 #define PAIR_NUMBER(a) ((int)(((a)&A_COLOR) >> 8))
 #define COLOR_PAIRS 256
@@ -75,6 +75,7 @@ extern int LINES, COLS;
 #define KEY_SLEFT 0611
 #define KEY_SRIGHT 0622
 #define KEY_RESIZE 0632
+#define KEY_MAX 0777 // codes above are keys with no name here
 
 WINDOW *vtcurses_initscr(void);
 int vtcurses_endwin(void);

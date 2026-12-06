@@ -788,7 +788,9 @@ jobs:
   wasm-playground:
     needs: [ci-wasm]
     runs-on: ubuntu-22.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 25
+    permissions:
+      contents: read # builds and tests only, including npm packages; the jobs below deploy
 
     strategy:
       fail-fast: false
@@ -814,6 +816,8 @@ jobs:
 
     - name: Checkout
       uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Update version in index.html
       run: sed "s|__VERSION__|$TAG|g" -i playground/index.html
@@ -839,6 +843,8 @@ jobs:
     - name: Set up NodeJS
       if: ${{ matrix.test }}
       uses: actions/setup-node@v7
+      with:
+        node-version: 22 # playwright needs 20 or later
 
     - name: Test zsv sheet in the playground
       if: ${{ matrix.test }}

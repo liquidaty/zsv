@@ -325,7 +325,8 @@ STANDALONE_PFX=${BUILD_DIR}/bin/zsv_
 # page sees sheet's exit (EXIT_RUNTIME)
 ifeq ($(ZSVSHEET_VTCURSES),1)
   ifneq ($(findstring emcc,$(CC)),)
-    ${STANDALONE_PFX}sheet${EXE}: LDFLAGS+= -sASYNCIFY -sASYNCIFY_STACK_SIZE=65536 -sMODULARIZE -sEXPORT_NAME=createZsvSheet \
+    VTCURSES_EMCC_LDFLAGS=-sASYNCIFY -sASYNCIFY_STACK_SIZE=65536
+    ${STANDALONE_PFX}sheet${EXE}: LDFLAGS+= ${VTCURSES_EMCC_LDFLAGS} -sMODULARIZE -sEXPORT_NAME=createZsvSheet \
       -sEXIT_RUNTIME=1 -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV
   endif
 endif
@@ -340,6 +341,10 @@ VERSION= $(shell (git describe --always --dirty --tags 2>/dev/null || echo "v0.0
 CLI_OBJ_PFX=${BUILD_DIR}/objs/cli_
 CLI_APP_OBJECT=${CLI_OBJ_PFX}cli.o
 CLI=${BUILD_DIR}/bin/cli${EXE}
+# a CLI that includes sheet on vtcurses under emcc needs ASYNCIFY too (the playground's CLI does not include it)
+ifneq ($(VTCURSES_EMCC_LDFLAGS),)
+  ${CLI}: LDFLAGS+= ${VTCURSES_EMCC_LDFLAGS}
+endif
 ifneq ($(findstring emcc,$(CC)),) # emcc
   CLI_ADDITIONAL=${BUILD_DIR}/bin/cli.em.wasm
 endif

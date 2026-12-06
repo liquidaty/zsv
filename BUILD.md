@@ -39,12 +39,15 @@ The playground in `playground/` is built with emscripten. Its console runs the C
 build both into `playground/`:
 
 ```shell
-CC=emcc CONFIGFILE=config.emcc CROSS_COMPILING=yes NO_THREADING=1 STATIC_BUILD=1 \
+CC=emcc CFLAGS="-msse2 -msimd128" CONFIGFILE=config.emcc CROSS_COMPILING=yes NO_THREADING=1 STATIC_BUILD=1 \
   emconfigure ./configure --enable-pic --disable-pie
 emmake make install CONFIGFILE=config.emcc PREFIX=/tmp/zsv-wasm NO_STDIN=1 NO_PLAYGROUND=0
 emmake make -C app build-sheet CONFIGFILE=config.emcc NO_STDIN=1 NO_PLAYGROUND=0 ZSVSHEET_VTCURSES=1
 cp /tmp/zsv-wasm/bin/cli.em.{js,wasm} build/*/rel/emcc/bin/zsv_sheet.em.{js,wasm} playground/
 ```
+
+Without the `CFLAGS` setting, the build is the slower non-SIMD one, which the page loads on
+iOS from `playground/non-simd/`.
 
 To try it in a browser, serve the directory and open http://127.0.0.1:8000:
 
@@ -56,9 +59,15 @@ To run the page test that CI runs, install Playwright in a scratch directory and
 script from there:
 
 ```shell
-cd "$(mktemp -d)" && npm install playwright && npx playwright install chromium
+cd "$(mktemp -d)" && npm install playwright@1.64.1 && npx playwright install chromium
 node /path/to/zsv/scripts/playground/sheet-test.mjs /path/to/zsv/playground
 ```
 
 `ZSVSHEET_VTCURSES=1` also works natively, which runs the tmux-based sheet tests against
-the same drawing code: `make -C app/test test-sheet ZSVSHEET_VTCURSES=1`.
+the same drawing code. Remove an existing curses build of `zsv_sheet` first, because make does
+not rebuild it when only the flag changes:
+
+```shell
+rm -f build/*/rel/*/bin/zsv_sheet
+make -C app/test test-sheet ZSVSHEET_VTCURSES=1
+```

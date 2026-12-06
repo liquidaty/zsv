@@ -16,6 +16,7 @@
 #include <emscripten.h>
 #else
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -35,6 +36,7 @@
 #define VT_REPLACEMENT_CHAR 0xFFFD
 #define VT_READ_TIMEOUT (-1)
 #define VT_READ_EOF (-2)
+#define VT_KEY_UNNAMED (KEY_MAX + 1) // a complete escape sequence for a key not in the table
 
 // cp 0: the right half of the wide character to its left
 struct vt_cell {
@@ -66,8 +68,8 @@ static struct {
   int pending_len, pending_pos;
   uint32_t utf8_cp; // a UTF-8 character addch() is assembling
   int utf8_need, utf8_len;
-  bool clear_pending; // clear(): the next refresh clears the terminal and redraws every cell
-  bool ended;         // endwin(): the next refresh restores the program's screen
+  bool clear_pending;          // clear(): the next refresh clears the terminal and redraws every cell
+  volatile sig_atomic_t ended; // endwin(): the next refresh restores the program's screen; read by signal handlers
   struct {
     char *buf;
     size_t len, cap;
@@ -101,6 +103,10 @@ static int vt_read_byte(int timeout_ms) {
 static void vt_size(int *rows, int *cols) {
   *rows = vt_js_rows();
   *cols = vt_js_cols();
+  if (*rows <= 0 || *cols <= 0) {
+    *rows = VT_DEFAULT_ROWS;
+    *cols = VT_DEFAULT_COLS;
+  }
 }
 
 static void vt_sleep_ms(int ms) {
@@ -169,21 +175,34 @@ static int vt_tty_apply(void) {
 
 static volatile sig_atomic_t vt_resumed; // the program stopped on SIGTSTP and continued
 
-// <ctrl>z, as ncurses handles it: give the terminal back, stop, and on continuing take it again.
-// Async-signal-safe calls only; the next getch() redraws the screen
-static void vt_on_tstp(int sig) {
-  static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l", enter[] = "\x1b[?1049h";
-  int saved_errno = errno;
+// Give the terminal back to the shell from a signal handler (async-signal-safe calls only)
+static void vt_leave_from_signal(void) {
+  static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
   if (!vt.ended) {
     vt_write(leave, sizeof(leave) - 1);
     tcsetattr(STDIN_FILENO, TCSANOW, &vt.shell);
   }
+}
+
+// SIGINT, SIGTERM: as ncurses does, restore the terminal, then end as the signal would have
+static void vt_on_quit(int sig) {
+  vt_leave_from_signal();
+  signal(sig, SIG_DFL);
+  raise(sig); // delivered once this handler returns
+}
+
+// <ctrl>z, as ncurses handles it: give the terminal back, stop, and on continuing take it again.
+// Async-signal-safe calls only; the next getch() redraws the screen
+static void vt_on_tstp(int sig) {
+  static const char enter[] = "\x1b[?1049h";
+  int saved_errno = errno;
+  vt_leave_from_signal();
   signal(sig, SIG_DFL);
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, sig);
-  sigprocmask(SIG_UNBLOCK, &set, NULL); // blocked while its handler runs
-  raise(sig);                           // stops here until SIGCONT
+  pthread_sigmask(SIG_UNBLOCK, &set, NULL); // blocked while its handler runs
+  raise(sig);                               // stops here until SIGCONT
   signal(sig, vt_on_tstp);
   if (!vt.ended) {
     tcsetattr(STDIN_FILENO, TCSANOW, &vt.prog);
@@ -191,6 +210,13 @@ static void vt_on_tstp(int sig) {
     vt_resumed = 1;
   }
   errno = saved_errno;
+}
+
+// Handle sig with handler, unless a parent already chose what it does (e.g. SIG_IGN)
+static void vt_catch(int sig, void (*handler)(int)) {
+  void (*prior)(int) = signal(sig, handler);
+  if (prior != SIG_DFL && prior != SIG_ERR)
+    signal(sig, prior);
 }
 
 static void vt_redraw_if_resumed(void) {
@@ -271,7 +297,8 @@ static void vt_fill(struct vt_cell *grid, struct vt_cell c) {
     grid[i] = c;
 }
 
-// Make both grids rows x cols. The terminal is cleared at the next refresh. On failure the size is unchanged
+// Make both grids rows x cols, keeping what the program drew where it still fits, as ncurses'
+// resizeterm() does. The terminal is redrawn at the next refresh. On failure the size is unchanged
 static int vt_resize(int rows, int cols) {
   if (rows <= 0 || cols <= 0 || (size_t)rows > SIZE_MAX / sizeof(struct vt_cell) / (size_t)cols)
     return ERR;
@@ -283,13 +310,22 @@ static int vt_resize(int rows, int cols) {
     free(have);
     return ERR;
   }
+  for (size_t i = 0; i < n; i++)
+    want[i] = vt_blank;
+  for (int y = 0; vt.want && y < rows && y < LINES; y++) {
+    const struct vt_cell *from = vt.want + (size_t)y * (size_t)COLS;
+    struct vt_cell *to = want + (size_t)y * (size_t)cols;
+    int w = cols < COLS ? cols : COLS;
+    memcpy(to, from, (size_t)w * sizeof(*to));
+    if (w < COLS && !from[w].cp) // a wide character cut in half at the new right edge
+      to[w - 1] = vt_blank;
+  }
   free(vt.want);
   free(vt.have);
   vt.want = want;
   vt.have = have;
   LINES = rows;
   COLS = cols;
-  vt_fill(vt.want, vt_blank);
   vt.clear_pending = true;
   if (vt.y >= LINES)
     vt.y = LINES - 1;
@@ -357,6 +393,8 @@ static int vt_put_cp(uint32_t cp, attr_t attr) {
   if (utf8proc_charwidth((utf8proc_int32_t)cp) <= 0)
     return OK; // combining and other zero-width characters are not drawn
   int w = vt_charwidth(cp);
+  if (w > COLS) // fits on no line, which ncurses also refuses
+    return ERR;
   if (w == 2 && vt.x == COLS - 1) { // a wide character that does not fit wraps, leaving a blank
     vt_set_cell(vt.y, vt.x, ' ', attr);
     if (vt_advance(1) == ERR)
@@ -406,9 +444,9 @@ WINDOW *vtcurses_initscr(void) {
   vt.have_tty = !tcgetattr(STDIN_FILENO, &vt.shell);
   vt.prog = vt.shell;
   if (vt.have_tty) {
-    void (*prior)(int) = signal(SIGTSTP, vt_on_tstp);
-    if (prior != SIG_DFL && prior != SIG_ERR) // a parent's choice (e.g. SIG_IGN) stands
-      signal(SIGTSTP, prior);
+    vt_catch(SIGTSTP, vt_on_tstp);
+    vt_catch(SIGINT, vt_on_quit);
+    vt_catch(SIGTERM, vt_on_quit);
   }
 #endif
   for (int i = 0; i < COLOR_PAIRS; i++)
@@ -476,7 +514,9 @@ int vtcurses_refresh(void) {
       for (int i = 0; i < w; i++)
         have[x + i] = want[x + i];
       x += w;
-      tx = x < COLS ? x : -1; // past the right edge the terminal waits to wrap: position it again
+      // position the cursor again past the right edge, where the terminal waits to wrap, and after a
+      // wide character, which a terminal with older Unicode tables may draw one column wide
+      tx = w == 1 && x < COLS ? x : -1;
     }
   }
   if (vt.out.len || vt.term_y != vt.y || vt.term_x != vt.x) {
@@ -519,7 +559,8 @@ int vtcurses_move(int y, int x) {
 }
 
 int vtcurses_addch(chtype ch) {
-  return vt_put_byte((unsigned char)(ch & A_CHARTEXT), vt.attr | (ch & ~A_CHARTEXT));
+  attr_t a = ch & ~A_CHARTEXT;
+  return vt_put_byte((unsigned char)(ch & A_CHARTEXT), ((a & A_COLOR) ? vt.attr & ~A_COLOR : vt.attr) | a);
 }
 
 int vtcurses_addnstr(const char *s, int n) {
@@ -568,7 +609,10 @@ int vtcurses_attron(int attrs) {
 }
 
 int vtcurses_attroff(int attrs) {
-  vt.attr &= ~((attr_t)attrs & ~A_CHARTEXT);
+  attr_t a = (attr_t)attrs;
+  if (a & A_COLOR) // any color pair turns color off, as in ncurses
+    a |= A_COLOR;
+  vt.attr &= ~(a & ~A_CHARTEXT);
   return OK;
 }
 
@@ -640,25 +684,31 @@ static void vt_unread(const unsigned char *b, int n) {
   vt.pending_len = n + left;
 }
 
-// After ESC: the key its sequence stands for; otherwise ESC, and the bytes that followed are
-// read again, as ncurses does, so ESC ESC [ B is ESC then KEY_DOWN
+// After ESC: the key its sequence stands for, or VT_KEY_UNNAMED for a complete sequence of a key
+// not in the table (e.g. <ctrl>Left, ESC [ 1 ; 5 D), as ncurses returns a code sheet does not bind.
+// Otherwise ESC, and the bytes that followed are read again, so ESC ESC [ B is ESC then KEY_DOWN
 static int vt_decode_escape(void) {
   unsigned char seq[VT_SEQ_MAX];
+  bool complete = false;
   int n = 0, c = vt_next_byte(vt.escdelay_ms);
   if (c < 0)
     return VT_ESC;
   seq[n++] = (unsigned char)c;
-  if (c == '[') { // CSI: parameter and intermediate bytes, then a final byte
+  if (c == '[') { // CSI: parameter (0x30-0x3f) and intermediate (0x20-0x2f) bytes, then a final byte
     while (n < VT_SEQ_MAX && (c = vt_next_byte(vt.escdelay_ms)) >= 0) {
       seq[n++] = (unsigned char)c;
-      if (c >= 0x40 && c <= 0x7e)
+      if ((complete = c >= 0x40 && c <= 0x7e) || c < 0x20 || c > 0x3f)
         break;
     }
-  } else if (c == 'O' && (c = vt_next_byte(vt.escdelay_ms)) >= 0)
+  } else if (c == 'O' && (c = vt_next_byte(vt.escdelay_ms)) >= 0) { // SS3, then one final byte
     seq[n++] = (unsigned char)c;
+    complete = c >= 0x40 && c <= 0x7e;
+  }
   int key = vt_key_for(seq, n);
   if (key)
     return key;
+  if (complete)
+    return VT_KEY_UNNAMED;
   vt_unread(seq, n);
   return VT_ESC;
 }

@@ -43,8 +43,9 @@ ifeq ($(ZSV_NO_TOON),1)
 else
   TOON_HELP_FILTER=cat
 endif
-# likewise the sheet command's line, which exists only when sheet is built
-ifeq ($(ZSVSHEET_BUILD),1)
+# likewise the sheet command's line, which exists only when sheet is built (on curses, or on
+# vtcurses with ZSVSHEET_VTCURSES=1)
+ifneq ($(filter 1,$(ZSVSHEET_BUILD) $(ZSVSHEET_VTCURSES)),)
   SHEET_HELP_FILTER=cat
 else
   SHEET_HELP_FILTER=grep -v '^  sheet '
