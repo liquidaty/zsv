@@ -48,7 +48,8 @@ const char *zsv_sql_usage_msg[] = {
   "  e.g. " ZSV_USAGE_PROG " " APPNAME " file1.csv file2.csv \"select * from data inner join data2\"",
   "  e.g. " ZSV_USAGE_PROG " " APPNAME " file1.csv file2.csv --join-indexes 1,2",
   "",
-  "Loads your CSV file into a table named 'data', then runs your sql, which must start with 'select '.",
+  "Loads your CSV file into a table named 'data', then runs your sql, which must be a single",
+  "statement that starts with 'select '.",
   "If multiple files are specified, tables will be named data, data2, data3, ...",
   "",
   "Options:",
@@ -438,12 +439,17 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         }
 
         if (zdb->rc == SQLITE_OK && !err && my_sql) {
-          sqlite3_stmt *stmt;
-          err = sqlite3_prepare_v2(zdb->db, my_sql, -1, &stmt, NULL);
-          if (err != SQLITE_OK)
-            fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n", sqlite3_errstr(err), my_sql);
+          sqlite3_stmt *stmt = NULL;
+          sqlite3_stmt *extra = NULL;
+          const char *tail = NULL;
+          if (sqlite3_prepare_v2(zdb->db, my_sql, -1, &stmt, &tail) != SQLITE_OK)
+            fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n", sqlite3_errmsg(zdb->db), my_sql), err = 1;
+          // a tail of only whitespace, ';' or comments compiles to no statement
+          else if (sqlite3_prepare_v2(zdb->db, tail, -1, &extra, NULL) != SQLITE_OK || extra)
+            fprintf(stderr, "Error: sql must be a single statement; found more after: %s\n",
+                    tail + strspn(tail, " \t\r\n\f\v")),
+              err = 1;
           else {
-
             int col_count = sqlite3_column_count(stmt);
 
             // write header row
@@ -453,25 +459,26 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             }
 
             // write sql results
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
+            int rc;
+            while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
               for (int i = 0; i < col_count; i++) {
                 const unsigned char *text = sqlite3_column_text(stmt, i);
                 int len = text ? sqlite3_column_bytes(stmt, i) : 0;
                 zsv_writer_cell(cw, !i, text, len, 1);
               }
             }
-            sqlite3_finalize(stmt);
+            if (rc != SQLITE_DONE)
+              fprintf(stderr, "Error: %s\n", sqlite3_errmsg(zdb->db)), err = 1;
           }
+          sqlite3_finalize(extra);
+          sqlite3_finalize(stmt);
         }
-        err = 1;
         if (zdb->err_msg)
-          fprintf(stderr, "Error: %s\n", zdb->err_msg);
+          fprintf(stderr, "Error: %s\n", zdb->err_msg), err = 1;
         else if (!zdb->db)
-          fprintf(stderr, "Error (unable to open db, code %i): %s\n", zdb->rc, sqlite3_errstr(zdb->rc));
+          fprintf(stderr, "Error (unable to open db, code %i): %s\n", zdb->rc, sqlite3_errstr(zdb->rc)), err = 1;
         else if (zdb->rc != SQLITE_OK)
-          fprintf(stderr, "Error (code %i): %s\n", zdb->rc, sqlite3_errstr(zdb->rc));
-        else
-          err = 0;
+          fprintf(stderr, "Error (code %i): %s\n", zdb->rc, sqlite3_errstr(zdb->rc)), err = 1;
 
         zsv_sqlite3_db_delete(zdb);
       }

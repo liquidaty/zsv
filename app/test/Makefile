@@ -209,6 +209,8 @@ TEST_INIT=mkdir -p ${TMP_DIR} && printf "${COLOR_PINK}$@: ${COLOR_NONE}\n"
 TEST_SKIP=printf "${COLOR_BLUE}$@: ${COLOR_YELLOW}Skipped${COLOR_NONE}\n"
 TEST_PASS=printf "${COLOR_BLUE}$@: ${COLOR_GREEN}Passed${COLOR_NONE}\n"
 TEST_FAIL=(printf "${COLOR_BLUE}$@: ${COLOR_RED}Failed!${COLOR_NONE}\n" && exit 1)
+# a graceful failure: the nonzero exit status in shell variable rc is not a death by signal
+EXIT_GRACEFUL_FAIL=[ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ]
 
 ARGS-sql='select [Loan Number] from data'
 
@@ -475,7 +477,8 @@ test-vuln-2db-injection: ${BUILD_DIR}/bin/zsv_2db${EXE}
 	@(! ${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --overwrite --from-json --table mytable ${TMP_DIR}/$@.json >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
 	@# and the injected statement must not have executed (no "injected" table)
 	@sqlite3 ${TMP_DIR}/$@.db "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='injected'" 2>/dev/null > ${TMP_DIR}/$@.chk || printf '0\n' > ${TMP_DIR}/$@.chk
-	@printf '0\n' | ${CMP} - ${TMP_DIR}/$@.chk && ${TEST_PASS} || ${TEST_FAIL}
+	@printf '0\n' > ${TMP_DIR}/$@.chk.expected
+	@${CMP} ${TMP_DIR}/$@.chk.expected ${TMP_DIR}/$@.chk && ${TEST_PASS} || ${TEST_FAIL}
 
 # Security regression: concurrent cursors over one CSV vtab (self join /
 # correlated subquery) must keep independent scan state (GHSA-6gxc-p95v-24wg).
@@ -486,10 +489,12 @@ test-vuln-2db-injection: ${BUILD_DIR}/bin/zsv_2db${EXE}
 test-vuln-sql-crossjoin: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@printf 'id,value\n1,A\n2,B\n3,C\n4,D\n5,E\n' > ${TMP_DIR}/$@.csv
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_sql${EXE} --memory ${TMP_DIR}/$@.csv 'select count(*) from data a cross join data b' > ${TMP_DIR}/$@.cross.out 2>/dev/null
-	@printf 'count(*)\n25\n' | ${CMP} - ${TMP_DIR}/$@.cross.out && ${TEST_PASS} || ${TEST_FAIL}
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_sql${EXE} --memory ${TMP_DIR}/$@.csv 'select a.id,(select b.value from data b where b.id=a.id) v from data a order by cast(a.id as integer)' > ${TMP_DIR}/$@.corr.out 2>/dev/null
-	@printf 'id,v\n1,A\n2,B\n3,C\n4,D\n5,E\n' | ${CMP} - ${TMP_DIR}/$@.corr.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'count(*)\n25\n' > ${TMP_DIR}/$@.cross.expected
+	@printf 'id,v\n1,A\n2,B\n3,C\n4,D\n5,E\n' > ${TMP_DIR}/$@.corr.expected
+	@(${PREFIX} $< --memory ${TMP_DIR}/$@.csv 'select count(*) from data a cross join data b' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.cross.out)
+	@${CMP} ${TMP_DIR}/$@.cross.expected ${TMP_DIR}/$@.cross.out && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< --memory ${TMP_DIR}/$@.csv 'select a.id,(select b.value from data b where b.id=a.id) v from data a order by cast(a.id as integer)' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.corr.out)
+	@${CMP} ${TMP_DIR}/$@.corr.expected ${TMP_DIR}/$@.corr.out && ${TEST_PASS} || ${TEST_FAIL}
 
 # Security regression: unit-test the real zsv_sql_authorizer read-only policy
 # used by `zsv sql` to sandbox uncontrolled user SQL (CodeQL cpp/sql-injection
@@ -724,8 +729,9 @@ test-fixed-max-columns: ${BUILD_DIR}/bin/zsv_select${EXE}
 # -L 1 with an inserted header row: the header is the one row read
 test-header-row-limit: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
-	@${PREFIX} $< -L 1 -0 h1,h2 ${TEST_DATA_DIR}/test/quote_mid_cell.csv > ${TMP_DIR}/$@.out && \
-	printf 'h1,h2\n' | ${CMP} ${TMP_DIR}/$@.out - && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'h1,h2\n' > ${TMP_DIR}/$@.expected
+	@(${PREFIX} $< -L 1 -0 h1,h2 ${TEST_DATA_DIR}/test/quote_mid_cell.csv ${REDIRECT1} ${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 
 # count --parser fast gives compat's count: with the row-only scan (from the second buffer on), a
 # CRLF split across 64-byte blocks or buffers is one row end (select-merge.csv is larger than the
@@ -1519,7 +1525,8 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
-          test-sql-dupcol-nodup test-sql-minmax-buffer
+          test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
+          test-sql-join-err
 
 # min()/max() keep their best value across rows, so a cell must outlive the
 # parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
@@ -1635,6 +1642,57 @@ test-sql-dupcol-nodup: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  rc=$$?; n=$$(grep -c -i 'auto-renamed' ${TMP_DIR}/$@.err); \
 	  [ "$$rc" = "0" ] && [ "$$n" = "0" ] && ${TEST_PASS} || ${TEST_FAIL}
 
+# A failed query exits nonzero (not by signal) and reports why on stderr.
+# Each error case reruns under ${PREFIX}, so LEAKS=1 leak-checks the error path.
+
+# a prepare failure reports SQLite's specific message
+test-sql-err-prepare: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a,b\n1,x\n' > ${TMP_DIR}/$@.csv
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select nosuchcol from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q 'no such column: nosuchcol' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] \
+	  && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select nosuchcol from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# a runtime error on the second row: the first row stays on stdout, the error goes to stderr
+test-sql-err-step: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a\n1\n-9223372036854775808\n' > ${TMP_DIR}/$@.csv
+	@printf 'abs(cast(a as integer))\n1\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select abs(cast(a as integer)) from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'integer overflow' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select abs(cast(a as integer)) from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# only one statement runs: a second statement (also after ';;', or one the authorizer denies)
+# is an error with no output, while a trailing ';', newline and comment are accepted
+test-sql-multi: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a\n1\n' > ${TMP_DIR}/$@.csv
+	@printf 'select a from data;\n-- note\n' > ${TMP_DIR}/$@.sql
+	@printf 'a\n1\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; select 2 from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'single statement' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data;; select 2 from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'single statement' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; drop table data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'single statement' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv '@'${TMP_DIR}/$@.sql ${REDIRECT1} ${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; select 2 from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# --join-indexes errors: index out of range, a single input, and sql without 'from data'
+test-sql-join-err: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a,b\n1,2\n' > ${TMP_DIR}/$@.csv
+	@${RC_PREFIX} $< --join-indexes 9 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q 'Column 9 out of range' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --join-indexes 1 ${TMP_DIR}/$@.csv > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q 'requires more than one input' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --join-indexes 1 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv 'select 1' > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q "must contain 'from data'" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< --join-indexes 9 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
 # The parent app/Makefile owns the binaries' dependencies, so every run asks it whether a
 # binary is current: FORCE makes these rules recurse even when the binary exists, and an edit
 # the parent tracks (a tool's .c file, a utils object's sources, or any file a unity build's
@@ -1712,9 +1770,11 @@ test-2db-csv: ${BUILD_DIR}/bin/zsv_2db${EXE} ${BUILD_DIR}/bin/zsv_2json${EXE}
 	@# 4a. header-only input -> empty table, exit 0
 	@printf 'h1,h2,h3\n' > ${TMP_DIR}/$@-honly.csv
 	@${DB2} ${TMP_DIR}/$@-honly.csv -o ${TMP_DIR}/$@-honly.db --overwrite >/dev/null 2>&1 && echo "rows=0 exit=$$?" > ${TMP_DIR}/$@.honly.out
-	@printf 'rows=0 exit=0\n' | ${CMP} - ${TMP_DIR}/$@.honly.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'rows=0 exit=0\n' > ${TMP_DIR}/$@.honly.out.expected
+	@${CMP} ${TMP_DIR}/$@.honly.out.expected ${TMP_DIR}/$@.honly.out && ${TEST_PASS} || ${TEST_FAIL}
 	@sqlite3 ${TMP_DIR}/$@-honly.db 'select count(*) from mytable' > ${TMP_DIR}/$@.honlycount.out
-	@printf '0\n' | ${CMP} - ${TMP_DIR}/$@.honlycount.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf '0\n' > ${TMP_DIR}/$@.honlycount.out.expected
+	@${CMP} ${TMP_DIR}/$@.honlycount.out.expected ${TMP_DIR}/$@.honlycount.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4b. empty header cell -> synthesized column_<n>; duplicate headers -> de-duped
 	@printf 'a,,c,c\n1,2,3,4\n' > ${TMP_DIR}/$@-edge.csv
 	@${DB2} ${TMP_DIR}/$@-edge.csv -o ${TMP_DIR}/$@-edge.db --overwrite >/dev/null 2>&1
@@ -1729,7 +1789,8 @@ test-2db-csv: ${BUILD_DIR}/bin/zsv_2db${EXE} ${BUILD_DIR}/bin/zsv_2json${EXE}
 	@printf 'a,b\n"x,y","l1\nl2"\n' > ${TMP_DIR}/$@-q.csv
 	@${DB2} ${TMP_DIR}/$@-q.csv -o ${TMP_DIR}/$@-q.db --overwrite >/dev/null 2>&1
 	@sqlite3 ${TMP_DIR}/$@-q.db "select a || '|' || b from mytable" > ${TMP_DIR}/$@.q.out
-	@printf 'x,y|l1\nl2\n' | ${CMP} - ${TMP_DIR}/$@.q.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'x,y|l1\nl2\n' > ${TMP_DIR}/$@.q.out.expected
+	@${CMP} ${TMP_DIR}/$@.q.out.expected ${TMP_DIR}/$@.q.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 5. error cases (each must exit non-zero)
 	@(! ${DB2} ${TMP_DIR}/$@-basic.csv >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
 	@(! ${DB2} ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-basic.db >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
