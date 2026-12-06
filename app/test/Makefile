@@ -108,7 +108,7 @@ endif
 ifneq ($(ZSV_NO_PARALLEL),1)
   TESTS+=test-parallel
 endif
-TESTS+=test-check
+TESTS+=test-check test-overflow-error
 ifneq ($(ZSV_EXTRAS),)
   TESTS+=test-limit-rows-pull
 endif
@@ -143,6 +143,7 @@ endif
 # Security regression test - only run when not cross-compiling
 ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-vuln-cve-underflow
+  TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-rng # host-compiled reference-vector check of zsv/utils/rng
   TESTS+=test-strcasestr # host-compiled unit test of the caseless UTF-8 search in zsv/utils/string
   TESTS+=test-eof-quote-chunk # host-compiled check of parse_bytes chunk boundaries inside a quoted cell
@@ -325,6 +326,18 @@ test-check-2: ${BUILD_DIR}/bin/zsv_check${EXE}
 	@${TEST_INIT}
 	@${PREFIX} $< --display-row ${TEST_DATA_DIR}/test/latin1.csv -o ${TMP_DIR}/$@.out && (echo "should have failed!") || true
 	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+test-overflow-error: ${BUILD_DIR}/bin/zsv_echo${EXE}
+	@${TEST_INIT}
+	@sh overflow-error.sh "$<" "${TMP_DIR}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
+
+test-overflow-error-api: ${TMP_DIR}/test_overflow_error${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+${TMP_DIR}/test_overflow_error${HOST_EXE}: test_overflow_error.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} -I../../include test_overflow_error.c -L${BUILD_DIR}/lib -lzsv -o $@
 
 # Security regression test for integer underflow vulnerability
 test-vuln-cve-underflow: ${TMP_DIR}/test_vuln_cve_underflow${HOST_EXE}

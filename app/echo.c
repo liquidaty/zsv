@@ -135,6 +135,12 @@ const char *zsv_echo_usage_msg[] = {
   "  --end-row      <N>     : only output up to row N (starting at 1)",
   "  --between-rows <N> <M> : equivalent to --start-row N --end-row M",
   "  --skip-until <value>   : skip rows until the row where first column starts with the given value",
+  "  --overflow-error       : exit with an error at the first row that has more columns than",
+  "                           --max-column-count or is too long for --max-row-size; this",
+  "                           includes rows that --start-row, --end-row, --skip-until or",
+  "                           --contiguous would not output. Without this option, such a row",
+  "                           is truncated with a warning. Also enabled by the environment",
+  "                           variable ZSV_OVERFLOW_ERROR (any value other than empty or 0)",
 #ifdef ZSV_EXTRAS
   "  --overwrite <source>   : overwrite cells using given source",
   "",
@@ -147,6 +153,18 @@ const char *zsv_echo_usage_msg[] = {
 #endif
   NULL,
 };
+
+/*
+ * Parse all input and finish. Returns zsv_status_overflow if a row failed the
+ * overflow_error check, otherwise zsv_status_ok
+ */
+static enum zsv_status zsv_echo_parse(zsv_parser parser) {
+  enum zsv_status stat = zsv_status_ok;
+  while (!zsv_signal_interrupted && (stat = zsv_parse_more(parser)) == zsv_status_ok)
+    ;
+  enum zsv_status finish_stat = zsv_finish(parser);
+  return stat == zsv_status_overflow || finish_stat == zsv_status_overflow ? zsv_status_overflow : zsv_status_ok;
+}
 
 static int zsv_echo_usage(void) {
   zsv_print_usage(zsv_echo_usage_msg);
@@ -178,6 +196,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   struct zsv_overwrite_opts overwrite_opts = {0};
 #endif
   int err = 0;
+  const char *overflow_error_env = getenv("ZSV_OVERFLOW_ERROR");
+  if (overflow_error_env && *overflow_error_env && strcmp(overflow_error_env, "0"))
+    opts.overflow_error = 1;
 
   // temporary structure for --between parameters
   struct {
@@ -197,6 +218,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.trim_columns = 1;
     else if (!strcmp(arg, "--trim"))
       data.trim_white = 1;
+    else if (!strcmp(arg, "--overflow-error"))
+      opts.overflow_error = 1;
     else if (!strcmp(arg, "--skip-until")) {
       if (++arg_i >= argc)
         err = zsv_printerr(1, "Option %s requires a value\n", arg);
@@ -328,12 +351,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       return 1;
     } else {
       // find the max nonempty col count
-      enum zsv_status status;
-      while (!zsv_signal_interrupted && (status = zsv_parse_more(data.parser)) == zsv_status_ok)
-        ;
-      zsv_finish(data.parser);
+      enum zsv_status status = zsv_echo_parse(data.parser);
       zsv_delete(data.parser);
       data.parser = NULL;
+      if (status != zsv_status_ok) {
+        zsv_echo_cleanup(&data);
+        return 1;
+      }
 
       // the first pass leaves data.in open (the parser never closes its stream); close it
       // before re-opening the input for the second pass so the handle does not leak
@@ -372,11 +396,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
       // process the input data
       zsv_handle_ctrl_c_signal();
-      enum zsv_status status;
-      while (!zsv_signal_interrupted && (status = zsv_parse_more(data.parser)) == zsv_status_ok)
-        ;
-
-      zsv_finish(data.parser);
+      if (zsv_echo_parse(data.parser) != zsv_status_ok)
+        err = 1;
       zsv_delete(data.parser);
     }
   }
