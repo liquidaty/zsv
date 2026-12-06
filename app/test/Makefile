@@ -329,7 +329,7 @@ test-check-2: ${BUILD_DIR}/bin/zsv_check${EXE}
 
 test-overflow-error: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
-	@sh overflow-error.sh "$<" "${TMP_DIR}" && ${TEST_PASS} || ${TEST_FAIL}
+	@sh overflow-error.sh "$<" "${TMP_DIR}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
 
 test-overflow-error-api: ${TMP_DIR}/test_overflow_error${HOST_EXE}
 	@${TEST_INIT}

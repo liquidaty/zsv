@@ -6,12 +6,14 @@
 # echo prints an error, writes nothing for that row or any later row, and exits 1.
 # Rows discarded by -R only warn. Every case runs under both parse engines.
 #
-# Usage: overflow-error.sh <zsv_echo> <tmp_dir>
+# Usage: overflow-error.sh <zsv_echo> <tmp_dir> [runner]
+#   runner: command that runs zsv_echo, e.g. node for an emcc (*.em.js) build
 set -u
 unset ZSV_OVERFLOW_ERROR
 
 ECHO="$1"
 TMP="$2/overflow-error"
+RUN="${3:-}"
 mkdir -p "$TMP" || exit 1
 
 W9='1,2,3,4,5,6,7,8,9'
@@ -45,10 +47,13 @@ check() {
   label=$1 want_exit=$2 want_out=$3 want_err=$4 envset=$5
   shift 5
   n=$((n + 1))
+  # $RUN is unquoted so that an empty runner adds no argument
   if [ -n "$envset" ]; then
-    env "$envset" "$ECHO" "$@" > "$TMP/out" 2> "$TMP/err"
+    # shellcheck disable=SC2086
+    env "$envset" $RUN "$ECHO" "$@" > "$TMP/out" 2> "$TMP/err"
   else
-    "$ECHO" "$@" > "$TMP/out" 2> "$TMP/err"
+    # shellcheck disable=SC2086
+    $RUN "$ECHO" "$@" > "$TMP/out" 2> "$TMP/err"
   fi
   code=$?
   printf '%s' "$want_out" > "$TMP/want-out"
