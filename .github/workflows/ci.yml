@@ -783,6 +783,29 @@ jobs:
         emconfigure ./configure --enable-pic --disable-pie
         emmake make test CONFIGFILE=config.emcc
 
+  # sheet's tmux tests on vtcurses (app/sheet/vtcurses.c), the terminal code the playground's sheet uses
+  sheet-vtcurses:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+    - name: Install apt dependencies
+      uses: awalsh128/cache-apt-pkgs-action@v2
+      with:
+        packages: tmux
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Test sheet on vtcurses
+      run: |
+        ./configure --disable-termcap
+        make -C app/test test-sheet ZSVSHEET_VTCURSES=1
+
   # Runs on pull requests too, so the playground build and its `zsv sheet` test run before merge;
   # the Pages upload and deploy jobs below run only for main and tags
   wasm-playground:
