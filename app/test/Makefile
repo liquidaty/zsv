@@ -696,7 +696,7 @@ test-fast-cut-row: ${BUILD_DIR}/bin/zsv_echo${EXE} ${THIS_MAKEFILE_DIR}/../../da
 	@${TEST_INIT}
 	@(for p in fast compat; do \
 	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p -r 1024 -B 4096 2>/dev/null > ${TMP_DIR}/$@.$$p.raw && \
-	  $< --parser compat ${TMP_DIR}/$@.$$p.raw > ${TMP_DIR}/$@.$$p || exit 1; \
+	  ${PREFIX} $< --parser compat ${TMP_DIR}/$@.$$p.raw > ${TMP_DIR}/$@.$$p || exit 1; \
 	done) && ${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat && ${TEST_PASS} || ${TEST_FAIL}
 
 # A quoted cell crossing a buffer boundary, followed by a 1-byte last cell (select's column
@@ -705,7 +705,7 @@ test-fast-quote-across-buffers: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/b
 	@${TEST_INIT}
 	@(for f in stack2-1 stack2-2; do for p in fast compat; do \
 	  ${PREFIX} $< ${TEST_DATA_DIR}/$$f.csv --parser $$p -r 1024 -B 4096 > ${TMP_DIR}/$@.$$f.$$p.raw && \
-	  ${BUILD_DIR}/bin/zsv_echo${EXE} --parser compat ${TMP_DIR}/$@.$$f.$$p.raw > ${TMP_DIR}/$@.$$f.$$p || exit 1; \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_echo${EXE} --parser compat ${TMP_DIR}/$@.$$f.$$p.raw > ${TMP_DIR}/$@.$$f.$$p || exit 1; \
 	done; ${CMP} ${TMP_DIR}/$@.$$f.fast ${TMP_DIR}/$@.$$f.compat || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
 
 # More fixed-width columns (given or detected) than max columns: select fails with no output
