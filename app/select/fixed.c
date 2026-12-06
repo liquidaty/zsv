@@ -9,6 +9,7 @@
  *   a non-white char appeared in any scanned line
  * - from the merged line, find each instance of white followed by not-white,
  *   but ignore the first instance of it
+ * - size the offsets from the merged line, whose word starts can outnumber the first line's
  */
 static enum zsv_status auto_detect_fixed_column_sizes(struct fixed *fixed, struct zsv_opts *opts, unsigned char *buff,
                                                       size_t buffsize, size_t *buff_used, char verbose) {
@@ -32,8 +33,6 @@ static enum zsv_status auto_detect_fixed_column_sizes(struct fixed *fixed, struc
   size_t lines_read = 0;
   size_t line_end = 0;
   size_t line_cursor = 0;
-  char first = 1;
-  char was_space = 1;
   char was_line_end = 0;
   for (size_t i = 0; i < *buff_used && (!line_end || max_lines == 0 || lines_read < max_lines);
        i++, line_cursor = was_line_end ? 0 : line_cursor + 1) {
@@ -45,35 +44,27 @@ static enum zsv_status auto_detect_fixed_column_sizes(struct fixed *fixed, struc
       if (line_cursor > line_end)
         line_end = line_cursor;
       was_line_end = 1;
-      was_space = 1;
       lines_read++;
       break;
     case '\t':
     case '\v':
     case '\f':
     case ' ':
-      was_space = 1;
       break;
     default:
       line[line_cursor] = 'x';
-      if (was_space) {
-        if (!line_end) { // only count columns for the first line
-          if (first)
-            first = 0;
-          else
-            fixed->count++;
-        }
-      }
-      was_space = 0;
     }
   }
-  if (!first)
-    fixed->count++;
 
   if (!line_end) {
     stat = zsv_status_error;
     goto auto_detect_fixed_column_sizes_exit;
   }
+
+  // one column per word start in the merged line: the loop below writes exactly that many offsets
+  for (size_t i = 0; i < line_end; i++)
+    if (line[i] == 'x' && (i == 0 || line[i - 1] != 'x'))
+      fixed->count++;
 
   if (verbose)
     fprintf(stderr, "Calculating %zu columns from line:\n%.*s\n", fixed->count, (int)line_end, line);
@@ -89,9 +80,9 @@ static enum zsv_status auto_detect_fixed_column_sizes(struct fixed *fixed, struc
 
   // now we have our merged line, so calculate the sizes
   // do the loop again, but assign values this time
-  int count = 0;
-  was_space = 1;
-  first = 1;
+  size_t count = 0;
+  char was_space = 1;
+  char first = 1;
   if (verbose)
     fprintf(stderr, "Running --fixed ");
   size_t i;

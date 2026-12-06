@@ -191,6 +191,10 @@ static void *process_chunk_internal(struct zsv_chunk_count_data *cdata) {
    * to bypass skip_to_first_row_w_data which checks cell contents — that
    * check always sees blank rows in skip_cells mode (no cells populated). */
   opts.keep_empty_header_rows = 1;
+  // the header options (-R, -d, -0) apply once, to the first chunk, which the main parser counts
+  opts.rows_to_ignore = 0;
+  opts.header_span = 0;
+  opts.insert_header_row = NULL;
 
   wctx.parser = zsv_new(&opts);
   if (wctx.parser == NULL) {

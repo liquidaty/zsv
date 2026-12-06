@@ -9,7 +9,7 @@
 #ifndef ZSV_MEM_H
 #define ZSV_MEM_H
 
-/* zsv_memdup(): return copy with double-NULL terminator. caller must free() */
+/* zsv_memdup(): return copy with double-NULL terminator, or NULL if out of memory. caller must free() */
 void *zsv_memdup(const void *src, size_t n);
 
 #ifndef MEMDUP

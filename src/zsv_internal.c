@@ -19,6 +19,7 @@
 #include <zsv/utils/utf8.h>
 #include <zsv/utils/compiler.h>
 #include <zsv/utils/string.h>
+#include <zsv/utils/cell_unquote.h>
 
 #if !defined(__AVX2__) // -mavx2 compiler flag not present
 #define ZSV_NO_AVX
@@ -122,6 +123,11 @@ struct zsv_scanner {
   unsigned char started : 1;
 
   unsigned char skip_cells : 1; // fast engine: skip cell storage, just count rows
+  // set while the fast engine's skip-cells loop runs; zsv_scan() clears it when the scan returns
+  unsigned char skip_scanning : 1;
+  // set, with abort, by zsv_skip_cells_off() while skip_scanning: the loop's abort check then has
+  // zsv_scan() parse on from the next row (fast_skip_stop()). Valid only while skip_scanning
+  unsigned char skip_handoff : 1;
   // set when opts.overflow_error aborted the parse; see zsv_cancelled_status()
   unsigned char overflow_failed : 1;
 
@@ -222,6 +228,9 @@ static int collate_header_append(struct zsv_scanner *scanner, struct collate_hea
   struct collate_header *ch = *chp;
   size_t this_row_size = 0;
   size_t column_count = zsv_cell_count(scanner);
+  for (size_t i = 0; i < column_count; i++) // the merged header holds values: unquote raw fast-engine cells
+    if (zsv_cell_is_raw_quoted(&scanner->row.cells[i]))
+      zsv_cell_unquote_raw(&scanner->row.cells[i]);
   for (size_t i = 0, j = column_count; i < j; i++) {
     struct zsv_cell c = zsv_get_cell_1(scanner, i);
     if (c.len)
@@ -573,7 +582,16 @@ static enum zsv_status zsv_scan(struct zsv_scanner *scanner, unsigned char *buff
     // UNCLOSED (the only state the fast engine carries between buffers)
     if (VERY_UNLIKELY(scanner->buffer_exceeded || (scanner->quoted & ~ZSV_PARSER_QUOTE_UNCLOSED)))
       return zsv_scan_delim(scanner, buff, bytes_read);
-    return zsv_scan_delim_fast(scanner, buff, bytes_read);
+    enum zsv_status stat;
+    // ok with skip_handoff set: a row handler turned skip_cells off (fast_skip_stop()). Parse the
+    // rest of the buffer, from partial_row_length, with cells
+    while (VERY_UNLIKELY((stat = zsv_scan_delim_fast(scanner, buff, bytes_read)) == zsv_status_ok &&
+                         scanner->skip_handoff)) {
+      scanner->skip_scanning = scanner->skip_handoff = 0;
+      bytes_read = scanner->buffer_end - scanner->partial_row_length;
+    }
+    scanner->skip_scanning = scanner->skip_handoff = 0;
+    return stat;
   default:
     return zsv_scan_delim(scanner, buff, bytes_read);
   }
@@ -610,10 +628,28 @@ static void apply_callbacks(struct zsv_scanner *scanner) {
 
 static void set_callbacks(struct zsv_scanner *scanner);
 
+/*
+ * Turn skip_cells off. From a row handler called by the skip-cells loop, the loop parses the
+ * rest of the buffer with cells from the next row; at any other time it takes effect at once
+ */
+static void zsv_skip_cells_off(struct zsv_scanner *scanner) {
+  scanner->skip_cells = 0;
+  if (scanner->skip_scanning && !scanner->abort) {
+    scanner->abort = 1;
+    scanner->skip_handoff = 1;
+  }
+}
+
+/*
+ * A row is blank if every cell is empty. `""` is empty: compat stores it with length 0, the fast
+ * engine raw (quotes kept, quoted == 0; compat and fixed mode set quoted on any cell with a quote)
+ */
 static char zsv_internal_row_is_blank(zsv_parser parser) {
-  for (unsigned int i = 0; i < parser->row.used; i++)
-    if (parser->row.cells[i].len)
+  for (unsigned int i = 0; i < parser->row.used; i++) {
+    const struct zsv_cell *c = &parser->row.cells[i];
+    if (c->len && !(c->len == 2 && !c->quoted && c->str[0] == '"' && c->str[1] == '"'))
       return 0;
+  }
   return 1;
 }
 
@@ -702,7 +738,7 @@ static void set_callbacks(struct zsv_scanner *scanner) {
 #endif
       scanner->get_cell = zsv_get_cell_1;
     scanner->data_row_count = 0;
-    scanner->skip_cells = 0;
+    zsv_skip_cells_off(scanner);
     scanner->opts.row_handler = scanner->opts_orig.row_handler;
     scanner->opts.cell_handler = scanner->opts_orig.cell_handler;
     scanner->opts.ctx = scanner->opts_orig.ctx;
@@ -713,10 +749,12 @@ static void zsv_throwaway_row(void *ctx) {
   struct zsv_scanner *scanner = ctx;
   if (scanner->opts.overflow_row_handler != NULL) {
     if (zsv_cell_count(scanner) > 1 || zsv_get_cell_1(scanner, 0).len > 0)
-      scanner->opts.overflow_row_handler(ctx);
+      scanner->opts.overflow_row_handler(ctx); // the parser, not opts.ctx (see common.h)
   }
   scanner->buffer_exceeded = 0;
+  size_t data_row_count = scanner->data_row_count; // set_callbacks() resets it for a header row
   set_callbacks(ctx);
+  scanner->data_row_count = data_row_count;
 }
 
 #ifdef ZSV_EXTRAS
@@ -756,8 +794,16 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
   // some targets (e.g. gcc/ARM Linux), where a bare == -2 never matches
   if ((signed char)opts->malformed_utf8_replace == ZSV_MALFORMED_UTF8_DO_NOT_REPLACE)
     opts->malformed_utf8_replace = 0;
-  if (opts->buffsize < opts->max_row_size * 2)
-    need_buff_size = opts->max_row_size * 2;
+  if (opts->buff) { // the caller's allocation: it cannot be enlarged, so max_row_size does not apply
+    if (opts->buffsize < ZSV_MIN_SCANNER_BUFFSIZE) {
+      scanner->errprintf(scanner->errf, "Caller-supplied buffer size %zu is less than the minimum %u\n", opts->buffsize,
+                         (unsigned)ZSV_MIN_SCANNER_BUFFSIZE);
+      return 1;
+    }
+  } else if (opts->buffsize / 2 < opts->max_row_size) { // buffsize < 2 * max_row_size, without overflow
+    size_t row = opts->max_row_size;
+    need_buff_size = row + row < row ? SIZE_MAX : row + row; // SIZE_MAX (malloc fails) if size_t is 32-bit
+  }
   opts->delimiter = opts->delimiter ? opts->delimiter : ',';
   if (opts->delimiter == '\n' || opts->delimiter == '\r' || opts->delimiter == '"') {
     scanner->errprintf(scanner->errf, "warning: ignoring illegal delimiter\n");

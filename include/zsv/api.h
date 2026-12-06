@@ -256,9 +256,23 @@ enum zsv_status zsv_set_column_filter(zsv_parser parser, const unsigned int *col
 
 /**
  * Hint to the parser that cell data is not needed. When set, the fast
- * scanner engine skips per-cell storage and uses popcount-only row
- * counting. The row_handler callback is still invoked for each row.
- * Has no effect on the standard scanner engine.
+ * scanner engine skips per-cell storage and only locates row ends. The
+ * row_handler callback is still invoked for each data row; a row handler must
+ * not rely on its cells in skip mode (rows may or may not have them: the fast
+ * engine can hand the rest of the parse to the standard engine, and skip turns
+ * off when header processing ends, after rows_to_ignore or header_span rows,
+ * and on a row longer than the buffer after that point). Has no effect on the
+ * standard scanner engine.
+ *
+ * Header processing also sees no cells: turn skip on from a data row's
+ * handler, or set keep_empty_header_rows, or the empty-header-row check treats
+ * every row as blank and passes none to row_handler.
+ *
+ * Turning skip off from a row handler that the skip-mode scan called takes
+ * effect from the next row, which then has its cells. Otherwise a change takes
+ * effect from the next buffer the parser scans (zsv_parse_more() scans at most
+ * one buffer of input per call; zsv_parse_bytes() scans its input in pieces
+ * no larger than the buffer).
  *
  * @param parser
  * @param skip   non-zero to skip cell storage, 0 to resume normal parsing
