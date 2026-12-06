@@ -134,26 +134,24 @@ __attribute__((always_inline)) static inline void fast_store_cell(struct zsv_sca
  */
 __attribute__((always_inline)) static inline void fast_store_cell_cached(struct zsv_cell *cells, size_t *used_p,
                                                                          size_t allocated, unsigned char *s, size_t n,
-                                                                         unsigned char no_quotes) {
+                                                                         unsigned char no_quotes, size_t *overflow_p) {
   size_t u = *used_p;
   if (VERY_LIKELY(u < allocated)) {
     struct zsv_cell c = {s, n, no_quotes, 0};
     cells[u] = c;
     *used_p = u + 1;
-  }
-  /* overflow and have_cell handled by caller at row-end */
+  } else
+    ++*overflow_p;
+  /* have_cell handled by caller */
 }
 
 /*
- * Out-of-line row-end handler: overflow warning, progress tracking,
+ * Out-of-line row-end handler: column overflow check, progress tracking,
  * max_rows check. Kept out of the hot loop.
  */
 __attribute__((noinline)) static enum zsv_status fast_row_end_slow(struct zsv_scanner *scanner) {
-  if (VERY_UNLIKELY(scanner->row.overflow)) {
-    scanner->errprintf(scanner->errf, "Warning: number of columns (%zu) exceeds row max (%zu)\n",
-                       scanner->row.allocated + scanner->row.overflow, scanner->row.allocated);
-    scanner->row.overflow = 0;
-  }
+  if (VERY_UNLIKELY(scanner->row.overflow))
+    zsv_row_overflow(scanner);
   if (VERY_LIKELY(scanner->opts.row_handler != NULL))
     scanner->opts.row_handler(scanner->opts.ctx);
 
@@ -488,7 +486,7 @@ normal_parse:
 
           if (LIKELY(bitmask & commas)) {
             fast_store_cell_cached(cells, &row_used, row_allocated, buff + cell_start_local, idx - cell_start_local,
-                                   no_quotes);
+                                   no_quotes, &scanner->row.overflow);
             cell_start_local = idx + 1;
           } else if (bitmask & crs) {
             scanner->row.used = row_used;
@@ -614,7 +612,8 @@ normal_parse:
           valid_delims = fast_clear_lowest(valid_delims);
 
           if (LIKELY(bitmask & commas)) {
-            fast_store_cell_cached(cells, &row_used, row_allocated, buff + cell_start_q, idx - cell_start_q, no_quotes);
+            fast_store_cell_cached(cells, &row_used, row_allocated, buff + cell_start_q, idx - cell_start_q, no_quotes,
+                                   &scanner->row.overflow);
             cell_start_q = idx + 1;
           } else if (bitmask & crs) {
             scanner->row.used = row_used;

@@ -66,4 +66,23 @@
 #endif
 #endif
 
+/* Keep a rarely-run function out of line and out of the hot code layout. */
+#ifndef ZSV_NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define ZSV_NOINLINE __declspec(noinline)
+#else
+#define ZSV_NOINLINE
+#endif
+#endif
+
+#ifndef ZSV_COLD
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_COLD __attribute__((cold))
+#else
+#define ZSV_COLD
+#endif
+#endif
+
 #endif /* ZSV_UTILS_COMPILER */

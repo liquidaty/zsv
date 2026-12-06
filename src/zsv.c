@@ -31,6 +31,21 @@ const char *zsv_lib_version(void) {
 
 #include "zsv_strencode.c"
 
+/*
+ * Report a row too long for the parse buffer. Returns zsv_status_overflow (and
+ * aborts) if zsv_overflow_is_error(); otherwise warns and returns zsv_status_ok
+ */
+ZSV_NOINLINE ZSV_COLD static enum zsv_status zsv_row_truncated(struct zsv_scanner *scanner) {
+  if (zsv_overflow_is_error(scanner)) {
+    scanner->errprintf(scanner->errf, "Error: row %zu truncated (exceeds buffer size %zu)\n", scanner->data_row_count,
+                       scanner->buff.size);
+    zsv_overflow_fail(scanner);
+    return zsv_status_overflow;
+  }
+  scanner->errprintf(scanner->errf, "Warning: row %zu truncated\n", scanner->data_row_count);
+  return zsv_status_ok;
+}
+
 /**
  * When we parse a chunk, if it was not the first parse call, we might have a partial
  * row at the end of our buffer that must be moved. The reason we do this at the beginning
@@ -63,7 +78,9 @@ inline static enum zsv_status scanner_pre_parse(struct zsv_scanner *scanner, siz
   size_t capacity = scanner->buff.size - scanner->partial_row_length;
   if (VERY_UNLIKELY(capacity == 0)) {
     // our row size was too small to fit a single row of data
-    scanner->errprintf(scanner->errf, "Warning: row %zu truncated\n", scanner->data_row_count);
+    enum zsv_status stat = zsv_row_truncated(scanner);
+    if (stat != zsv_status_ok)
+      return stat;
     if (scanner->mode == ZSV_MODE_FIXED) {
       if (VERY_UNLIKELY(row_fx(scanner, scanner->buff.buff, 0, scanner->buff.size)))
         return zsv_status_cancelled;
@@ -90,13 +107,21 @@ static enum zsv_status zsv_insert_string(struct zsv_scanner *scanner) {
   // to do: replace below with
   // return parse_bytes(scanner, bytes, len);
   size_t len = strlen(scanner->insert_string);
-  if (len > scanner->buff.size - scanner->partial_row_length)
-    len = scanner->buff.size - 1; // to do: throw an error instead
+  if (len >= scanner->buff.size - scanner->partial_row_length) { // the row end below needs one byte
+    if (scanner->opts.overflow_error) {
+      enum zsv_status stat = zsv_row_truncated(scanner);
+      if (stat != zsv_status_ok)
+        return stat;
+    }
+    len = scanner->buff.size - 1;
+  }
   memcpy(scanner->buff.buff + scanner->partial_row_length, scanner->insert_string, len);
   if (scanner->buff.buff[len] != '\n')
     scanner->buff.buff[len] = '\n';
   enum zsv_status stat = zsv_scan(scanner, scanner->buff.buff, len + 1);
   scanner->insert_string = NULL;
+  if (VERY_UNLIKELY(stat == zsv_status_cancelled))
+    stat = zsv_cancelled_status(scanner);
   return stat;
 }
 
@@ -106,11 +131,12 @@ static enum zsv_status zsv_insert_string(struct zsv_scanner *scanner) {
  */
 ZSV_EXPORT
 enum zsv_status zsv_parse_more(struct zsv_scanner *scanner) {
-  if (VERY_UNLIKELY(scanner->insert_string != NULL))
-    zsv_insert_string(scanner);
+  enum zsv_status stat;
+  if (VERY_UNLIKELY(scanner->insert_string != NULL) && (stat = zsv_insert_string(scanner)) == zsv_status_overflow)
+    return stat;
 
   size_t capacity;
-  enum zsv_status stat = scanner_pre_parse(scanner, &capacity);
+  stat = scanner_pre_parse(scanner, &capacity);
   if (stat != zsv_status_ok)
     return stat;
   size_t bytes_read;
@@ -137,8 +163,12 @@ enum zsv_status zsv_parse_more(struct zsv_scanner *scanner) {
   scanner->started = 1;
   if (VERY_UNLIKELY(scanner->filter != NULL))
     bytes_read = scanner->filter(scanner->filter_ctx, scanner->buff.buff + scanner->partial_row_length, bytes_read);
-  if (VERY_LIKELY(bytes_read))
-    return zsv_scan(scanner, scanner->buff.buff, bytes_read);
+  if (VERY_LIKELY(bytes_read)) {
+    stat = zsv_scan(scanner, scanner->buff.buff, bytes_read);
+    if (VERY_UNLIKELY(stat == zsv_status_cancelled))
+      stat = zsv_cancelled_status(scanner);
+    return stat;
+  }
 
   scanner->scanned_length = scanner->partial_row_length;
   return zsv_status_no_more_input;
@@ -187,6 +217,44 @@ static void zsv_pull_row(void *ctx) {
   parser->pull.row_used = parser->row.used;
 }
 
+/*
+ * zsv_next_row() after the pull scanner returned something other than a row:
+ * read and parse more input, finish at end of input, map statuses
+ */
+static enum zsv_status zsv_next_row_more(zsv_parser parser) {
+  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_ok)) {
+    do {
+      parser->pull.stat = zsv_parse_more(parser); // should return zsv_status_row or zsv_status_no_more_input
+    } while (parser->pull.stat == zsv_status_ok);
+    if (VERY_LIKELY(parser->pull.stat == zsv_status_row))
+      return parser->pull.stat;
+  }
+
+  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_no_more_input)) {
+    parser->pull.now = 0;
+    if (zsv_finish(parser) == zsv_status_overflow)
+      return parser->pull.stat = zsv_status_overflow;
+
+    parser->pull.stat = zsv_status_done;
+    if (parser->pull.now) {
+      parser->pull.now = 0;
+      parser->row.used = parser->pull.row_used;
+      return zsv_status_row;
+    }
+  }
+#ifdef ZSV_EXTRAS
+  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_max_rows_read)) {
+    parser->pull.now = 0;
+    parser->row.used = parser->pull.row_used;
+    parser->pull.stat = zsv_status_done;
+    return zsv_status_row;
+  }
+#endif
+  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_cancelled))
+    parser->pull.stat = zsv_cancelled_status(parser);
+  return parser->pull.stat;
+}
+
 /**
  * For pull parsing, use zsv_next_row(). Not quite as fast as push parsing, but pretty close
  * @return zsv_status_row on success
@@ -208,34 +276,9 @@ enum zsv_status zsv_next_row(zsv_parser parser) {
   }
   if (VERY_LIKELY(parser->pull.stat == zsv_status_row))
     parser->pull.stat = zsv_scan_delim_pull(parser, parser->pull.buff, parser->pull.bytes_read);
-  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_ok)) {
-    do {
-      parser->pull.stat = zsv_parse_more(parser); // should return zsv_status_row or zsv_status_no_more_input
-    } while (parser->pull.stat == zsv_status_ok);
-    if (VERY_LIKELY(parser->pull.stat == zsv_status_row))
-      return parser->pull.stat;
-  }
-
-  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_no_more_input)) {
-    parser->pull.now = 0;
-    zsv_finish(parser);
-
-    parser->pull.stat = zsv_status_done;
-    if (parser->pull.now) {
-      parser->pull.now = 0;
-      parser->row.used = parser->pull.row_used;
-      return zsv_status_row;
-    }
-  }
-#ifdef ZSV_EXTRAS
-  if (VERY_UNLIKELY(parser->pull.stat == zsv_status_max_rows_read)) {
-    parser->pull.now = 0;
-    parser->row.used = parser->pull.row_used;
-    parser->pull.stat = zsv_status_done;
+  if (VERY_LIKELY(parser->pull.stat == zsv_status_row))
     return zsv_status_row;
-  }
-#endif
-  return parser->pull.stat;
+  return zsv_next_row_more(parser);
 }
 
 // to do: rename to zsv_column_count(). rename all other zsv_hand to just zsv_
@@ -487,7 +530,8 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
       size_t new_end = scanner->buff.size - scanner->row_start;
       if (new_end >= scanner->buff.size) {
         // row_start == 0: buffer entirely full, nothing to shift; truncate in place
-        scanner->errprintf(scanner->errf, "Warning: row %zu truncated\n", scanner->data_row_count);
+        if ((stat = zsv_row_truncated(scanner)) != zsv_status_ok)
+          goto finish;
         new_end = scanner->buff.size - 1;
       } else {
         stat = scanner_pre_parse(scanner, NULL);
@@ -512,6 +556,7 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
     }
   }
 
+finish:
   if (!scanner->finished) {
     scanner->finished = 1;
     if (!scanner->abort) {
@@ -519,9 +564,9 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
         cell_dl(scanner, scanner->buff.buff + scanner->cell_start, scanner->scanned_length - scanner->cell_start);
       if (scanner->have_cell) {
         if (row_dl(scanner))
-          stat = zsv_status_cancelled;
+          stat = zsv_cancelled_status(scanner);
       }
-    } else
+    } else if (stat == zsv_status_ok) // aborted before this call
       stat = zsv_status_cancelled;
 #ifdef ZSV_EXTRAS
     if (scanner->opts.completed.callback)
@@ -578,6 +623,8 @@ const unsigned char *zsv_parse_status_desc(enum zsv_status status) {
     return (unsigned char *)"Unexpected error";
   case zsv_status_nonstandard_csv:
     return (unsigned char *)"Non-standard CSV detected by fast SIMD engine; retry with ZSV_MODE_COMPAT";
+  case zsv_status_overflow:
+    return (unsigned char *)"Row exceeds the maximum column count or row size";
 #ifdef ZSV_EXTRAS
   case zsv_status_max_rows_read:
     return (unsigned char *)"Maximum specified rows have been parsed";
@@ -628,5 +675,7 @@ enum zsv_status zsv_parse_bytes(struct zsv_scanner *scanner, const unsigned char
     if (this_chunk_size)
       stat = zsv_scan(scanner, scanner->buff.buff, this_chunk_size);
   }
+  if (VERY_UNLIKELY(stat == zsv_status_cancelled))
+    stat = zsv_cancelled_status(scanner);
   return stat;
 }
