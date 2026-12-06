@@ -48,6 +48,7 @@ Commands that parse CSV or other tabular data:
   desc     : describe each column
   sql      : run ad-hoc SQL on one or more CSV files
   pretty   : pretty print for console display
+  sheet    : interactive spreadsheet-like viewer and editor
   serialize: convert into 3-column format (id, column name, cell value)
   flatten  : flatten a table consisting of N groups of data, each with 1 or more rows in the table, into a table of N rows
   2json    : convert CSV or sqlite3 db table to json
@@ -119,6 +120,7 @@ Commands that parse CSV or other tabular data:
   desc     : describe each column
   sql      : run ad-hoc SQL on one or more CSV files
   pretty   : pretty print for console display
+  sheet    : interactive spreadsheet-like viewer and editor
   serialize: convert into 3-column format (id, column name, cell value)
   flatten  : flatten a table consisting of N groups of data, each with 1 or more rows in the table, into a table of N rows
   2json    : convert CSV or sqlite3 db table to json

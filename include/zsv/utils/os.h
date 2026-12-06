@@ -118,6 +118,13 @@ char *zsv_final_path(const char *path);
 #define ZSV_STDIN_IS_TTY() _isatty(_fileno(stdin))
 #endif
 
+/**
+ * ZSV_NO_THREADS: defined when the target cannot start threads (emscripten without -pthread)
+ */
+#if !defined(ZSV_NO_THREADS) && defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#define ZSV_NO_THREADS
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 

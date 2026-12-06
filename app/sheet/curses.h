@@ -1,7 +1,9 @@
 #ifndef ZSVSHEET_CURSES_H
 #define ZSVSHEET_CURSES_H
 
-#if defined(WIN32) || defined(_WIN32)
+#if defined(HAVE_VTCURSES)
+#include "vtcurses.h"
+#elif defined(WIN32) || defined(_WIN32)
 #ifdef HAVE_NCURSESW
 #include <ncursesw/ncurses.h>
 #elif defined(HAVE_NCURSES)

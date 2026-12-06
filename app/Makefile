@@ -138,6 +138,7 @@ ifeq ($(WIN),0)
       LDFLAGS += -s EXIT_RUNTIME=1 -s NODERAWFS=1
       LDFLAGS += -s STACK_SIZE=128KB # for 2tsv test
     else ifeq ($(NO_PLAYGROUND),0) # wasm playground
+      CFLAGS += -DZSV_HELP_SHEET # zsv help lists sheet, which the playground page runs (zsv_sheet.em.js)
       LDFLAGS += -s ENVIRONMENT=web
       LDFLAGS += -s EXPORTED_RUNTIME_METHODS="['callMain']" -s INVOKE_RUN=0 -s MAIN_MODULE=2
     else
@@ -291,6 +292,14 @@ ifneq ($(ZSV_NO_TOON),1)
   CLI_SOURCES+=2toon
 endif
 
+# ZSVSHEET_VTCURSES=1: build sheet on sheet/vtcurses.c (ANSI escapes, no terminfo) instead of a
+# curses library
+ifeq ($(ZSVSHEET_VTCURSES),1)
+  ZSVSHEET_BUILD=1
+  CFLAGS_NCURSES=-DHAVE_VTCURSES
+  LDFLAGS_NCURSES=
+endif
+
 ifeq ($(ZSVSHEET_BUILD),1)
   SOURCES+=sheet
   CLI_SOURCES+=sheet
@@ -311,6 +320,16 @@ else
 endif
 
 STANDALONE_PFX=${BUILD_DIR}/bin/zsv_
+# Under emcc, the standalone vtcurses zsv_sheet runs `zsv sheet` in the playground console (playground/index.html):
+# getch() awaits the page's keys (ASYNCIFY), each run is a fresh instance (MODULARIZE), and the
+# page sees sheet's exit (EXIT_RUNTIME)
+ifeq ($(ZSVSHEET_VTCURSES),1)
+  ifneq ($(findstring emcc,$(CC)),)
+    VTCURSES_EMCC_LDFLAGS=-sASYNCIFY -sASYNCIFY_STACK_SIZE=65536
+    ${STANDALONE_PFX}sheet${EXE}: LDFLAGS+= ${VTCURSES_EMCC_LDFLAGS} -sMODULARIZE -sEXPORT_NAME=createZsvSheet \
+      -sEXIT_RUNTIME=1 -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV
+  endif
+endif
 
 TARGETS=$(addprefix ${STANDALONE_PFX},$(addsuffix ${EXE},${SOURCES})) ${CLI}
 
@@ -322,6 +341,10 @@ VERSION= $(shell (git describe --always --dirty --tags 2>/dev/null || echo "v0.0
 CLI_OBJ_PFX=${BUILD_DIR}/objs/cli_
 CLI_APP_OBJECT=${CLI_OBJ_PFX}cli.o
 CLI=${BUILD_DIR}/bin/cli${EXE}
+# a CLI that includes sheet on vtcurses under emcc needs ASYNCIFY too (the playground's CLI does not include it)
+ifneq ($(VTCURSES_EMCC_LDFLAGS),)
+  ${CLI}: LDFLAGS+= ${VTCURSES_EMCC_LDFLAGS}
+endif
 ifneq ($(findstring emcc,$(CC)),) # emcc
   CLI_ADDITIONAL=${BUILD_DIR}/bin/cli.em.wasm
 endif
@@ -418,6 +441,8 @@ help:
 	@echo
 	@echo "If JQ_PREFIX is not defined, libjq will be built in the build dir"
 	@echo "If STATIC_BUILD is set to 1, will build with -static flag, if the compiler supports it"
+	@echo "If ZSVSHEET_VTCURSES is set to 1, sheet is built on its own ANSI terminal code instead of curses;"
+	@echo "  with CC=emcc, '${MAKE} build-sheet ZSVSHEET_VTCURSES=1 NO_PLAYGROUND=0' builds the playground's sheet"
 	@echo
 	@echo "To build and/or test individual apps, run:"
 	@echo "  ${MAKE} test"

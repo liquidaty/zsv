@@ -80,6 +80,10 @@ static const struct zsv_help_command commands[] = {
   {"desc", "describe each column"},
   {"sql", "run ad-hoc SQL on one or more CSV files"},
   {"pretty", "pretty print for console display"},
+// ZSV_HELP_SHEET: list sheet where another program provides it, e.g. the playground page
+#if defined(ZSVSHEET_BUILD) || defined(ZSV_HELP_SHEET)
+  {"sheet", "interactive spreadsheet-like viewer and editor"},
+#endif
   {"serialize", "convert into 3-column format (id, column name, cell value)"},
   {"flatten",
    "flatten a table consisting of N groups of data, each with 1 or more rows in the table, into a table of N rows"},

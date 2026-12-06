@@ -783,11 +783,39 @@ jobs:
         emconfigure ./configure --enable-pic --disable-pie
         emmake make test CONFIGFILE=config.emcc
 
+  # sheet's tmux tests on vtcurses (app/sheet/vtcurses.c), the terminal code the playground's sheet uses
+  sheet-vtcurses:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+    - name: Install apt dependencies
+      uses: awalsh128/cache-apt-pkgs-action@v2
+      with:
+        packages: tmux
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Test sheet on vtcurses
+      run: |
+        ./configure --disable-termcap
+        # test-sheet runs its tests before fetching their data file (.SECONDARY), so fetch it first
+        make -C app/test worldcitiespop_mil.csv
+        make -C app/test test-sheet ZSVSHEET_VTCURSES=1
+
+  # Runs on pull requests too, so the playground build and its `zsv sheet` test run before merge;
+  # the Pages upload and deploy jobs below run only for main and tags
   wasm-playground:
-    if: ${{ github.ref_name == 'main' || startsWith(github.ref, 'refs/tags/v') }}
     needs: [ci-wasm]
     runs-on: ubuntu-22.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 25
+    permissions:
+      contents: read # builds and tests only, including npm packages; the jobs below deploy
 
     strategy:
       fail-fast: false
@@ -796,9 +824,11 @@ jobs:
           - name: simd
             cflags: "-msse2 -msimd128"
             plgdir: playground
+            test: true
           - name: non-simd
             cflags: ""
             plgdir: playground/non-simd
+            test: false
 
     name: wasm-playground (${{ matrix.name }})
 
@@ -811,6 +841,8 @@ jobs:
 
     - name: Checkout
       uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Update version in index.html
       run: sed "s|__VERSION__|$TAG|g" -i playground/index.html
@@ -828,8 +860,23 @@ jobs:
       run: |
         emconfigure ./configure --enable-pic --disable-pie
         emmake make install NO_STDIN=1 NO_PLAYGROUND=0
+        emmake make -C app build-sheet NO_STDIN=1 NO_PLAYGROUND=0 ZSVSHEET_VTCURSES=1
         mkdir -p ${{ matrix.plgdir }}
         cp "$PREFIX"/bin/cli.em.{js,wasm} ${{ matrix.plgdir }}
+        cp build/Linux/rel/emcc/bin/zsv_sheet.em.{js,wasm} ${{ matrix.plgdir }}
+
+    - name: Set up NodeJS
+      if: ${{ matrix.test }}
+      uses: actions/setup-node@v7
+      with:
+        node-version: 22 # playwright needs 20 or later
+
+    - name: Test zsv sheet in the playground
+      if: ${{ matrix.test }}
+      run: |
+        npm install --no-save --no-audit --no-fund playwright@1.64.1
+        npx playwright install --with-deps chromium
+        node scripts/playground/sheet-test.mjs playground
 
     - name: Upload playground artifact
       uses: actions/upload-artifact@v7
