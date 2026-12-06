@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 #include <zsv.h>
 #include <zsv/utils/string.h>
 #include <zsv/utils/arg.h>
@@ -31,6 +33,36 @@
  *  for the cli to pass global opts to the standalone modules
  */
 
+/* set by each first get when an environment limit variable is invalid; zsv_args_to_opts() then fails */
+ZSVTLS static char zsv_default_opts_env_err = 0;
+
+/*
+ * Set *out from environment variable `name`: a decimal integer from `min` to `max`.
+ * Unset or empty yields `dflt`. Returns non-zero, after printing an error and setting
+ * *out to `dflt`, if the value is invalid
+ */
+static int zsv_env_limit(const char *name, unsigned min, unsigned max, unsigned dflt, unsigned *out) {
+  const char *val = getenv(name);
+  *out = dflt;
+  if (!val || !*val)
+    return 0;
+  unsigned long n = 0;
+  if (strspn(val, "0123456789") == strlen(val)) {
+    errno = 0;
+    n = strtoul(val, NULL, 10);
+    if (errno == ERANGE || n > max) {
+      fprintf(stderr, "Error: %s may not be greater than %u (got %s)\n", name, max, val);
+      return 1;
+    }
+  }
+  if (n < min) {
+    fprintf(stderr, "Error: %s may not be less than %u (got %s)\n", name, min, val);
+    return 1;
+  }
+  *out = (unsigned)n;
+  return 0;
+}
+
 /*
  * Use a single function for all default-option operations, so as to be able
  * to use thread-local storage with static initializer
@@ -47,8 +79,10 @@ static struct zsv_opts *zsv_with_default_opts(char mode) {
   case 'g': // get
     if (!zsv_default_opts_initd) {
       zsv_default_opts_initd = 1;
-      zsv_default_opts.max_row_size = ZSV_ROW_MAX_SIZE_DEFAULT;
-      zsv_default_opts.max_columns = ZSV_MAX_COLS_DEFAULT;
+      zsv_default_opts_env_err = (char)(zsv_env_limit("ZSV_MAX_ROW_SIZE", ZSV_ROW_MAX_SIZE_MIN, ZSV_ROW_MAX_SIZE_MAX,
+                                                      ZSV_ROW_MAX_SIZE_DEFAULT, &zsv_default_opts.max_row_size) |
+                                        zsv_env_limit("ZSV_MAX_COLUMN_COUNT", ZSV_MAX_COLS_MIN, UINT_MAX,
+                                                      ZSV_MAX_COLS_DEFAULT, &zsv_default_opts.max_columns));
     } else {
       zsv_default_opts.max_row_size =
         zsv_default_opts.max_row_size ? zsv_default_opts.max_row_size : ZSV_ROW_MAX_SIZE_DEFAULT;
@@ -248,14 +282,17 @@ enum zsv_arg_match zsv_arg_to_opts(int argc, const char *argv[], int *arg_i, str
           else
             opts->buffsize = n;
         } else if (arg == 'c') {
-          if (n < 8)
-            err = fprintf(stderr, "Error: max column count may not be less than 8 (got %s)\n", val);
+          if (n < ZSV_MAX_COLS_MIN)
+            err = fprintf(stderr, "Error: max column count may not be less than %u (got %s)\n", ZSV_MAX_COLS_MIN, val);
           else
             opts->max_columns = n;
         } else if (arg == 'r') {
           if (n < ZSV_ROW_MAX_SIZE_MIN)
             err =
               fprintf(stderr, "Error: max row size size may not be less than %u (got %s)\n", ZSV_ROW_MAX_SIZE_MIN, val);
+          else if ((unsigned long)n > ZSV_ROW_MAX_SIZE_MAX)
+            err =
+              fprintf(stderr, "Error: max row size may not be greater than %u (got %s)\n", ZSV_ROW_MAX_SIZE_MAX, val);
           else
             opts->max_row_size = n;
         } else if (arg == 'd') {
@@ -303,7 +340,7 @@ enum zsv_status zsv_args_to_opts(int argc, const char *argv[], int *argc_out, co
   }
 
   *argc_out = new_argc;
-  return m == zsv_arg_err ? zsv_status_error : zsv_status_ok;
+  return m == zsv_arg_err || zsv_default_opts_env_err ? zsv_status_error : zsv_status_ok;
 }
 
 const char *zsv_next_arg(int arg_i, int argc, const char *argv[], int *err) {

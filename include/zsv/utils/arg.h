@@ -15,7 +15,11 @@
 char havearg(const char *arg, const char *form1, size_t min_len1, const char *form2, size_t min_len2);
 
 /**
- * set or get default parser options
+ * set or get default parser options. On first use (and after
+ * zsv_clear_default_opts()), max_columns and max_row_size come from the
+ * environment variables ZSV_MAX_COLUMN_COUNT and ZSV_MAX_ROW_SIZE if set; an
+ * invalid value prints an error, leaves the built-in default, and makes
+ * zsv_args_to_opts() fail
  */
 void zsv_set_default_opts(struct zsv_opts);
 
@@ -52,7 +56,8 @@ void zsv_set_default_completed_callback(zsv_completed_callback cb, void *ctx);
  * the command's own options included, since only the command knows which args
  * those are; a command that takes arbitrary option values calls
  * zsv_arg_to_opts() from its own parser instead.
- * Initializes opts_out with `zsv_get_default_opts()`, then with
+ * Initializes opts_out with `zsv_get_default_opts()` (returning zsv_status_error
+ * if its environment limits are invalid), then with
  * the below common options if present:
  *     -B,--buff-size <N>
  *     -c,--max-column-count <N>

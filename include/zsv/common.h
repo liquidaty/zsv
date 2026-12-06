@@ -29,6 +29,12 @@ enum zsv_status {
    * unquoted cell) the fast SIMD engine hands the rest of the input to
    * ZSV_MODE_COMPAT. Kept so existing code that names it still compiles. */
   zsv_status_nonstandard_csv,
+  /* `overflow_error` is set and a row exceeded `max_columns` or the parse
+   * buffer. Returned by zsv_parse_more() / zsv_parse_bytes() / zsv_next_row() when found
+   * mid-parse (zsv_finish() then returns zsv_status_cancelled), or by
+   * zsv_finish() when found in the final row. After this status, call only
+   * zsv_finish() and zsv_delete() */
+  zsv_status_overflow,
   zsv_status_done = 100
 #ifdef ZSV_EXTRAS
     ,
@@ -146,7 +152,8 @@ struct zsv_opts {
    * XXXXX,YYYYY and there is only enough memory to hold XXXX
    * then `row_handler()` will be called after parsing `XXXX,` and
    * `overflow_row_handler()` called twice, after parsing `X,YY` and `YYY`,
-   * before the subsequent row is parsed
+   * before the subsequent row is parsed. Not called when `overflow_error`
+   * is set: parsing stops at such a row instead
    *
    * Note: we considered adding a callback that would be called before the initial
    * `row_handler()` call, in the event that a subsequent `overflow_row_handler()`
@@ -199,7 +206,8 @@ struct zsv_opts {
   /**
    * Maximum number of columns to parse. defaults to 1024
    *
-   * cli option: -c,--max-column-count
+   * cli option: -c,--max-column-count; zsv_get_default_opts() takes it from
+   * environment variable ZSV_MAX_COLUMN_COUNT if set
    */
   unsigned max_columns;
 
@@ -207,7 +215,8 @@ struct zsv_opts {
    * maximum row size can be used as an alternative way to specify the
    * internal buffer size, which will be at least as large as max_row_size * 2
    *
-   * cli option: -r,--max-row-size
+   * cli option: -r,--max-row-size; zsv_get_default_opts() takes it from
+   * environment variable ZSV_MAX_ROW_SIZE if set
    */
   unsigned max_row_size;
 
@@ -249,6 +258,25 @@ struct zsv_opts {
    * cli option: -v,--verbose
    */
   char verbose;
+
+  /**
+   * overflow_error: if non-zero, a row with more cells than `max_columns`, or
+   * too long for the parse buffer, stops parsing with `zsv_status_overflow`
+   * and an error message, instead of a warning and a truncated row. The
+   * failing row is not passed to `row_handler`, though `cell_handler` has
+   * already seen its cells; `overflow_row_handler` is not called. Rows
+   * discarded by `rows_to_ignore`, including any truncated part, only warn.
+   * Column overflow is not detected in fixed-width mode, nor in rows scanned
+   * with zsv_set_skip_cells(). Row numbers in the message are the data row
+   * count (0 is the header when no rows were skipped).
+   * Placed in the alignment padding after `verbose`, so the struct size and
+   * every other field offset are unchanged. A consumer built against the prior
+   * header leaves this byte unset unless it zeroes the whole struct (memset,
+   * calloc, or zsv_get_default_opts()); rebuild such consumers
+   *
+   * cli option: echo --overflow-error, or environment variable ZSV_OVERFLOW_ERROR=1
+   */
+  char overflow_error;
 
   /**
    * if the actual data does not have a header row with column names, the caller

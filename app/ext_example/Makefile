@@ -8,6 +8,9 @@ THIS_MAKEFILE:=$(lastword $(MAKEFILE_LIST))
 .SUFFIXES:
 .SUFFIXES: .o .c .a
 
+# Tests assume the built-in column and row size limits
+unexport ZSV_MAX_COLUMN_COUNT ZSV_MAX_ROW_SIZE
+
 CONFIGFILE ?= config.mk
 $(info Using config file ${CONFIGFILE})
 include ${CONFIGFILE}
@@ -42,6 +45,13 @@ ifeq ($(ZSV_NO_TOON),1)
   TOON_HELP_FILTER=grep -v '^  2toon '
 else
   TOON_HELP_FILTER=cat
+endif
+# likewise the sheet command's line, which exists only when sheet is built (on curses, or on
+# vtcurses with ZSVSHEET_VTCURSES=1)
+ifneq ($(filter 1,$(ZSVSHEET_BUILD) $(ZSVSHEET_VTCURSES)),)
+  SHEET_HELP_FILTER=cat
+else
+  SHEET_HELP_FILTER=grep -v '^  sheet '
 endif
 
 ifeq ($(WIN),1)
@@ -160,6 +170,11 @@ ifeq ($(ZSVSHEET_BUILD),1)
   TESTS+=test-sheet-extension-1 test-sheet-extension-2
 endif
 
+# WSL passes a Windows executable only the variables WSLENV names
+ifneq ($(WIN),1)
+  TESTS+=test-extension-env-limits
+endif
+
 test: ${TESTS}
 
 test-extension-1: test-%: ${CLI} ${TARGET}
@@ -172,6 +187,14 @@ test-extension-2: test-%: ${CLI} ${TARGET}
 	@${RUN_CLI} my-echo -t < ${TEST_DATA_DIR}/hi.txt > ${TMP_DIR}/$@.out
 	@${CMP} ${TMP_DIR}/$@.out test/expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 
+# an invalid limit variable fails an extension command before it reads input
+test-extension-env-limits: ${CLI} ${TARGET}
+	@${TEST_INIT}
+	@# .POSIX runs recipes under sh -e, so capture the expected failure rather than end the recipe
+	@rc=0; ZSV_MAX_COLUMN_COUNT=7 ${RUN_CLI} my-echo < ${TEST_DATA_DIR}/quoted.csv > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err || rc=$$?; \
+	  [ $$rc -eq 5 ] && [ ! -s ${TMP_DIR}/$@.out ] && \
+	  grep -q 'ZSV_MAX_COLUMN_COUNT may not be less than 8 (got 7)' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+
 test-extension-3: test-%: ${CLI} ${TARGET}
 	@${TEST_INIT}
 	@rm -f ${TMP_DIR}/$@.out ${TMP_DIR}/$@.err
@@ -183,9 +206,9 @@ test-extension-3: test-%: ${CLI} ${TARGET}
 	@${RUN_CLI} register my >>${TMP_DIR}/$@.out 2>>${TMP_DIR}/$@.err || true
 	@${RUN_CLI} help >>${TMP_DIR}/$@.out 2>>${TMP_DIR}/$@.err || true
 	@grep -v [.]${SO} ${TMP_DIR}/$@.err >${TMP_DIR}/$@.err.filtered && mv ${TMP_DIR}/$@.err.filtered ${TMP_DIR}/$@.err
-	@# 2toon's help line is present only in TOON-enabled builds; TOON_HELP_FILTER
-	@# strips it from the expected when --disable-toon (actual is compared as-is)
-	@${TOON_HELP_FILTER} test/expected/$@.out${EXT} >${TMP_DIR}/$@.out.expected
+	@# the 2toon and sheet help lines are present only in builds with them; the filters
+	@# strip them from the expected otherwise (actual is compared as-is)
+	@${TOON_HELP_FILTER} test/expected/$@.out${EXT} | ${SHEET_HELP_FILTER} >${TMP_DIR}/$@.out.expected
 	@${CMP} ${TMP_DIR}/$@.out 2>&1 ${TMP_DIR}/$@.out.expected && ${TEST_PASS} || ${TEST_FAIL}
 	@${CMP} ${TMP_DIR}/$@.err 2>&1 test/expected/$@.err${EXT} && ${TEST_PASS} || ${TEST_FAIL}
 

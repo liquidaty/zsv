@@ -28,8 +28,10 @@ static const char *common_options[] = {
 #ifdef ZSV_EXTRAS
   "  -L,--limit-rows <n>      : limit processing to the given number of rows (including any header row(s))",
 #endif
-  "  -c,--max-column-count <n>: set the maximum number of columns parsed per row. defaults to 1024",
-  "  -r,--max-row-size <n>    : set the minimum supported maximum row size. defaults to 64k",
+  "  -c,--max-column-count <n>: set the maximum number of columns parsed per row. defaults to",
+  "                             $ZSV_MAX_COLUMN_COUNT if set, else 1024",
+  "  -r,--max-row-size <n>    : set the minimum supported maximum row size. defaults to",
+  "                             $ZSV_MAX_ROW_SIZE if set, else 64k",
   "  -B,--buff-size <n>       : set internal buffer size. defaults to 256k",
   "  -t,--tab-delim           : set column delimiter to tab",
   "  -O,--other-delim <char>  : set column delimiter to specified character",
@@ -80,6 +82,10 @@ static const struct zsv_help_command commands[] = {
   {"desc", "describe each column"},
   {"sql", "run ad-hoc SQL on one or more CSV files"},
   {"pretty", "pretty print for console display"},
+// ZSV_HELP_SHEET: list sheet where another program provides it, e.g. the playground page
+#if defined(ZSVSHEET_BUILD) || defined(ZSV_HELP_SHEET)
+  {"sheet", "interactive spreadsheet-like viewer and editor"},
+#endif
   {"serialize", "convert into 3-column format (id, column name, cell value)"},
   {"flatten",
    "flatten a table consisting of N groups of data, each with 1 or more rows in the table, into a table of N rows"},

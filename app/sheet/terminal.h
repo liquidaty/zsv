@@ -50,7 +50,12 @@ static inline void zsvsheet_mvaddnstr_utf8(int row, int col, const char *text, s
 // <ctrl>\ still quits at once (restoring the terminal first, as curses does for other signals
 // that end the program). Call after curses' own terminal settings (cbreak/halfdelay). Returns
 // 0, or -1 if the terminal could not be set
-#if defined(WIN32) || defined(_WIN32)
+#if defined(VTCURSES_NO_TTY)
+
+static inline int zsvsheet_keys_reach_app(void) {
+  return 0; // no terminal driver stands between the keys and the app
+}
+#elif defined(WIN32) || defined(_WIN32)
 
 static inline int zsvsheet_keys_reach_app(void) {
   HANDLE in = GetStdHandle(STD_INPUT_HANDLE);

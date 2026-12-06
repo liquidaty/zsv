@@ -66,4 +66,33 @@
 #endif
 #endif
 
+/* Keep a rarely-run function out of line and out of the hot code layout. */
+#ifndef ZSV_NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define ZSV_NOINLINE __declspec(noinline)
+#else
+#define ZSV_NOINLINE
+#endif
+#endif
+
+#ifndef ZSV_COLD
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_COLD __attribute__((cold))
+#else
+#define ZSV_COLD
+#endif
+#endif
+
+/* Check a printf-style call's arguments against its format: fmt_idx is the format's 1-based
+ * parameter position, arg_idx that of the first variadic argument */
+#ifndef ZSV_PRINTF_FORMAT
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_PRINTF_FORMAT(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#define ZSV_PRINTF_FORMAT(fmt_idx, arg_idx)
+#endif
+#endif
+
 #endif /* ZSV_UTILS_COMPILER */
