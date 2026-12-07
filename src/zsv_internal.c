@@ -125,9 +125,12 @@ struct zsv_scanner {
   unsigned char skip_cells : 1; // fast engine: skip cell storage, just count rows
   // set while the fast engine's skip-cells loop runs; zsv_scan() clears it when the scan returns
   unsigned char skip_scanning : 1;
-  // set, with abort, by zsv_skip_cells_off() while skip_scanning: the loop's abort check then has
-  // zsv_scan() parse on from the next row (fast_skip_stop()). Valid only while skip_scanning
-  unsigned char skip_handoff : 1;
+  // set while the fast engine's cell loop runs with no per-cell work (no cell_handler, column filter or
+  // UTF-8 check); zsv_scan() clears it when the scan returns
+  unsigned char plain_scanning : 1;
+  // set, with abort, by zsv_fast_handoff(): the loop's abort check then has zsv_scan() parse on from
+  // the next row (fast_stop()). Valid only while skip_scanning or plain_scanning
+  unsigned char handoff : 1;
   // set when opts.overflow_error aborted the parse; see zsv_cancelled_status()
   unsigned char overflow_failed : 1;
 
@@ -222,6 +225,7 @@ static int collate_header_append(struct zsv_scanner *scanner, struct collate_hea
       (*chp)->lengths = calloc(scanner->row.allocated, sizeof(*(*chp)->lengths));
     if (!(*chp) || !(*chp)->lengths) {
       free(*chp);
+      *chp = NULL;
       scanner->errprintf(scanner->errf, "Out of memory!\n");
       return -1;
     }
@@ -603,14 +607,14 @@ static enum zsv_status zsv_scan(struct zsv_scanner *scanner, unsigned char *buff
     if (VERY_UNLIKELY(scanner->buffer_exceeded || (scanner->quoted & ~ZSV_PARSER_QUOTE_UNCLOSED)))
       return zsv_scan_delim(scanner, buff, bytes_read);
     enum zsv_status stat;
-    // ok with skip_handoff set: a row handler turned skip_cells off (fast_skip_stop()). Parse the
-    // rest of the buffer, from partial_row_length, with cells
-    while (VERY_UNLIKELY((stat = zsv_scan_delim_fast(scanner, buff, bytes_read)) == zsv_status_ok &&
-                         scanner->skip_handoff)) {
-      scanner->skip_scanning = scanner->skip_handoff = 0;
+    // cancelled with handoff set: a row handler changed what the loop must do (fast_stop()). Parse the
+    // rest of the buffer, from partial_row_length, with the current settings
+    while (VERY_UNLIKELY((stat = zsv_scan_delim_fast(scanner, buff, bytes_read)) == zsv_status_cancelled &&
+                         scanner->handoff)) {
+      scanner->skip_scanning = scanner->plain_scanning = scanner->handoff = 0;
       bytes_read = scanner->buffer_end - scanner->partial_row_length;
     }
-    scanner->skip_scanning = scanner->skip_handoff = 0;
+    scanner->skip_scanning = scanner->plain_scanning = scanner->handoff = 0;
     return stat;
   default:
     return zsv_scan_delim(scanner, buff, bytes_read);
@@ -649,15 +653,24 @@ static void apply_callbacks(struct zsv_scanner *scanner) {
 static void set_callbacks(struct zsv_scanner *scanner, char enter_data);
 
 /*
+ * From a row handler that the fast engine's loop called: stop the loop after this row, and have zsv_scan()
+ * parse the rest of the buffer, from the next row, with the current settings
+ */
+static void zsv_fast_handoff(struct zsv_scanner *scanner) {
+  if (!scanner->abort) {
+    scanner->abort = 1;
+    scanner->handoff = 1;
+  }
+}
+
+/*
  * Turn skip_cells off. From a row handler called by the skip-cells loop, the loop parses the
  * rest of the buffer with cells from the next row; at any other time it takes effect at once
  */
 static void zsv_skip_cells_off(struct zsv_scanner *scanner) {
   scanner->skip_cells = 0;
-  if (scanner->skip_scanning && !scanner->abort) {
-    scanner->abort = 1;
-    scanner->skip_handoff = 1;
-  }
+  if (scanner->skip_scanning)
+    zsv_fast_handoff(scanner);
 }
 
 /*
@@ -718,10 +731,12 @@ static void collate_header_row(void *ctx) {
     // finished with header; combine all rows into a single row
     set_callbacks(scanner, 1);
     if (scanner->collate_header) {
+      static unsigned char empty[1]; // the cells of a header with no values (collate_header->buff.buff is NULL)
+      unsigned char *values = scanner->collate_header->buff.buff ? scanner->collate_header->buff.buff : empty;
       size_t offset = 0;
       for (size_t i = 0; i < scanner->collate_header->column_count; i++) {
         size_t len_plus1 = scanner->collate_header->lengths[i];
-        scanner->row.cells[i].str = scanner->collate_header->buff.buff + offset;
+        scanner->row.cells[i].str = values + offset;
         if (len_plus1) {
           scanner->row.cells[i].len = len_plus1 - 1;
           scanner->row.cells[i].quoted = 1;
@@ -768,6 +783,8 @@ static void set_callbacks(struct zsv_scanner *scanner, char enter_data) {
     scanner->opts.row_handler = scanner->opts_orig.row_handler;
     scanner->opts.cell_handler = scanner->opts_orig.cell_handler;
     scanner->opts.ctx = scanner->opts_orig.ctx;
+    if (scanner->plain_scanning && scanner->opts.cell_handler) // the running loop calls no cell handler
+      zsv_fast_handoff(scanner);
   }
 }
 

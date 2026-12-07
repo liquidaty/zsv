@@ -24,6 +24,11 @@
  *             also after the last row of input with no final newline; at the max_rows limit, done
  *   push-abort: after zsv_abort() or max_rows, no parse function reads input or calls a handler for a
  *             later row; they return zsv_status_cancelled (overflow after an overflow_error abort)
+ *   header-cells: the fast engine calls cell_handler for every cell the compat engine does when a header
+ *             phase ends mid-buffer
+ *   header-cells-stop: an abort or progress cancel at that header row still ends the parse, and the row
+ *             keeps its cells
+ *   collate-empty: header_span over rows of empty cells gives a header of empty cells
  */
 
 #include <limits.h> // UINT_MAX
@@ -1485,6 +1490,255 @@ static int test_push_abort(void) {
   return 0;
 }
 
+/* ---- cell_handler after a header phase ---- */
+
+static struct {
+  zsv_parser p;
+  char log[1 << 16];
+  size_t len;
+  int full;
+} hcells;
+
+static void hcells_put(const unsigned char *s, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if (s[i] != '"') { // the log drops quotes: compat unquotes cells and the fast engine keeps them raw
+      if (hcells.len + 1 >= sizeof(hcells.log)) {
+        hcells.full = 1;
+        return;
+      }
+      hcells.log[hcells.len++] = (char)s[i];
+    }
+}
+
+static void hcells_cell(void *ctx, unsigned char *s, size_t n) {
+  (void)ctx;
+  hcells_put((const unsigned char *)"[", 1);
+  hcells_put(s, n);
+  hcells_put((const unsigned char *)"]", 1);
+}
+
+static void hcells_row(void *ctx) {
+  (void)ctx;
+  char n[32]; // "#<stored cell count>\n"
+  hcells_put((const unsigned char *)n, (size_t)snprintf(n, sizeof(n), "#%zu\n", zsv_cell_count(hcells.p)));
+}
+
+// warnings (a cut row's number) go to the log
+static int hcells_errprintf(void *ctx, const char *format, ...) {
+  (void)ctx;
+  char msg[256];
+  va_list ap;
+  va_start(ap, format);
+  int n = vsnprintf(msg, sizeof(msg), format, ap);
+  va_end(ap);
+  if (n > 0)
+    hcells_put((const unsigned char *)msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
+  return n;
+}
+
+// a row of len bytes, cells of 10, cut at the buffer size
+static size_t hcells_long_row(char *buff, size_t size, size_t len, const char *eol) {
+  if (len + 3 > size)
+    return 0;
+  for (size_t i = 0; i < len; i++)
+    buff[i] = i % 11 == 10 ? ',' : 'z';
+  return len + (size_t)snprintf(buff + len, size - len, "%s", eol);
+}
+
+// header-phase rows (prefix), the header, then rows; quoted cells every 7th row. cut_shape: 1, the 6th row is
+// cut at the buffer size; 2, the header is cut
+static size_t hcells_input(char *buff, size_t size, const char *prefix, size_t pad, const char *eol, int cut_shape) {
+  size_t n = (size_t)snprintf(buff, size, "%s%.*s", prefix, (int)pad,
+                              "0123456789012345678901234567890123456789012345678901234567890123456789");
+  if (cut_shape == 2)
+    n += hcells_long_row(buff + n, size - n, BUFF_SIZE + 100, eol);
+  else
+    n += (size_t)snprintf(buff + n, size - n, "h1,h2,h3%s", eol);
+  for (size_t r = 0; r < 300 && n < size; r++) {
+    if (r == 5 && cut_shape == 1)
+      n += hcells_long_row(buff + n, size - n, BUFF_SIZE + 100, eol);
+    else if (r % 7 == 3)
+      n += (size_t)snprintf(buff + n, size - n, "r%zu,\"q,%zu\",%.*s%s", r, r, (int)(r % 23), "abcdefghijklmnopqrstuvw",
+                            eol);
+    else
+      n +=
+        (size_t)snprintf(buff + n, size - n, "r%zu,%.*s,x%s", r, (int)(r % 31), "abcdefghijklmnopqrstuvwxyz01234", eol);
+  }
+  return n < size ? n : size;
+}
+
+// The fast engine calls cell_handler for every cell the compat engine calls it for, when a header phase
+// (empty header rows, rows_to_ignore, header_span) ends mid-buffer: at any offset in a 64-byte block or
+// the scalar tail, LF and CRLF, through zsv_parse_more() and zsv_parse_bytes(); with a cut row after it, or a cut
+// header
+static int test_header_cells(void) {
+#ifdef ZSV_FAST_PARSER_AVAILABLE
+  static const struct {
+    const char *prefix;
+    char keep;
+    unsigned ignore, span;
+  } phases[] = {
+    {"", 1, 0, 0},           // no header phase
+    {"\n,\n", 0, 0, 0},      // empty header rows
+    {"j1\nj2\n", 1, 2, 0},   // rows_to_ignore
+    {"j1\n\n", 0, 1, 0},     // rows_to_ignore, then an empty header row
+    {"j\"1\nj2\n", 1, 2, 0}, // a stray quote: compat parses from it, header end included
+    {"g1,g2,g3\n", 1, 0, 2}, // header_span
+  };
+  static char input[20480];
+  static char first[sizeof(hcells.log)];
+  for (size_t ph = 0; ph < sizeof(phases) / sizeof(phases[0]); ph++)
+    for (size_t pad = 0; pad < 70; pad += 3)
+      for (int crlf = 0; crlf < 2; crlf++)
+        for (int cut_shape = 0; cut_shape < 3; cut_shape++)
+          for (int utf8 = 0; utf8 < 2; utf8++) // UTF-8 replacement: the loop does per-cell work from the start
+            for (enum parse_mode mode = PARSE_MORE; mode <= PARSE_BYTES; mode++) {
+              size_t len = hcells_input(input, sizeof(input), phases[ph].prefix, pad, crlf ? "\r\n" : "\n", cut_shape);
+              size_t first_len = 0;
+              for (size_t e = 0; e < sizeof(parse_engines); e++) {
+                struct mem_input in = {(const unsigned char *)input, len, 0};
+                struct zsv_opts opts;
+                memset(&opts, 0, sizeof(opts));
+                opts.scan_engine = parse_engines[e];
+                opts.buffsize = BUFF_SIZE;
+                opts.max_row_size = BUFF_SIZE / 2;
+                opts.keep_empty_header_rows = phases[ph].keep;
+                opts.malformed_utf8_replace = utf8 ? '?' : 0;
+                opts.rows_to_ignore = phases[ph].ignore;
+                opts.header_span = phases[ph].span;
+                opts.read = mem_read;
+                opts.stream = &in;
+                opts.cell_handler = hcells_cell;
+                opts.row_handler = hcells_row;
+                opts.errprintf = hcells_errprintf;
+                hcells.len = 0;
+                hcells.full = 0;
+                zsv_parser p = hcells.p = zsv_new(&opts);
+                if (!p)
+                  return fail("header-cells: zsv_new");
+                enum zsv_status stat = parse_all(p, mode, &in, NULL);
+                zsv_delete(p);
+                if (stat != zsv_status_ok || hcells.full)
+                  return fail("header-cells: parse failed");
+                hcells.log[hcells.len] = '\0';
+                if (cut_shape && !strstr(hcells.log, "truncated"))
+                  return fail("header-cells: no row was cut");
+                if (e == 0) {
+                  memcpy(first, hcells.log, hcells.len);
+                  first_len = hcells.len;
+                } else if (hcells.len != first_len || memcmp(first, hcells.log, first_len)) {
+                  size_t at = 0;
+                  while (at < first_len && at < hcells.len && first[at] == hcells.log[at])
+                    at++;
+                  fprintf(
+                    stderr,
+                    "  phase %zu, pad %zu, crlf %d, cut_shape %d, utf8 %d, mode %d: engine %u differs at byte %zu\n",
+                    ph, pad, crlf, cut_shape, utf8, (int)mode, parse_engines[e], at);
+                  return fail("header-cells: cell_handler calls differ from the compat engine");
+                }
+              }
+            }
+#endif
+  return 0;
+}
+
+static struct {
+  zsv_parser p;
+  size_t cells, rows;
+  size_t abort_row; // the row handler aborts at this row; 0: never
+} hstop;
+
+static void hstop_cell(void *ctx, unsigned char *s, size_t n) {
+  (void)ctx, (void)s, (void)n;
+  hstop.cells++;
+}
+
+static void hstop_row(void *ctx) {
+  (void)ctx;
+  if (++hstop.rows == hstop.abort_row)
+    zsv_abort(hstop.p);
+}
+
+#ifdef ZSV_EXTRAS
+static int hstop_progress(void *ctx, size_t cumulative_row_count) {
+  (void)ctx;
+  return cumulative_row_count == 3; // the header, after two empty rows
+}
+#endif
+
+// A zsv_abort() from the row handler for the header that ends a header phase, or a progress callback that
+// cancels at it, ends the parse there: the handoff that the header's cell_handler needs does not undo it
+static int test_header_cells_stop(void) {
+  static char input[20480];
+  size_t len = hcells_input(input, sizeof(input), "\n,\n", 0, "\n", 0);
+  for (size_t e = 0; e < sizeof(parse_engines); e++)
+    for (int by_progress = 0; by_progress < 2; by_progress++) {
+      struct mem_input in = {(const unsigned char *)input, len, 0};
+      struct zsv_opts opts;
+      memset(&opts, 0, sizeof(opts));
+      opts.scan_engine = parse_engines[e];
+      opts.buffsize = BUFF_SIZE;
+      opts.max_row_size = BUFF_SIZE / 2;
+      opts.errprintf = quiet_errprintf;
+      opts.read = mem_read;
+      opts.stream = &in;
+      opts.cell_handler = hstop_cell;
+      opts.row_handler = hstop_row;
+      memset(&hstop, 0, sizeof(hstop));
+      if (by_progress) {
+#ifdef ZSV_EXTRAS
+        opts.progress.rows_interval = 1;
+        opts.progress.callback = hstop_progress;
+#else
+        continue;
+#endif
+      } else
+        hstop.abort_row = 1;
+      if (!(hstop.p = zsv_new(&opts)))
+        return fail("header-cells-stop: zsv_new");
+      enum zsv_status stat = parse_all(hstop.p, PARSE_MORE, &in, NULL);
+      size_t kept = zsv_cell_count(hstop.p); // the aborted row keeps its cells, as in compat
+      zsv_delete(hstop.p);
+      if (stat != zsv_status_cancelled || hstop.rows != 1 || hstop.cells != 3 || kept != 3) {
+        fprintf(stderr, "  engine %u, by_progress %d: status %d, %zu rows, %zu cells, %zu kept\n", parse_engines[e],
+                by_progress, stat, hstop.rows, hstop.cells, kept);
+        return fail("header-cells-stop: the parse went on after the header, or the row lost its cells");
+      }
+    }
+  return 0;
+}
+
+// header_span over rows whose cells are all empty: the merged header has empty cells (UBSan: no null
+// pointer arithmetic), then the data rows follow
+static int test_collate_empty(void) {
+  static const char input[] = ",\n,\na,b\n";
+  for (size_t e = 0; e < sizeof(parse_engines); e++) {
+    struct mem_input in = {(const unsigned char *)input, sizeof(input) - 1, 0};
+    struct zsv_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.scan_engine = parse_engines[e];
+    opts.keep_empty_header_rows = 1;
+    opts.header_span = 2;
+    opts.read = mem_read;
+    opts.stream = &in;
+    opts.cell_handler = hcells_cell;
+    opts.row_handler = hcells_row;
+    hcells.len = 0;
+    hcells.full = 0;
+    zsv_parser p = hcells.p = zsv_new(&opts);
+    if (!p)
+      return fail("collate-empty: zsv_new");
+    enum zsv_status stat = parse_all(p, PARSE_MORE, &in, NULL);
+    zsv_delete(p);
+    hcells.log[hcells.len] = '\0';
+    if (stat != zsv_status_ok || strcmp(hcells.log, "[][]#2\n[a][b]#2\n")) {
+      fprintf(stderr, "  engine %u: status %d, log:\n%s", parse_engines[e], stat, hcells.log);
+      return fail("collate-empty: wrong rows");
+    }
+  }
+  return 0;
+}
+
 /* ---- caller-supplied buffer ---- */
 
 static int test_caller_buff(void) {
@@ -1580,6 +1834,9 @@ int main(int argc, char *argv[]) {
     {"cut-pull", test_cut_pull},
     {"pull-abort", test_pull_abort},
     {"push-abort", test_push_abort},
+    {"header-cells", test_header_cells},
+    {"header-cells-stop", test_header_cells_stop},
+    {"collate-empty", test_collate_empty},
   };
   int failed = 0, ran = 0;
   for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

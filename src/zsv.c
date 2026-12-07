@@ -246,7 +246,7 @@ ZSV_EXPORT
 void zsv_abort(zsv_parser parser) {
   char limit_reached = parser->abort; // with pull.stat done: max_rows ended the parse (push: max_rows_read)
   parser->abort = 1;
-  parser->skip_handoff = 0; // a skip-off in the same row handler must not undo this
+  parser->handoff = 0; // a handoff from the same row handler must not undo this
   // zsv_next_row() returns no further row after an abort. Between rows, before the first row or after the
   // last row of input, pull.stat carries the abort to the per-row path, which tests no abort flag. A scan in
   // progress sets pull.stat when it returns; zsv_next_row_more() handles an abort while pull.stat is ok
