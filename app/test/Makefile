@@ -144,6 +144,11 @@ TESTS+=test-env-limits
 # into the select/sql aggregates on native builds only. Left empty under emcc.
 STDIN_FILENAME_SELECT_TESTS=test-stdin-filename-%
 STDIN_FILENAME_SQL_TESTS=test-stdin-filename-sql
+# a stdin read error (stdin redirected from a directory); same native-only wiring, and
+# POSIX-only: a Windows program reading a directory handle behaves differently
+ifneq ($(WIN),1)
+STDIN_ERROR_SQL_TESTS=test-sql-err-stdin
+endif
 # --sample-size pipes input via stdin and uses a FIFO; same native-only wiring
 TESTS+=test-sample-select
 endif
@@ -186,11 +191,9 @@ ifneq ($(CROSS_COMPILING),1)
     TESTS+=test-vuln-fast-nonstandard-oob
     TESTS+=test-vuln-parser-state
   endif
-  # SQL-command security regressions. The 2db/crossjoin cases exec the
-  # standalone binaries directly (like the redline/2db-csv orchestration); the
-  # authorizer unit test is a host-compiled pure-C policy check. All are
-  # native-only: under emcc the test binaries are wasm artifacts that must run
-  # via node, which this simple direct-exec wiring does not set up.
+  # SQL-command security regressions, native-only: the 2db case reads its result
+  # with the host sqlite3 CLI, the authorizer unit test is a host-compiled pure-C
+  # policy check, and the crossjoin case is registered with them.
   ifneq ($(CCBN),emcc)
     TESTS+=test-vuln-2db-injection
     TESTS+=test-vuln-sql-crossjoin
@@ -209,16 +212,20 @@ TEST_INIT=mkdir -p ${TMP_DIR} && printf "${COLOR_PINK}$@: ${COLOR_NONE}\n"
 TEST_SKIP=printf "${COLOR_BLUE}$@: ${COLOR_YELLOW}Skipped${COLOR_NONE}\n"
 TEST_PASS=printf "${COLOR_BLUE}$@: ${COLOR_GREEN}Passed${COLOR_NONE}\n"
 TEST_FAIL=(printf "${COLOR_BLUE}$@: ${COLOR_RED}Failed!${COLOR_NONE}\n" && exit 1)
+# a graceful failure: the nonzero exit status in shell variable rc is not a death by signal
+EXIT_GRACEFUL_FAIL=[ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ]
 
 ARGS-sql='select [Loan Number] from data'
 
 LEAKS=
 ifneq ($(LEAKS),)
-  PREFIX=leaks 2>/dev/null --atExit --
+  PREFIX=${THIS_MAKEFILE_DIR}/leaks-run.sh
   REDIRECT=>${TMP_DIR}/leaks.txt; grep leak ${TMP_DIR}/leaks.txt | grep bytes \# # stop processing at this step
   REDIRECT1=>${TMP_DIR}/leaks.txt; grep leak ${TMP_DIR}/leaks.txt | grep bytes ) \# # stop processing at this step
   REDIRECT2=>${TMP_DIR}/leaks.txt; grep leak ${TMP_DIR}/leaks.txt | grep bytes ) \# # stop processing at this step
-  export CMP=\# # don't run this step
+  # skip the comparison and succeed: the output of a command run under PREFIX holds the leaks
+  # report. A no-op command (rather than "#") keeps a recipe valid wherever ${CMP} appears
+  export CMP=true
 else
   PREFIX=
   REDIRECT=>
@@ -232,9 +239,14 @@ else
   export CMP
 endif
 
-# prefix for invocations whose (nonzero) exit code is asserted: under LEAKS=1,
-# leaks(1) owns the exit code, so run them without the leaks wrapper -- but
-# still under any required runner PREFIX (e.g. node for emcc, assigned below)
+# compares output that holds no leaks report (it ran without the leaks wrapper, or is a
+# screen capture), so the comparison runs even under LEAKS=1
+PLAIN_CMP=$(if ${LEAKS},cmp,${CMP})
+
+# prefix for an invocation that cannot run under leaks(1) when LEAKS=1: its exit code or
+# parsed output is asserted (leaks replaces the exit code and adds its report to the output),
+# or its PATH cannot find leaks (a sheet test that hides every clipboard tool). It still runs
+# under any required runner PREFIX (e.g. node for emcc, below).
 ifneq ($(LEAKS),)
   RC_PREFIX=
 else
@@ -254,7 +266,7 @@ endif
 
 BIG_FILE ?= none
 EXPECT_TIMEOUT ?= 5
-EXPECT=TMUX_SOCKET=$@ ../../scripts/test-expect.sh
+EXPECT=TMUX_SOCKET=$@ CMP="${PLAIN_CMP}" ../../scripts/test-expect.sh
 export EXPECTED_PATH=expected
 
 MAKE_BIN=$(notdir ${MAKE})
@@ -312,7 +324,8 @@ test-prop:
 ifneq ($(ZSV_NO_PARALLEL),1)
 test-parallel: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_count${EXE} worldcitiespop_mil.csv
 	@${TEST_INIT}
-	@CMP="${CMP}" \
+	@# these tests do not run under ${PREFIX}
+	@CMP="${PLAIN_CMP}" \
 	SELECT_EXE=${BUILD_DIR}/bin/zsv_select${EXE} \
 	COUNT_EXE=${BUILD_DIR}/bin/zsv_count${EXE} \
 	${MAKE} -C parallel test
@@ -472,10 +485,12 @@ test-vuln-2db-injection: ${BUILD_DIR}/bin/zsv_2db${EXE}
 	@rm -f ${TMP_DIR}/$@.db
 	@printf '%s\n' '[{"columns":[{"name":"id"}],"indexes":{"ix1":{"on":"id); CREATE TABLE injected(x); --"}}},[["1"]]]' > ${TMP_DIR}/$@.json
 	@# the injection must be refused (non-zero exit)
-	@(! ${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --overwrite --from-json --table mytable ${TMP_DIR}/$@.json >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(! ${RC_PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --overwrite --from-json --table mytable ${TMP_DIR}/$@.json >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --overwrite --from-json --table mytable ${TMP_DIR}/$@.json 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 	@# and the injected statement must not have executed (no "injected" table)
 	@sqlite3 ${TMP_DIR}/$@.db "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='injected'" 2>/dev/null > ${TMP_DIR}/$@.chk || printf '0\n' > ${TMP_DIR}/$@.chk
-	@printf '0\n' | ${CMP} - ${TMP_DIR}/$@.chk && ${TEST_PASS} || ${TEST_FAIL}
+	@printf '0\n' > ${TMP_DIR}/$@.chk.expected
+	@${CMP} ${TMP_DIR}/$@.chk.expected ${TMP_DIR}/$@.chk && ${TEST_PASS} || ${TEST_FAIL}
 
 # Security regression: concurrent cursors over one CSV vtab (self join /
 # correlated subquery) must keep independent scan state (GHSA-6gxc-p95v-24wg).
@@ -486,10 +501,12 @@ test-vuln-2db-injection: ${BUILD_DIR}/bin/zsv_2db${EXE}
 test-vuln-sql-crossjoin: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@printf 'id,value\n1,A\n2,B\n3,C\n4,D\n5,E\n' > ${TMP_DIR}/$@.csv
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_sql${EXE} --memory ${TMP_DIR}/$@.csv 'select count(*) from data a cross join data b' > ${TMP_DIR}/$@.cross.out 2>/dev/null
-	@printf 'count(*)\n25\n' | ${CMP} - ${TMP_DIR}/$@.cross.out && ${TEST_PASS} || ${TEST_FAIL}
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_sql${EXE} --memory ${TMP_DIR}/$@.csv 'select a.id,(select b.value from data b where b.id=a.id) v from data a order by cast(a.id as integer)' > ${TMP_DIR}/$@.corr.out 2>/dev/null
-	@printf 'id,v\n1,A\n2,B\n3,C\n4,D\n5,E\n' | ${CMP} - ${TMP_DIR}/$@.corr.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'count(*)\n25\n' > ${TMP_DIR}/$@.cross.expected
+	@printf 'id,v\n1,A\n2,B\n3,C\n4,D\n5,E\n' > ${TMP_DIR}/$@.corr.expected
+	@(${PREFIX} $< --memory ${TMP_DIR}/$@.csv 'select count(*) from data a cross join data b' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.cross.out)
+	@${CMP} ${TMP_DIR}/$@.cross.expected ${TMP_DIR}/$@.cross.out && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< --memory ${TMP_DIR}/$@.csv 'select a.id,(select b.value from data b where b.id=a.id) v from data a order by cast(a.id as integer)' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.corr.out)
+	@${CMP} ${TMP_DIR}/$@.corr.expected ${TMP_DIR}/$@.corr.out && ${TEST_PASS} || ${TEST_FAIL}
 
 # Security regression: unit-test the real zsv_sql_authorizer read-only policy
 # used by `zsv sql` to sandbox uncontrolled user SQL (CodeQL cpp/sql-injection
@@ -580,7 +597,8 @@ test-echo-quoted: ${BUILD_DIR}/bin/zsv_echo${EXE}
 test-echo-buffsize: ${BUILD_DIR}/bin/zsv_echo${EXE} ${TEST_DATA_DIR}/bigger-than-buff.csv
 	@${TEST_INIT}
 	@${PREFIX} $< ${TEST_DATA_DIR}/bigger-than-buff.csv --buff-size 131072 ${REDIRECT} ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
-	@(${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${CMP} ${TMP_DIR}/$@.err expected/$@.err) && ${TEST_PASS} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.err expected/$@.err && ${TEST_PASS} || ${TEST_FAIL}
 
 test-echo-chars: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
@@ -699,33 +717,40 @@ test-fast-cut-row: ${BUILD_DIR}/bin/zsv_echo${EXE} ${THIS_MAKEFILE_DIR}/../../da
 	@(for p in fast compat; do \
 	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p -r 1024 -B 4096 2>/dev/null > ${TMP_DIR}/$@.$$p.raw && \
 	  ${PREFIX} $< --parser compat ${TMP_DIR}/$@.$$p.raw > ${TMP_DIR}/$@.$$p || exit 1; \
-	done) && ${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat && ${TEST_PASS} || ${TEST_FAIL}
+	done) || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser fast -r 1024 -B 4096 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 # A quoted cell crossing a buffer boundary, followed by a 1-byte last cell (select's column
 # filter path): select exits 0 and gives the compat engine's rows (normalized as above)
+test-fast-quote-across-buffers: QAB_FILES=stack2-1 stack2-2
 test-fast-quote-across-buffers: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
-	@(for f in stack2-1 stack2-2; do for p in fast compat; do \
+	@(for f in ${QAB_FILES}; do for p in fast compat; do \
 	  ${PREFIX} $< ${TEST_DATA_DIR}/$$f.csv --parser $$p -r 1024 -B 4096 > ${TMP_DIR}/$@.$$f.$$p.raw && \
 	  ${PREFIX} ${BUILD_DIR}/bin/zsv_echo${EXE} --parser compat ${TMP_DIR}/$@.$$f.$$p.raw > ${TMP_DIR}/$@.$$f.$$p || exit 1; \
-	done; ${CMP} ${TMP_DIR}/$@.$$f.fast ${TMP_DIR}/$@.$$f.compat || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
+	done; done) || ${TEST_FAIL}
+	@$(foreach f,${QAB_FILES},${CMP} ${TMP_DIR}/$@.$f.fast ${TMP_DIR}/$@.$f.compat &&) ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TEST_DATA_DIR}/stack2-1.csv --parser fast -r 1024 -B 4096 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 # More fixed-width columns (given or detected) than max columns: select fails with no output and
 # one error line (the auto-detection preview is not then parsed as CSV)
 test-fixed-max-columns: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
 	@(for o in "--fixed 1,3,5,7,9,11,13,15,17,19" "--fixed-auto"; do \
-	  if ${PREFIX} $< $$o -c 8 ${TEST_DATA_DIR}/test/fixed_ten_columns.txt > ${TMP_DIR}/$@.out 2>${TMP_DIR}/$@.err; then exit 1; fi; \
+	  if ${RC_PREFIX} $< $$o -c 8 ${TEST_DATA_DIR}/test/fixed_ten_columns.txt > ${TMP_DIR}/$@.out 2>${TMP_DIR}/$@.err; then exit 1; fi; \
 	  test ! -s ${TMP_DIR}/$@.out && test `wc -l < ${TMP_DIR}/$@.err` -eq 1 || exit 1; \
 	done; \
-	if ${PREFIX} $< --fixed-auto -c 8 ${TEST_DATA_DIR}/loans_1.csv > ${TMP_DIR}/$@.out 2>${TMP_DIR}/$@.err; then exit 1; fi; \
+	if ${RC_PREFIX} $< --fixed-auto -c 8 ${TEST_DATA_DIR}/loans_1.csv > ${TMP_DIR}/$@.out 2>${TMP_DIR}/$@.err; then exit 1; fi; \
 	test `wc -l < ${TMP_DIR}/$@.err` -eq 1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< --fixed-auto -c 8 ${TEST_DATA_DIR}/loans_1.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 # -L 1 with an inserted header row: the header is the one row read
 test-header-row-limit: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
-	@${PREFIX} $< -L 1 -0 h1,h2 ${TEST_DATA_DIR}/test/quote_mid_cell.csv > ${TMP_DIR}/$@.out && \
-	printf 'h1,h2\n' | ${CMP} ${TMP_DIR}/$@.out - && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'h1,h2\n' > ${TMP_DIR}/$@.expected
+	@(${PREFIX} $< -L 1 -0 h1,h2 ${TEST_DATA_DIR}/test/quote_mid_cell.csv ${REDIRECT1} ${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 
 # count --parser fast gives compat's count: with the row-only scan (from the second buffer on), a
 # CRLF split across 64-byte blocks or buffers is one row end (select-merge.csv is larger than the
@@ -752,15 +777,17 @@ endif
 
 # A quoted header cell: select --parser fast writes and matches it unquoted, as compat does, also
 # when header rows are merged (-d)
+test-fast-header-quoted: HQ_BUFFS=default 4096
 test-fast-header-quoted: ${BUILD_DIR}/bin/zsv_select${EXE} ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv
 	@${TEST_INIT}
-	@(for b in "" "-r 1024 -B 4096"; do for p in fast compat; do \
-	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p $$b 2>/dev/null | head -1 > ${TMP_DIR}/$@.$$p && \
-	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p $$b -- 'Total saldo' 2>/dev/null | head -1 >> ${TMP_DIR}/$@.$$p || exit 1; \
-	done; ${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat || exit 1; done) && \
-	${CMP} ${TMP_DIR}/$@.fast expected/$@.out && \
-	(for p in fast compat; do printf '"A b",c\n"x",y\n1,2\n' | ${PREFIX} $< --parser $$p -d 2 > ${TMP_DIR}/$@.d.$$p || exit 1; done) && \
-	${CMP} ${TMP_DIR}/$@.d.fast ${TMP_DIR}/$@.d.compat && ${TEST_PASS} || ${TEST_FAIL}
+	@(for b in ${HQ_BUFFS}; do o=; [ $$b = default ] || o="-r 1024 -B $$b"; for p in fast compat; do \
+	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p $$o 2>/dev/null | head -1 > ${TMP_DIR}/$@.$$b.$$p && \
+	  ${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser $$p $$o -- 'Total saldo' 2>/dev/null | head -1 >> ${TMP_DIR}/$@.$$b.$$p || exit 1; \
+	done; done) || ${TEST_FAIL}
+	@(for p in fast compat; do printf '"A b",c\n"x",y\n1,2\n' | ${PREFIX} $< --parser $$p -d 2 > ${TMP_DIR}/$@.d.$$p || exit 1; done) || ${TEST_FAIL}
+	@$(foreach b,${HQ_BUFFS},${CMP} ${TMP_DIR}/$@.$b.fast ${TMP_DIR}/$@.$b.compat && ${CMP} ${TMP_DIR}/$@.$b.fast expected/$@.out &&) \
+	  ${CMP} ${TMP_DIR}/$@.d.fast ${TMP_DIR}/$@.d.compat && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${THIS_MAKEFILE_DIR}/../../data/quoted5.csv --parser fast -r 1024 -B 4096 -- 'Total saldo' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 # --fixed-auto where a later line starts a word under a space in the first: one column per word
 # start of all lines merged
@@ -778,12 +805,15 @@ test-pretty-invalid-utf8: ${BUILD_DIR}/bin/zsv_pretty${EXE}
 	done) && ${TEST_PASS} || ${TEST_FAIL}
 
 # Rows of only "" fields are blank in both engines: skipped as empty header rows
+test-blank-quoted-rows: BQR_CMDS=count select
 test-blank-quoted-rows: ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
-	@(for c in count select; do for p in fast compat; do \
+	@(for c in ${BQR_CMDS}; do for p in fast compat; do \
 	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} ${TEST_DATA_DIR}/test/blank_quoted_rows.csv --parser $$p > ${TMP_DIR}/$@.$$c.$$p 2>&1 || exit 1; \
-	done; ${CMP} ${TMP_DIR}/$@.$$c.fast ${TMP_DIR}/$@.$$c.compat || exit 1; done) && \
-	${CMP} ${TMP_DIR}/$@.count.fast expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	done; done) || ${TEST_FAIL}
+	@$(foreach c,${BQR_CMDS},${CMP} ${TMP_DIR}/$@.$c.fast ${TMP_DIR}/$@.$c.compat &&) \
+	  ${CMP} ${TMP_DIR}/$@.count.fast expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} ${BUILD_DIR}/bin/zsv_count${EXE} ${TEST_DATA_DIR}/test/blank_quoted_rows.csv --parser fast 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 # Rows 3, 6 and 9 are cut at the buffer size: each warning names its own row
 test-cut-row-numbers: ${BUILD_DIR}/bin/zsv_select${EXE}
@@ -916,56 +946,60 @@ test-sample-select: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -s 7 --sample-size 3 --seed 1 ${REDIRECT} ${TMP_DIR}/$@-search-pipe.out
 	@${CMP} ${TMP_DIR}/$@-search-pipe.out expected/$@-search-pipe.out && ${TEST_PASS} || ${TEST_FAIL}
 # -N reports the original row number on both paths: every data line is "<id>,<id>,x"
-	@c=`${PREFIX} $< -N --sample-size 7 ${TMP_DIR}/$@.csv | tail -n +2 | awk -F, '$$1==$$2' | wc -l`; [ "$$c" -eq 7 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@c=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -N --sample-size 7 | tail -n +2 | awk -F, '$$1==$$2' | wc -l`; [ "$$c" -eq 7 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`${RC_PREFIX} $< -N --sample-size 7 ${TMP_DIR}/$@.csv | tail -n +2 | awk -F, '$$1==$$2' | wc -l`; [ "$$c" -eq 7 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< -N --sample-size 7 | tail -n +2 | awk -F, '$$1==$$2' | wc -l`; [ "$$c" -eq 7 ] && ${TEST_PASS} || ${TEST_FAIL}
 # properties (unseeded): exact count, header, strictly increasing ids, every line present in the input
 	@f=0; for in in "${TMP_DIR}/$@.csv" "-"; do \
-	  if [ "$$in" = "-" ]; then cat ${TMP_DIR}/$@.csv | ${PREFIX} $< --sample-size 7 > ${TMP_DIR}/$@-prop.out; \
-	  else ${PREFIX} $< --sample-size 7 $$in > ${TMP_DIR}/$@-prop.out; fi; \
+	  if [ "$$in" = "-" ]; then cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< --sample-size 7 > ${TMP_DIR}/$@-prop.out; \
+	  else ${RC_PREFIX} $< --sample-size 7 $$in > ${TMP_DIR}/$@-prop.out; fi; \
 	  [ `wc -l < ${TMP_DIR}/$@-prop.out` -eq 8 ] && ${TEST_PASS} || { ${TEST_FAIL}; f=1; }; \
 	  [ "`head -1 ${TMP_DIR}/$@-prop.out | ${STRIP_CR}`" = "id,val" ] && ${TEST_PASS} || { ${TEST_FAIL}; f=1; }; \
 	  tail -n +2 ${TMP_DIR}/$@-prop.out | cut -d, -f1 | awk 'NR>1 && $$1<=p {exit 1} {p=$$1}' && ${TEST_PASS} || { ${TEST_FAIL}; f=1; }; \
 	  ${STRIP_CR} < ${TMP_DIR}/$@-prop.out | grep -vFxf ${TMP_DIR}/$@.csv | grep -q . && { ${TEST_FAIL}; f=1; } || ${TEST_PASS}; \
 	done; [ $$f -eq 0 ]
 # n >= N: identical to the input, on both paths; header-only input: header only
-	@${PREFIX} $< --sample-size 1000 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-all-file.out; ${CMP} ${TMP_DIR}/$@-all-file.out ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL}
-	@cat ${TMP_DIR}/$@.csv | ${PREFIX} $< --sample-size 1000 > ${TMP_DIR}/$@-all-pipe.out; ${CMP} ${TMP_DIR}/$@-all-pipe.out ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL}
-	@h=`printf 'a,b\n' | ${PREFIX} $< --sample-size 3 | ${STRIP_CR}`; [ "$$h" = "a,b" ] && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --sample-size 1000 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-all-file.out; ${CMP} ${TMP_DIR}/$@-all-file.out ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL}
+	@cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< --sample-size 1000 > ${TMP_DIR}/$@-all-pipe.out; ${CMP} ${TMP_DIR}/$@-all-pipe.out ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL}
+	@h=`printf 'a,b\n' | ${RC_PREFIX} $< --sample-size 3 | ${STRIP_CR}`; [ "$$h" = "a,b" ] && ${TEST_PASS} || ${TEST_FAIL}
 # a stream handed over already positioned past byte 0 is counted from that position, not rewound to 0
 # (seeded, n < N: a count pass that rewound to byte 0 would count a different population and pick different rows)
-	@tail -c +13 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pos.csv; ${PREFIX} $< --sample-size 5 --seed 3 ${TMP_DIR}/$@-pos.csv > ${TMP_DIR}/$@-pos.exp; $(if $(filter 1,${WIN}),cat ${TMP_DIR}/$@-pos.csv | ${PREFIX} $< --sample-size 5 --seed 3 > ${TMP_DIR}/$@-pos-pipe.exp;) { dd bs=1 count=12 >/dev/null 2>&1; ${PREFIX} $< --sample-size 5 --seed 3; } < ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pos.out; ${CMP} ${TMP_DIR}/$@-pos.out ${TMP_DIR}/$@-pos.exp $(call SAMPLE_OR_PIPE,${TMP_DIR}/$@-pos.out,${TMP_DIR}/$@-pos-pipe.exp) && [ `wc -l < ${TMP_DIR}/$@-pos.out` -eq 6 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@tail -c +13 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pos.csv; ${RC_PREFIX} $< --sample-size 5 --seed 3 ${TMP_DIR}/$@-pos.csv > ${TMP_DIR}/$@-pos.exp; $(if $(filter 1,${WIN}),cat ${TMP_DIR}/$@-pos.csv | ${RC_PREFIX} $< --sample-size 5 --seed 3 > ${TMP_DIR}/$@-pos-pipe.exp;) { dd bs=1 count=12 >/dev/null 2>&1; ${RC_PREFIX} $< --sample-size 5 --seed 3; } < ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pos.out; ${CMP} ${TMP_DIR}/$@-pos.out ${TMP_DIR}/$@-pos.exp $(call SAMPLE_OR_PIPE,${TMP_DIR}/$@-pos.out,${TMP_DIR}/$@-pos-pipe.exp) && [ `wc -l < ${TMP_DIR}/$@-pos.out` -eq 6 ] && ${TEST_PASS} || ${TEST_FAIL}
 # -D and -H bound the population on both paths (-H 5 with -D 3 leaves rows 4 and 5)
-	@c=`${PREFIX} $< -D 90 --sample-size 20 ${TMP_DIR}/$@.csv | tail -n +2 | awk -F, '$$1>90' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@c=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -D 90 --sample-size 20 | tail -n +2 | awk -F, '$$1>90' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@c=`${PREFIX} $< -H 10 --sample-size 20 ${TMP_DIR}/$@.csv | tail -n +2 | awk -F, '$$1<=10' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@c=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -H 10 --sample-size 20 | tail -n +2 | awk -F, '$$1<=10' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@r=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -D 3 -H 5 --sample-size 5 | tail -n +2 | cut -d, -f1 | tr '\n' ' '`; [ "$$r" = "4 5 " ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`${RC_PREFIX} $< -D 90 --sample-size 20 ${TMP_DIR}/$@.csv | tail -n +2 | awk -F, '$$1>90' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< -D 90 --sample-size 20 | tail -n +2 | awk -F, '$$1>90' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`${RC_PREFIX} $< -H 10 --sample-size 20 ${TMP_DIR}/$@.csv | tail -n +2 | awk -F, '$$1<=10' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< -H 10 --sample-size 20 | tail -n +2 | awk -F, '$$1<=10' | wc -l`; [ "$$c" -eq 10 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@r=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< -D 3 -H 5 --sample-size 5 | tail -n +2 | cut -d, -f1 | tr '\n' ' '`; [ "$$r" = "4 5 " ] && ${TEST_PASS} || ${TEST_FAIL}
 # -H counts rows read, so -D past the -H limit leaves nothing (applies to plain select too)
-	@r=`${PREFIX} $< -D 5 -H 3 ${TMP_DIR}/$@.csv | wc -l`; [ "$$r" -eq 1 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@r=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -D 5 -H 3 --sample-size 5 | wc -l`; [ "$$r" -eq 1 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@r=`${RC_PREFIX} $< -D 5 -H 3 ${TMP_DIR}/$@.csv | wc -l`; [ "$$r" -eq 1 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@r=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< -D 5 -H 3 --sample-size 5 | wc -l`; [ "$$r" -eq 1 ] && ${TEST_PASS} || ${TEST_FAIL}
 # parses that stop early without error (-L, --parser fast on non-standard input) must behave as plain select: same rows, exit 0
-	@${PREFIX} $< -L 4 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-L.exp; ${PREFIX} $< -L 4 --sample-size 100 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-L-file.out; ${CMP} ${TMP_DIR}/$@-L-file.out ${TMP_DIR}/$@-L.exp && ${TEST_PASS} || ${TEST_FAIL}
-	@cat ${TMP_DIR}/$@.csv | ${PREFIX} $< -L 4 --sample-size 100 > ${TMP_DIR}/$@-L-pipe.out; ${CMP} ${TMP_DIR}/$@-L-pipe.out ${TMP_DIR}/$@-L.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< -L 4 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-L.exp; ${RC_PREFIX} $< -L 4 --sample-size 100 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-L-file.out; ${CMP} ${TMP_DIR}/$@-L-file.out ${TMP_DIR}/$@-L.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< -L 4 --sample-size 100 > ${TMP_DIR}/$@-L-pipe.out; ${CMP} ${TMP_DIR}/$@-L-pipe.out ${TMP_DIR}/$@-L.exp && ${TEST_PASS} || ${TEST_FAIL}
 	@printf 'a,b\n1,2\n3,4\nx"y,5\n6,7\n' > ${TMP_DIR}/$@-ns.csv
-	@${PREFIX} $< --parser fast ${TMP_DIR}/$@-ns.csv > ${TMP_DIR}/$@-ns.exp 2>/dev/null; ${PREFIX} $< --parser fast --sample-size 10 ${TMP_DIR}/$@-ns.csv > ${TMP_DIR}/$@-ns-file.out 2>/dev/null; rc=$$?; [ "$$rc" -eq 0 ] && ${CMP} ${TMP_DIR}/$@-ns-file.out ${TMP_DIR}/$@-ns.exp && ${TEST_PASS} || ${TEST_FAIL}
-	@cat ${TMP_DIR}/$@-ns.csv | ${PREFIX} $< --parser fast --sample-size 10 > ${TMP_DIR}/$@-ns-pipe.out 2>/dev/null; ${CMP} ${TMP_DIR}/$@-ns-pipe.out ${TMP_DIR}/$@-ns.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --parser fast ${TMP_DIR}/$@-ns.csv > ${TMP_DIR}/$@-ns.exp 2>/dev/null; ${RC_PREFIX} $< --parser fast --sample-size 10 ${TMP_DIR}/$@-ns.csv > ${TMP_DIR}/$@-ns-file.out 2>/dev/null; rc=$$?; [ "$$rc" -eq 0 ] && ${CMP} ${TMP_DIR}/$@-ns-file.out ${TMP_DIR}/$@-ns.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@cat ${TMP_DIR}/$@-ns.csv | ${RC_PREFIX} $< --parser fast --sample-size 10 > ${TMP_DIR}/$@-ns-pipe.out 2>/dev/null; ${CMP} ${TMP_DIR}/$@-ns-pipe.out ${TMP_DIR}/$@-ns.exp && ${TEST_PASS} || ${TEST_FAIL}
 # -H now bounds rows read for the other samplers too (previously -H 5 --sample-every 3 emitted row 7)
-	@r=`${PREFIX} $< -H 5 --sample-every 3 ${TMP_DIR}/$@.csv | tail -n +2 | cut -d, -f1 | tr '\n' ' '`; [ "$$r" = "1 4 " ] && ${TEST_PASS} || ${TEST_FAIL}
+	@r=`${RC_PREFIX} $< -H 5 --sample-every 3 ${TMP_DIR}/$@.csv | tail -n +2 | cut -d, -f1 | tr '\n' ' '`; [ "$$r" = "1 4 " ] && ${TEST_PASS} || ${TEST_FAIL}
 # reservoir replay is byte-identical to a plain pass for quoted, multi-line and whitespace-cleaned cells
 	@printf 'a,b,c\n" x ","line1\nline2",z\n"q""uote", y \n,\n1\n' > ${TMP_DIR}/$@-q.csv
-	@${PREFIX} $< ${TMP_DIR}/$@-q.csv > ${TMP_DIR}/$@-q.exp; cat ${TMP_DIR}/$@-q.csv | ${PREFIX} $< --sample-size 10 > ${TMP_DIR}/$@-q.out; ${CMP} ${TMP_DIR}/$@-q.out ${TMP_DIR}/$@-q.exp && ${TEST_PASS} || ${TEST_FAIL}
-	@${PREFIX} $< -w ${TMP_DIR}/$@-q.csv > ${TMP_DIR}/$@-qw.exp; cat ${TMP_DIR}/$@-q.csv | ${PREFIX} $< -w --sample-size 10 > ${TMP_DIR}/$@-qw.out; ${CMP} ${TMP_DIR}/$@-qw.out ${TMP_DIR}/$@-qw.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@-q.csv > ${TMP_DIR}/$@-q.exp; cat ${TMP_DIR}/$@-q.csv | ${RC_PREFIX} $< --sample-size 10 > ${TMP_DIR}/$@-q.out; ${CMP} ${TMP_DIR}/$@-q.out ${TMP_DIR}/$@-q.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< -w ${TMP_DIR}/$@-q.csv > ${TMP_DIR}/$@-qw.exp; cat ${TMP_DIR}/$@-q.csv | ${RC_PREFIX} $< -w --sample-size 10 > ${TMP_DIR}/$@-qw.out; ${CMP} ${TMP_DIR}/$@-qw.out ${TMP_DIR}/$@-qw.exp && ${TEST_PASS} || ${TEST_FAIL}
 # column selection and --no-header compose with sampling
-	@c=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< --no-header -n --sample-size 5 -- 2 | ${STRIP_CR} | grep -cx x`; [ "$$c" -eq 5 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< --no-header -n --sample-size 5 -- 2 | ${STRIP_CR} | grep -cx x`; [ "$$c" -eq 5 ] && ${TEST_PASS} || ${TEST_FAIL}
 # --seed is reproducible, for --sample-pct too
-	@${PREFIX} $< --sample-pct 30 --seed 7 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pct1.out; ${PREFIX} $< --sample-pct 30 --seed 7 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pct2.out; ${CMP} ${TMP_DIR}/$@-pct1.out ${TMP_DIR}/$@-pct2.out && [ `wc -l < ${TMP_DIR}/$@-pct1.out` -gt 1 ] && ${TEST_PASS} || ${TEST_FAIL}
-	@${PREFIX} $< --sample-pct 30 --seed 8 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pct3.out; cmp -s ${TMP_DIR}/$@-pct1.out ${TMP_DIR}/$@-pct3.out && ${TEST_FAIL} || ${TEST_PASS}
-	@cat ${TMP_DIR}/$@.csv | ${PREFIX} $< --sample-size 5 --seed 8 > ${TMP_DIR}/$@-seed8.out; ${CMP} ${TMP_DIR}/$@-seed8.out expected/$@-pipe.out >/dev/null && ${TEST_FAIL} || ${TEST_PASS}
+	@${RC_PREFIX} $< --sample-pct 30 --seed 7 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pct1.out; ${RC_PREFIX} $< --sample-pct 30 --seed 7 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pct2.out; ${CMP} ${TMP_DIR}/$@-pct1.out ${TMP_DIR}/$@-pct2.out && [ `wc -l < ${TMP_DIR}/$@-pct1.out` -gt 1 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --sample-pct 30 --seed 8 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-pct3.out; cmp -s ${TMP_DIR}/$@-pct1.out ${TMP_DIR}/$@-pct3.out && ${TEST_FAIL} || ${TEST_PASS}
+	@cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< --sample-size 5 --seed 8 > ${TMP_DIR}/$@-seed8.out; ${PLAIN_CMP} ${TMP_DIR}/$@-seed8.out expected/$@-pipe.out >/dev/null 2>&1 && ${TEST_FAIL} || ${TEST_PASS}
 # a FIFO has a path but is not rewindable: must take the reservoir path rather than draining it in a count pass.
 # Not on Windows, where a Linux FIFO reached through WSL's file share can block the executable
-	@if [ "${WIN}" = 1 ]; then ${TEST_SKIP}; elif command -v mkfifo >/dev/null 2>&1; then rm -f ${TMP_DIR}/$@.fifo; mkfifo ${TMP_DIR}/$@.fifo; (cat ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@.fifo &); c=`${PREFIX} $< --sample-size 5 ${TMP_DIR}/$@.fifo | wc -l`; rm -f ${TMP_DIR}/$@.fifo; [ "$$c" -eq 6 ] && ${TEST_PASS} || ${TEST_FAIL}; fi
+	@if [ "${WIN}" = 1 ]; then ${TEST_SKIP}; elif command -v mkfifo >/dev/null 2>&1; then rm -f ${TMP_DIR}/$@.fifo; mkfifo ${TMP_DIR}/$@.fifo; (cat ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@.fifo &); c=`${RC_PREFIX} $< --sample-size 5 ${TMP_DIR}/$@.fifo | wc -l`; rm -f ${TMP_DIR}/$@.fifo; [ "$$c" -eq 6 ] && ${TEST_PASS} || ${TEST_FAIL}; fi
 # a --sample-size far beyond the input must not reserve memory for it up front
-	@c=`cat ${TMP_DIR}/$@.csv | ${PREFIX} $< --sample-size 1000000000000 | wc -l`; [ "$$c" -eq 101 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`cat ${TMP_DIR}/$@.csv | ${RC_PREFIX} $< --sample-size 1000000000000 | wc -l`; [ "$$c" -eq 101 ] && ${TEST_PASS} || ${TEST_FAIL}
+# leak-check the early stop, fast-parser fallback and reservoir replay paths
+	@(${PREFIX} $< -L 4 --sample-size 100 ${TMP_DIR}/$@.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk1.out) || true
+	@(${PREFIX} $< --parser fast --sample-size 10 ${TMP_DIR}/$@-ns.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk2.out) || true
+	@(cat ${TMP_DIR}/$@-q.csv | ${PREFIX} $< -w --sample-size 10 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk3.out) || true
 # errors: non-zero exit (< 128), nothing on stdout
 	@f=0; for a in "--sample-size 0" "--sample-size x" "--sample-size 5 -j 2" "--seed 1" "--sample-size 3 --sample-every 2" "--sample-size 3 --sample-pct 5" "--seed 1x --sample-size 3"; do \
 	  ${RC_PREFIX} $< $$a ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-err.out 2>/dev/null; rc=$$?; \
@@ -973,7 +1007,7 @@ test-sample-select: ${BUILD_DIR}/bin/zsv_select${EXE}
 	done; [ $$f -eq 0 ]
 # the raw-row fast path must not truncate rows wider than 256 columns
 	@awk 'BEGIN{for(r=0;r<2;r++){for(i=1;i<=300;i++)printf "%s%d", (i>1?",":""), r*1000+i; print ""}}' > ${TMP_DIR}/$@-wide.csv
-	@c=`${PREFIX} $< -W ${TMP_DIR}/$@-wide.csv | tail -1 | tr ',' '\n' | wc -l`; [ "$$c" -eq 300 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@c=`${RC_PREFIX} $< -W ${TMP_DIR}/$@-wide.csv | tail -1 | tr ',' '\n' | wc -l`; [ "$$c" -eq 300 ] && ${TEST_PASS} || ${TEST_FAIL}
 
 test-rng: ${TMP_DIR}/test_rng${HOST_EXE}
 	@${TEST_INIT}
@@ -1369,7 +1403,8 @@ test-blank-leading-rows: test-blank-leading-rows-1 test-blank-leading-rows-2 tes
 test-blank-leading-rows-1: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
 	@${PREFIX} $< ${TEST_DATA_DIR}/test/blank-leading-rows.csv ${REDIRECT} ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
-	@(${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${CMP} ${TMP_DIR}/$@.err expected/$@.err) && ${TEST_PASS} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.err expected/$@.err && ${TEST_PASS} || ${TEST_FAIL}
 
 test-blank-leading-rows-2: ${BUILD_DIR}/bin/zsv_serialize${EXE}
 	@${TEST_INIT}
@@ -1379,7 +1414,8 @@ test-blank-leading-rows-2: ${BUILD_DIR}/bin/zsv_serialize${EXE}
 test-blank-leading-rows-3: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
 	@${PREFIX} $< -R 1 ${TEST_DATA_DIR}/test/blank-leading-rows.csv ${REDIRECT} ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
-	@(${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${CMP} ${TMP_DIR}/$@.err expected/$@.err) && ${TEST_PASS} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.err expected/$@.err && ${TEST_PASS} || ${TEST_FAIL}
 
 test-blank-leading-rows-4: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
@@ -1463,14 +1499,15 @@ test-tab-auto-recognize: ${BUILD_DIR}/bin/zsv_select${EXE}
 	@cp ${TEST_DATA_DIR}/Excel.tsv ${TMP_DIR}/$@.tsv && \
 	cp ${TEST_DATA_DIR}/Excel.tsv ${TMP_DIR}/$@.tab && \
 	cp ${TEST_DATA_DIR}/Excel.tsv ${TMP_DIR}/$@.csv && \
-	${PREFIX} $< -t ${TMP_DIR}/$@.tsv > ${TMP_DIR}/$@-t.out && \
-	${PREFIX} $< ${TMP_DIR}/$@.tsv > ${TMP_DIR}/$@-tsv.out && \
-	${PREFIX} $< ${TMP_DIR}/$@.tab > ${TMP_DIR}/$@-tab.out && \
-	${PREFIX} $< ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-csv.out && \
+	${RC_PREFIX} $< -t ${TMP_DIR}/$@.tsv > ${TMP_DIR}/$@-t.out && \
+	${RC_PREFIX} $< ${TMP_DIR}/$@.tsv > ${TMP_DIR}/$@-tsv.out && \
+	${RC_PREFIX} $< ${TMP_DIR}/$@.tab > ${TMP_DIR}/$@-tab.out && \
+	${RC_PREFIX} $< ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@-csv.out && \
 	cmp ${TMP_DIR}/$@-tsv.out ${TMP_DIR}/$@-t.out && \
 	cmp ${TMP_DIR}/$@-tab.out ${TMP_DIR}/$@-t.out && \
 	! cmp -s ${TMP_DIR}/$@-csv.out ${TMP_DIR}/$@-t.out && \
 	${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< -t ${TEST_DATA_DIR}/Excel.tsv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 test-2tsv: test-2tsv-1 test-2tsv-2 test-2tsv-3
 
@@ -1517,9 +1554,10 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 	@(${PREFIX} $< -p < ${TEST_DATA_DIR}/test/$*.csv ${REDIRECT1} ${TMP_DIR}/$@-2.out && \
 	${CMP} ${TMP_DIR}/$@-2.out expected/$@-2.out && ${TEST_PASS} || ${TEST_FAIL})
 
-test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
+test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} ${STDIN_ERROR_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
-          test-sql-dupcol-nodup test-sql-minmax-buffer
+          test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
+          test-sql-join-err test-sql-err-output
 
 # min()/max() keep their best value across rows, so a cell must outlive the
 # parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
@@ -1635,6 +1673,75 @@ test-sql-dupcol-nodup: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  rc=$$?; n=$$(grep -c -i 'auto-renamed' ${TMP_DIR}/$@.err); \
 	  [ "$$rc" = "0" ] && [ "$$n" = "0" ] && ${TEST_PASS} || ${TEST_FAIL}
 
+# A failed query exits nonzero (not by signal) and reports why on stderr.
+# Each error case reruns under ${PREFIX}, so LEAKS=1 leak-checks the error path.
+
+# a prepare failure reports SQLite's specific message
+test-sql-err-prepare: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a,b\n1,x\n' > ${TMP_DIR}/$@.csv
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select nosuchcol from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q 'no such column: nosuchcol' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] \
+	  && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select nosuchcol from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# a runtime error on the second row: the first row stays on stdout, the error goes to stderr
+test-sql-err-step: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a\n1\n-9223372036854775808\n' > ${TMP_DIR}/$@.csv
+	@printf 'abs(cast(a as integer))\n1\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select abs(cast(a as integer)) from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'integer overflow' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select abs(cast(a as integer)) from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# only one statement runs: a second statement (also after ';;', or one the authorizer denies)
+# is an error with no output, while a trailing ';', newline and comment are accepted
+test-sql-multi: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a\n1\n' > ${TMP_DIR}/$@.csv
+	@printf 'select a from data;\n-- note\n' > ${TMP_DIR}/$@.sql
+	@printf 'a\n1\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; select 2 from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'single statement' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data;; select 2 from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'single statement' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; drop table data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q 'single statement' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv '@'${TMP_DIR}/$@.sql ${REDIRECT1} ${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; select 2 from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# --join-indexes errors: index out of range, a single input, and sql without 'from data'
+test-sql-join-err: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a,b\n1,2\n' > ${TMP_DIR}/$@.csv
+	@${RC_PREFIX} $< --join-indexes 9 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q 'Column 9 out of range' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --join-indexes 1 ${TMP_DIR}/$@.csv > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q 'requires more than one input' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
+	@${RC_PREFIX} $< --join-indexes 1 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv 'select 1' > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q "must contain 'from data'" ${TMP_DIR}/$@.err && [ -z "$$(tail -c 1 ${TMP_DIR}/$@.err)" ] \
+	  && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< --join-indexes 9 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# an output path that cannot be opened is an error
+test-sql-err-output: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a\n1\n' > ${TMP_DIR}/$@.csv
+	@rm -rf ${TMP_DIR}/$@-nodir
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data' -o ${TMP_DIR}/$@-nodir/out.csv > /dev/null 2> ${TMP_DIR}/$@.err; \
+	  rc=$$?; grep -q "$@-nodir/out.csv" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data' -o ${TMP_DIR}/$@-nodir/out.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# a stdin read error is reported against stdin
+test-sql-err-stdin: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@mkdir -p ${TMP_DIR}/$@-dir
+	@${RC_PREFIX} $< 'select * from data' < ${TMP_DIR}/$@-dir > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q '^stdin: ' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< 'select * from data' < ${TMP_DIR}/$@-dir 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
 # The parent app/Makefile owns the binaries' dependencies, so every run asks it whether a
 # binary is current: FORCE makes these rules recurse even when the binary exists, and an edit
 # the parent tracks (a tool's .c file, a utils object's sources, or any file a unity build's
@@ -1663,8 +1770,8 @@ ${BUILD_DIR}/bin/cli${EXE}: FORCE
 
 test-2db: test-%: ${BUILD_DIR}/bin/zsv_%${EXE} worldcitiespop_mil.csv ${BUILD_DIR}/bin/zsv_2json${EXE} ${BUILD_DIR}/bin/zsv_select${EXE}
 	@${TEST_INIT}
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} -H 24999 -N worldcitiespop_mil.csv > ${TMP_DIR}/$@.csv
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database --index "country_ix on country" --unique-index "ux on [#]" ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@.json
+	@${RC_PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} -H 24999 -N worldcitiespop_mil.csv > ${TMP_DIR}/$@.csv
+	@${RC_PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database --index "country_ix on country" --unique-index "ux on [#]" ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@.json
 	@(${PREFIX} $< ${ARGS-$*} -o ${TMP_DIR}/$@.db --table data --overwrite < ${TMP_DIR}/test-2db.json ${REDIRECT1} ${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 	@sqlite3 ${TMP_DIR}/$@.db .schema | sed 's/ IF NOT EXISTS//' | sed 's/"data"/data/g' > ${TMP_DIR}/$@.out2
@@ -1692,48 +1799,53 @@ test-2db-csv: ${BUILD_DIR}/bin/zsv_2db${EXE} ${BUILD_DIR}/bin/zsv_2json${EXE}
 	@sqlite3 ${TMP_DIR}/$@-basic.db 'select * from mytable' > ${TMP_DIR}/$@.data.out
 	@${CMP} ${TMP_DIR}/$@.data.out expected/$@.data.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 1d. agreement with the legacy 2json | 2db pipeline (same bytes in, same rows out)
-	@${BUILD_DIR}/bin/zsv_2json${EXE} --database ${TMP_DIR}/$@-basic.csv | ${DB2} -o ${TMP_DIR}/$@-legacy.db --overwrite >/dev/null 2>&1
+	@(${RC_PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database ${TMP_DIR}/$@-basic.csv | ${PREFIX} ${DB2} -o ${TMP_DIR}/$@-legacy.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-legacy.db 'select * from mytable' > ${TMP_DIR}/$@.legacy.out
 	@${CMP} ${TMP_DIR}/$@.legacy.out ${TMP_DIR}/$@.data.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 2. --table honored for CSV input
-	@${DB2} ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-tbl.db --table people --overwrite >/dev/null 2>&1
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-tbl.db --table people --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-tbl.db 'select count(*) from people' > ${TMP_DIR}/$@.tbl.out
 	@${CMP} ${TMP_DIR}/$@.tbl.out expected/$@.count.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 3a. extension override: --from-csv forces CSV on a .json-named file
 	@cp ${TMP_DIR}/$@-basic.csv ${TMP_DIR}/$@-asjson.json
-	@${DB2} --from-csv ${TMP_DIR}/$@-asjson.json -o ${TMP_DIR}/$@-csvjson.db --overwrite >/dev/null 2>&1
+	@(${PREFIX} ${DB2} --from-csv ${TMP_DIR}/$@-asjson.json -o ${TMP_DIR}/$@-csvjson.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-csvjson.db 'select count(*) from mytable' > ${TMP_DIR}/$@.csvjson.out
 	@${CMP} ${TMP_DIR}/$@.csvjson.out expected/$@.count.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 3b. .tsv auto-detects CSV and sets TAB delimiter
 	@printf 'a\tb\tc\n1\t2\t3\n' > ${TMP_DIR}/$@-x.tsv
-	@${DB2} ${TMP_DIR}/$@-x.tsv -o ${TMP_DIR}/$@-tsv.db --overwrite >/dev/null 2>&1
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-x.tsv -o ${TMP_DIR}/$@-tsv.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-tsv.db 'select * from mytable' > ${TMP_DIR}/$@.tsv.out
 	@${CMP} ${TMP_DIR}/$@.tsv.out expected/$@.tsv.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4a. header-only input -> empty table, exit 0
 	@printf 'h1,h2,h3\n' > ${TMP_DIR}/$@-honly.csv
-	@${DB2} ${TMP_DIR}/$@-honly.csv -o ${TMP_DIR}/$@-honly.db --overwrite >/dev/null 2>&1 && echo "rows=0 exit=$$?" > ${TMP_DIR}/$@.honly.out
-	@printf 'rows=0 exit=0\n' | ${CMP} - ${TMP_DIR}/$@.honly.out && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} ${DB2} ${TMP_DIR}/$@-honly.csv -o ${TMP_DIR}/$@-honly.db --overwrite >/dev/null 2>&1 && echo "rows=0 exit=$$?" > ${TMP_DIR}/$@.honly.out
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-honly.csv -o ${TMP_DIR}/$@-honly.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
+	@printf 'rows=0 exit=0\n' > ${TMP_DIR}/$@.honly.out.expected
+	@${CMP} ${TMP_DIR}/$@.honly.out.expected ${TMP_DIR}/$@.honly.out && ${TEST_PASS} || ${TEST_FAIL}
 	@sqlite3 ${TMP_DIR}/$@-honly.db 'select count(*) from mytable' > ${TMP_DIR}/$@.honlycount.out
-	@printf '0\n' | ${CMP} - ${TMP_DIR}/$@.honlycount.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf '0\n' > ${TMP_DIR}/$@.honlycount.out.expected
+	@${CMP} ${TMP_DIR}/$@.honlycount.out.expected ${TMP_DIR}/$@.honlycount.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4b. empty header cell -> synthesized column_<n>; duplicate headers -> de-duped
 	@printf 'a,,c,c\n1,2,3,4\n' > ${TMP_DIR}/$@-edge.csv
-	@${DB2} ${TMP_DIR}/$@-edge.csv -o ${TMP_DIR}/$@-edge.db --overwrite >/dev/null 2>&1
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-edge.csv -o ${TMP_DIR}/$@-edge.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-edge.db .schema | sed 's/ IF NOT EXISTS//' > ${TMP_DIR}/$@.edge.out
 	@${CMP} ${TMP_DIR}/$@.edge.out expected/$@.edge.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4c. ragged rows (short pads with empty, long truncates to header width)
 	@printf 'a,b,c\n1,2\n3,4,5,6\n' > ${TMP_DIR}/$@-rag.csv
-	@${DB2} ${TMP_DIR}/$@-rag.csv -o ${TMP_DIR}/$@-rag.db --overwrite >/dev/null 2>&1
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-rag.csv -o ${TMP_DIR}/$@-rag.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-rag.db 'select * from mytable' > ${TMP_DIR}/$@.rag.out
 	@${CMP} ${TMP_DIR}/$@.rag.out expected/$@.rag.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4d. quoted fields with embedded comma and newline (round-trip via the parser)
 	@printf 'a,b\n"x,y","l1\nl2"\n' > ${TMP_DIR}/$@-q.csv
-	@${DB2} ${TMP_DIR}/$@-q.csv -o ${TMP_DIR}/$@-q.db --overwrite >/dev/null 2>&1
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-q.csv -o ${TMP_DIR}/$@-q.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-q.db "select a || '|' || b from mytable" > ${TMP_DIR}/$@.q.out
-	@printf 'x,y|l1\nl2\n' | ${CMP} - ${TMP_DIR}/$@.q.out && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'x,y|l1\nl2\n' > ${TMP_DIR}/$@.q.out.expected
+	@${CMP} ${TMP_DIR}/$@.q.out.expected ${TMP_DIR}/$@.q.out && ${TEST_PASS} || ${TEST_FAIL}
 	@# 5. error cases (each must exit non-zero)
-	@(! ${DB2} ${TMP_DIR}/$@-basic.csv >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
-	@(! ${DB2} ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-basic.db >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
-	@(! ${DB2} --from-csv --from-json ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-z.db --overwrite >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(! ${RC_PREFIX} ${DB2} ${TMP_DIR}/$@-basic.csv >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(! ${RC_PREFIX} ${DB2} ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-basic.db >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(! ${RC_PREFIX} ${DB2} --from-csv --from-json ${TMP_DIR}/$@-basic.csv -o ${TMP_DIR}/$@-z.db --overwrite >/dev/null 2>&1) && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-basic.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 test-jq: test-%: ${BUILD_DIR}/bin/zsv_%${EXE}
 	@${TEST_INIT}
@@ -1776,8 +1888,9 @@ test-2json: test-%: ${BUILD_DIR}/bin/zsv_%${EXE} ${BUILD_DIR}/bin/zsv_2db${EXE} 
 	@(${PREFIX} $< --object --no-empty < ${TEST_DATA_DIR}/quoted4.csv ${REDIRECT1} ${TMP_DIR}/$@.out6 && \
 	${CMP} ${TMP_DIR}/$@.out6 expected/$@.out6 && ${TEST_PASS} || ${TEST_FAIL})
 
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} -H 1999 -N worldcitiespop_mil.csv | \
-	${PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database --index "country_ix on country" --unique-index "ux on [#]" | \
+	@# the producers run without the leaks wrapper so that its report stays out of the pipe
+	@${RC_PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} -H 1999 -N worldcitiespop_mil.csv | \
+	${RC_PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database --index "country_ix on country" --unique-index "ux on [#]" | \
 	${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --table data --overwrite
 	@(${PREFIX} $< --from-db ${TMP_DIR}/$@.db ${REDIRECT1} ${TMP_DIR}/$@.out7 && \
 	${CMP} ${TMP_DIR}/$@.out7 expected/$@.out7 && ${TEST_PASS} || ${TEST_FAIL})
@@ -1818,8 +1931,9 @@ test-2toon: test-%: ${BUILD_DIR}/bin/zsv_%${EXE} ${BUILD_DIR}/bin/zsv_2db${EXE} 
 	@(${PREFIX} $< --object --no-empty < ${TEST_DATA_DIR}/quoted4.csv ${REDIRECT1} ${TMP_DIR}/$@.out6 && \
 	${CMP} ${TMP_DIR}/$@.out6 expected/$@.out6 && ${TEST_PASS} || ${TEST_FAIL})
 
-	@${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} -H 1999 -N worldcitiespop_mil.csv | \
-	${PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database --index "country_ix on country" --unique-index "ux on [#]" | \
+	@# the producers run without the leaks wrapper so that its report stays out of the pipe
+	@${RC_PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} -H 1999 -N worldcitiespop_mil.csv | \
+	${RC_PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} --database --index "country_ix on country" --unique-index "ux on [#]" | \
 	${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --table data --overwrite
 	@(${PREFIX} $< --from-db ${TMP_DIR}/$@.db ${REDIRECT1} ${TMP_DIR}/$@.out7 && \
 	${CMP} ${TMP_DIR}/$@.out7 expected/$@.out7 && ${TEST_PASS} || ${TEST_FAIL})
@@ -2619,7 +2733,13 @@ test-sheet-prop-cmd-opt: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${BUILD_DIR}/bin/zsv_p
 #	@tmux send-keys -t $@ "q"
 #	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || (echo 'Incorrect output:' && cat ${TMP_DIR}/$@.out && ${TEST_FAIL})
 
+# an aggregate sheet test ends the tmux sessions of its sub-tests; test-sheet-all ends only
+# its own prerequisites' sessions. A failed sub-test stops make first, so its session stays up
+# for inspection
+KILL_SUBTEST_SESSIONS=for s in $^; do tmux -L "$$s" kill-server 2>/dev/null; done; true
+
 test-sheet-pivot: test-sheet-pivot-1 test-sheet-pivot-V test-sheet-pivot-rowid
+	@${KILL_SUBTEST_SESSIONS}
 
 test-sheet-pivot-1: ${BUILD_DIR}/bin/zsv_sheet${EXE}
 	@${TEST_INIT}
@@ -2648,6 +2768,7 @@ test-sheet-pivot-V: ${BUILD_DIR}/bin/zsv_sheet${EXE}
 	${TEST_PASS} || ${TEST_FAIL})
 
 test-sheet-sqlfilter: test-sheet-sqlfilter-1 test-sheet-sqlfilter-dupcol test-sheet-sqlfilter-rowid
+	@${KILL_SUBTEST_SESSIONS}
 
 # `where` on a file whose data column is literally named rowid: the synthesized
 # Row # must be positional (1,2,3), not the shadowing column's values (7,3,5) --
@@ -2709,6 +2830,7 @@ test-sheet-sort: test-sheet-sort-1 test-sheet-sort-2 test-sheet-sort-3 test-shee
 	test-sheet-sort-expr-invalid test-sheet-sort-blank test-sheet-sort-rownum test-sheet-sort-err \
 	test-sheet-sort-bang test-sheet-sort-f test-sheet-sort-n test-sheet-sort-ambig \
 	test-sheet-sort-rowidshadow test-sheet-sort-tripleshadow test-sheet-sort-chain
+	@${KILL_SUBTEST_SESSIONS}
 
 # :sort! is an alias for sortdesc; the in-recipe cmp asserts its screen is
 # byte-identical to the sortdesc-by-key fixture (test-sheet-sort-2.out)
@@ -2960,6 +3082,7 @@ test-sheet-sort-err: ${BUILD_DIR}/bin/zsv_sheet${EXE} worldcitiespop_mil.csv ${T
 	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
 
 test-sheet-errors: test-sheet-errors-1
+	@${KILL_SUBTEST_SESSIONS}
 
 ${TMP_DIR}/test-sheet-errors-1.txt: worldcitiespop_mil.csv
 	@head -1000 worldcitiespop_mil.csv | tr '\n' '|' > $@.tmp
@@ -2987,6 +3110,8 @@ test-sheet-filter-this: test-sheet-filter-this-1 test-sheet-filter-this-regex te
 else
 test-sheet-filter-this: test-sheet-filter-this-1
 endif
+test-sheet-filter-this:
+	@${KILL_SUBTEST_SESSIONS}
 
 test-sheet-filter-this-1: ${BUILD_DIR}/bin/zsv_sheet${EXE}
 	@${TEST_INIT}
@@ -4271,7 +4396,7 @@ test-sheet-copy-no-tool: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	@printf 'A,B\n1,xyzzy\n' > ${TMP_DIR}/$@.csv
 	@rm -rf ${TMP_DIR}/$@-empty && mkdir -p ${TMP_DIR}/$@-empty
 	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
-	tmux -L $@ new-session -x 80 -y 5 -d -s $@ "cd ${TMP_DIR} && exec env PATH=${TMP_DIR}/$@-empty ${PREFIX} $< $@.csv" && \
+	tmux -L $@ new-session -x 80 -y 5 -d -s $@ "cd ${TMP_DIR} && exec env PATH=${TMP_DIR}/$@-empty ${RC_PREFIX} $< $@.csv" && \
 	${EXPECT} $@ open && \
 	tmux -L $@ send-keys -t $@ Right Right C-c && \
 	${EXPECT} $@ no-tool && \

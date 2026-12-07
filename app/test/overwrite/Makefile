@@ -18,7 +18,7 @@ TEST_FAIL=(printf "${COLOR_BLUE}$@: ${COLOR_RED}Failed!${COLOR_NONE}\n" && exit 
 
 LEAKS=
 ifneq ($(LEAKS),)
-  PREFIX=leaks 2>/dev/null --atExit --
+  PREFIX=${THIS_MAKEFILE_DIR}/../leaks-run.sh
   SUFFIX=>${TMP_DIR}/leaks.txt; grep leak ${TMP_DIR}/leaks.txt | grep bytes \# # stop processing at this step
   CHECK=\# # don't run this step
 else
@@ -39,6 +39,14 @@ ifeq ($(TESTING),1)
 endif
 endif
 
+# prefix for invocations whose exit code or parsed output is asserted: under LEAKS=1, leaks
+# replaces the exit code and adds its report to the output, so these run without the wrapper
+ifneq ($(LEAKS),)
+  RC_PREFIX=
+else
+  RC_PREFIX=${PREFIX}
+endif
+
 help:
 	@echo "# run all tests:"
 	@echo "    make test"
@@ -51,7 +59,8 @@ HEADER=row,column,value,timestamp,author
 
 test: \
 	test-1 test-2 test-excel-cells test-add test-remove test-old-value test-force \
-	test-bulk-add test-bulk-remove test-echo-overwrite-auto test-timestamp
+	test-bulk-add test-bulk-remove test-echo-overwrite-auto test-timestamp test-init-fail test-old-value-missing \
+	test-remove-all-keeps-bulk-file test-remove-all-arg-error test-list-none
 
 test-1:
 	@${TEST_INIT}
@@ -103,7 +112,7 @@ test-remove:
 	@(${PREFIX} ${EXE} dummy2.csv list > ${TMP_DIR}/$@-2.out && \
 	${CMP} ${TMP_DIR}/$@-2.out expected/$@-2.out && ${TEST_PASS} || ${TEST_FAIL})
 	@(${PREFIX} ${EXE} dummy2.csv remove --all && \
-	[ ! -f ".zsv/overwrite/dummy2.csv/overwrite.sqlite3" ] && ${TEST_PASS} || ${TEST_FAIL})
+	[ ! -f ".zsv/data/dummy2.csv/overwrite.sqlite3" ] && ${TEST_PASS} || ${TEST_FAIL})
 
 test-old-value:
 	@${TEST_INIT}
@@ -172,14 +181,14 @@ test-timestamp:
 		MAX_EXPECTED_TS1=`cat ${TMP_DIR}/timestamp1.txt`; \
 		MIN_EXPECTED_TS1=`expr $$MAX_EXPECTED_TS1 - ${MOD_TS_OFFSET}`; \
 		SQL_QUERY1="SELECT * FROM data WHERE row=1 AND column=2 AND value='ABC' AND timestamp BETWEEN $$MIN_EXPECTED_TS1 AND $$MAX_EXPECTED_TS1;"; \
-		SQL_OUTPUT1=`${PREFIX} ${EXE} dummy2.csv list | ${PREFIX} ${SQL_EXE} "$$SQL_QUERY1"`; \
+		SQL_OUTPUT1=`${RC_PREFIX} ${EXE} dummy2.csv list | ${RC_PREFIX} ${SQL_EXE} "$$SQL_QUERY1"`; \
 		[ `echo "$$SQL_OUTPUT1" | wc -l` = 2 ] && ${TEST_PASS} || ${TEST_FAIL}; \
 	}
 	@{ \
 		MAX_EXPECTED_TS2=`cat ${TMP_DIR}/timestamp2.txt`; \
 		MIN_EXPECTED_TS2=`expr $$MAX_EXPECTED_TS2 - ${MOD_TS_OFFSET}`; \
 		SQL_QUERY2="SELECT * FROM data WHERE row=1 AND column=3 AND value='ABC' AND timestamp BETWEEN $$MIN_EXPECTED_TS2 AND $$MAX_EXPECTED_TS2;"; \
-		SQL_OUTPUT2=`${PREFIX} ${EXE} dummy2.csv list | ${PREFIX} ${SQL_EXE} "$$SQL_QUERY2"`; \
+		SQL_OUTPUT2=`${RC_PREFIX} ${EXE} dummy2.csv list | ${RC_PREFIX} ${SQL_EXE} "$$SQL_QUERY2"`; \
 		[ `echo "$$SQL_OUTPUT2" | wc -l` = 2 ] && ${TEST_PASS} || ${TEST_FAIL}; \
 	}
 
@@ -190,6 +199,47 @@ test-echo-overwrite-auto:
 	@${PREFIX} ${EXE} dummy.csv add 2-2 123
 	@(${PREFIX} ${ECHO_EXE} --apply-overwrites dummy.csv > ${TMP_DIR}/$@.out && \
 	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL})
+
+# a database that cannot be opened (its path is a directory) fails the command
+test-init-fail:
+	@${TEST_INIT}
+	@rm -rf ${TMP_DIR}/$@ && mkdir -p ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3 && printf 'a,b\n1,2\n' > ${TMP_DIR}/$@/t.csv
+	@${RC_PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv add 1-1 X > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  [ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ] && grep -q 'Failed to initialize database' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+	@$(if ${LEAKS},${PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv add 1-1 X 2>/dev/null ${SUFFIX},true) # leak-check the error path
+
+# --old-value with nothing after it is an argument error
+test-old-value-missing:
+	@${TEST_INIT}
+	@${RC_PREFIX} ${EXE} dummy2.csv add 1-1 X --old-value > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  [ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ] && grep -q 'Expected a value after --old-value' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+
+# remove --all deletes the overwrite database only: a bulk input file named on the same line stays
+test-remove-all-keeps-bulk-file:
+	@${TEST_INIT}
+	@rm -rf ${TMP_DIR}/$@ && mkdir -p ${TMP_DIR}/$@ && printf 'a,b\n1,2\n' > ${TMP_DIR}/$@/t.csv && printf 'row,col,value\n1,1,X\n' > ${TMP_DIR}/$@/bulk.csv
+	@${PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv remove --all bulk-remove ${TMP_DIR}/$@/bulk.csv > /dev/null 2>&1; \
+	  [ -f ${TMP_DIR}/$@/bulk.csv ] && ${TEST_PASS} || ${TEST_FAIL}
+
+# an argument error stops the command before remove --all deletes anything
+test-remove-all-arg-error:
+	@${TEST_INIT}
+	@rm -rf ${TMP_DIR}/$@ && mkdir -p ${TMP_DIR}/$@ && printf 'a,b\n1,2\n' > ${TMP_DIR}/$@/t.csv
+	@${RC_PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv add 1-1 X
+	@${RC_PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv remove --all --old-value > /dev/null 2>&1; rc=$$?; \
+	  [ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ] && [ -f ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3 ] && ${TEST_PASS} || ${TEST_FAIL}
+
+# list on a file with no saved overwrites prints the header alone, succeeds and creates no
+# database; a database that exists but cannot be read (here, a directory) is still an error
+test-list-none:
+	@${TEST_INIT}
+	@rm -rf ${TMP_DIR}/$@ && mkdir -p ${TMP_DIR}/$@ && printf 'a,b\n1,2\n' > ${TMP_DIR}/$@/t.csv
+	@${RC_PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv list > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  [ "$$rc" -eq 0 ] && [ "`tr -d '\r' < ${TMP_DIR}/$@.out`" = "row,column,value,timestamp,author" ] && \
+	  ! [ -s ${TMP_DIR}/$@.err ] && ! [ -e ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@mkdir -p ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3
+	@${RC_PREFIX} ${EXE} ${TMP_DIR}/$@/t.csv list > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  [ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ] && ${TEST_PASS} || ${TEST_FAIL}
 
 clean:
 	rm -rf ${TMP_DIR}

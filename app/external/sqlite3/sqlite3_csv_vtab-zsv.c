@@ -189,6 +189,21 @@ static int zsvOpenParser(struct zsvTable *pTab, FILE **pStream, zsv_parser *pPar
   return SQLITE_OK;
 }
 
+/* A row or the end of input continues the scan; any other parser status (e.g. out of
+** memory, overflow) fails it, so a cut-short read is not mistaken for end of input. */
+static int zsvCursor_check(struct zsvCursor *cur) {
+  switch(cur->parser_status) {
+  case zsv_status_row:
+  case zsv_status_done:
+  case zsv_status_no_more_input:
+    return SQLITE_OK;
+  default:
+    sqlite3_free(cur->base.pVtab->zErrMsg);
+    cur->base.pVtab->zErrMsg = sqlite3_mprintf("Error reading CSV: %s", (const char *)zsv_parse_status_desc(cur->parser_status));
+    return SQLITE_ERROR;
+  }
+}
+
 /* Open a fresh parser for this cursor, positioned at the first data row.
 ** Skips the header row exactly as zsvtabConnect does when building the schema. */
 static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
@@ -198,7 +213,7 @@ static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
     return SQLITE_ERROR;
   cur->parser_status = zsv_next_row(cur->parser);                        /* first data row */
   cur->rowCount = 1;
-  return SQLITE_OK;
+  return zsvCursor_check(cur);
 }
 
 #include "vtab_helper.c"
@@ -557,7 +572,7 @@ static int zsvtabNext(sqlite3_vtab_cursor *cur){
   struct zsvCursor *pCur = (struct zsvCursor*)cur;
   pCur->parser_status = zsv_next_row(pCur->parser);
   pCur->rowCount++;
-  return SQLITE_OK;
+  return zsvCursor_check(pCur);
 }
 
 /*
