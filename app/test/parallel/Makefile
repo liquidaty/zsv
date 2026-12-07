@@ -53,7 +53,7 @@ TEST_FAIL=(printf "${COLOR_BLUE}$@: ${COLOR_RED}Failed!${COLOR_NONE}\n" && exit 
 
 LEAKS=
 ifneq ($(LEAKS),)
-  PREFIX=leaks 2>/dev/null --atExit --
+  PREFIX=${THIS_MAKEFILE_DIR}/../leaks-run.sh
   SUFFIX=>${TMP_DIR}/leaks.txt; grep leak ${TMP_DIR}/leaks.txt | grep bytes \# # stop processing at this step
   CHECK=\# # don't run this step
 else

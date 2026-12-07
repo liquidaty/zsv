@@ -30,6 +30,12 @@
 #include <locale.h>
 #include <wchar.h>
 #include <pthread.h>
+#ifndef WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 
 #define ZSV_COMMAND sheet
 #include "zsv_command.h"
@@ -126,6 +132,38 @@ static int zsvsheet_parse_compare(const char *spec, struct zsvsheet_compare_opts
 #include "sheet/index.c"
 #include "sheet/read-data.c"
 #include "sheet/key-bindings.c"
+
+// set once the terminal that sheet reads keys from (stdin) has hung up or closed
+static char zsvsheet_input_gone = 0;
+
+static int zsvsheet_input_closed(void) {
+#ifdef WIN32
+  return 0;
+#else
+  struct pollfd p = {.fd = STDIN_FILENO, .events = POLLIN};
+  if (poll(&p, 1, 0) != 1)
+    return 0;
+  if (p.revents & (POLLHUP | POLLERR))
+    return 1;
+  if (p.revents & POLLNVAL) { // macOS also reports this for a working stdin opened as /dev/tty
+    struct termios t;
+    return fcntl(STDIN_FILENO, F_GETFD) < 0 || (tcgetattr(STDIN_FILENO, &t) < 0 && errno == EIO);
+  }
+  return 0;
+#endif
+}
+
+// getch() for every input loop. Once the terminal is gone, getch() returns ERR at once rather
+// than after its timeout, and a loop that retries would spin: report the key as ESC, which
+// cancels any prompt, and set zsvsheet_input_gone, on which the main loop ends.
+static int zsvsheet_getch(void) {
+  int ch = getch();
+  if (ch == ERR && (zsvsheet_input_gone || zsvsheet_input_closed())) {
+    zsvsheet_input_gone = 1;
+    return ZSVSHEET_KEY_ESC;
+  }
+  return ch;
+}
 
 // Compare columns and set cell_attrs for cells that differ
 static void zsvsheet_apply_compare_attrs(struct zsvsheet_ui_buffer *uib, const struct zsvsheet_compare_opts *cmp) {
@@ -433,7 +471,7 @@ static int zsvsheet_prompt_edit(const char *prompt, char *buff, size_t buffsize,
   char comp_active = 0;
 
   while (1) {
-    ch = first_key != ZSVSHEET_NO_KEY ? first_key : getch();
+    ch = first_key != ZSVSHEET_NO_KEY ? first_key : zsvsheet_getch();
     first_key = ZSVSHEET_NO_KEY;
     if (ch == ZSVSHEET_KEY_COPY && !clipboard)
       ch = ZSVSHEET_KEY_ESC;
@@ -529,7 +567,7 @@ static void get_subcommand_with_columns(const char *prompt, char *buff, size_t b
   int sel = -1; // -1 = no column selected (free typing mode)
 
   while (1) {
-    ch = getch();
+    ch = zsvsheet_getch();
     if (ch == ZSVSHEET_KEY_ESC || ch == ZSVSHEET_KEY_COPY) { // <ctrl>c cancels, as in vim
       buff[0] = '\0';
       break;
@@ -1641,7 +1679,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
   int ch;
   while (true) {
-    ch = getch();
+    ch = zsvsheet_getch();
+    if (zsvsheet_input_gone)
+      break; // e.g. a hangup that did not end sheet
 
     handler_state.display_info.update_buffer = false;
     zsvsheet_priv_set_status(&display_dims, 1, "");
@@ -1688,6 +1728,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   }
 
   endwin();
+  if (zsvsheet_input_gone)
+    fprintf(stderr, "sheet: the terminal input closed\n");
   zsvsheet_pattern_free(&handler_state.find);
   free(handler_state.goto_column);
   free(handler_state.clipboard);
