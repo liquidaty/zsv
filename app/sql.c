@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
 // #include <sqlite3.h>
 #include "external/sqlite3/sqlite3.h"
@@ -278,38 +279,34 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.in = NULL;
     }
 
-    FILE *f = NULL;
     char *tmpfn = NULL;
     if (data.input_filename) {
-      f = fopen(data.input_filename, "rb");
+      FILE *f = fopen(data.input_filename, "rb"); // to do: don't open in the first place
       if (!f)
-        fprintf(stderr, "Unable to open %s for reading\n", data.input_filename);
-    } else
-      f = stdin;
-
-    if (f == stdin) {
-      tmpfn = zsv_get_temp_filename("zsq");
-      if (!tmpfn) {
-        fprintf(stderr, "Unable to create temp file name\n");
-      } else {
-        FILE *tmpf = fopen(tmpfn, "wb");
-        if (!tmpf)
-          fprintf(stderr, "Unable to open temp file %s\n", tmpfn);
-        else {
-          char rbuff[1024];
-          size_t bytes_read;
-          while ((bytes_read = fread(rbuff, 1, sizeof(rbuff), stdin)))
-            fwrite(rbuff, 1, bytes_read, tmpf);
-          f = tmpf;
-        }
+        fprintf(stderr, "Unable to open %s for reading\n", data.input_filename), err = 1;
+      else
+        fclose(f);
+    } else if (!(tmpfn = zsv_get_temp_filename("zsq")))
+      fprintf(stderr, "Unable to create temp file name\n"), err = 1;
+    else {
+      FILE *tmpf = fopen(tmpfn, "wb");
+      if (!tmpf)
+        fprintf(stderr, "Unable to open temp file %s\n", tmpfn), err = 1;
+      else {
+        int copy_err = zsv_copy_file_ptr(stdin, tmpf);
+        int close_err = fclose(tmpf);
+        if (ferror(stdin))
+          perror("stdin"), err = 1;
+        else if (copy_err || close_err)
+          fprintf(stderr, "%s: %s\n", tmpfn, strerror(copy_err ? copy_err : errno)), err = 1;
       }
     }
 
-    zsv_csv_writer cw = zsv_writer_new(&writer_opts);
-    if (f && cw) {
-      fclose(f); // to do: don't open in the first place
-      f = NULL;
-
+    // zsv_writer_new reports an output path it cannot open
+    zsv_csv_writer cw = err ? NULL : zsv_writer_new(&writer_opts);
+    if (!cw)
+      err = 1;
+    else {
       unsigned char cw_buff[1024];
       zsv_writer_set_temp_buff(cw, cw_buff, sizeof(cw_buff));
 
@@ -320,12 +317,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         .warn_dupe_rename = dedupe, // non-interactive: emit one-line rename summary on stderr
       };
       struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
-      if (zdb && zdb->rc == SQLITE_OK) {
+      if (!zdb)
+        err = 1; // zsv_sqlite3_db_new reports why
+      else {
         const char *csv_filename = tmpfn ? (const char *)tmpfn : data.input_filename;
 
         // for simplicity, we assume the same opts and custom_prop_handler for every input
         // it may be desirable later to make this customizable for each input
-        if (zsv_sqlite3_add_csv(zdb, csv_filename, opts, custom_prop_handler) == SQLITE_OK) {
+        if (zdb->rc == SQLITE_OK && zsv_sqlite3_add_csv(zdb, csv_filename, opts, custom_prop_handler) == SQLITE_OK) {
           for (struct string_list *sl = data.more_input_filenames; sl; sl = sl->next)
             if (zsv_sqlite3_add_csv(zdb, sl->value, opts, custom_prop_handler) != SQLITE_OK)
               break;
@@ -355,7 +354,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             }
             if (!prefix_end || !prefix_search) {
               err = 1;
-              fprintf(stderr, "Invalid sql: must contain 'from data'");
+              fprintf(stderr, "Invalid sql: must contain 'from data'\n");
             }
           }
 
@@ -374,11 +373,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
               unsigned int next_ix;
               if (sscanf(ix_str, "%u,", &next_ix) == 1) {
                 if (next_ix == 0)
-                  fprintf(stderr, "--join-indexes index must be greater than zero\n");
+                  fprintf(stderr, "--join-indexes index must be greater than zero\n"), err = 1;
                 else if (next_ix > (unsigned)col_count)
                   fprintf(stderr, "Column %u out of range; input has only %i columns\n", next_ix, col_count), err = 1;
                 else if (!sqlite3_column_name(stmt, next_ix - 1))
-                  fprintf(stderr, "Column %u unexpectedly missing name\n", next_ix);
+                  fprintf(stderr, "Column %u unexpectedly missing name\n", next_ix), err = 1;
                 else {
                   struct string_list *tmp = calloc(1, sizeof(**next_joined_column_name));
                   if (!tmp)
@@ -483,11 +482,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         zsv_sqlite3_db_delete(zdb);
       }
     }
-    if (f)
-      fclose(f);
     zsv_sql_finalize(&data);
     zsv_sql_cleanup(&data);
-    zsv_writer_delete(cw);
+    // stdout failures are reported by the command seam; escalate only for -o output, as select does
+    if (cw && zsv_writer_delete(cw) != zsv_writer_status_ok && writer_opts.output_path)
+      fprintf(stderr, "Error writing %s\n", writer_opts.output_path), err = 1;
 
     if (tmpfn) {
       if (unlink(tmpfn))

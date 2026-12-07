@@ -308,15 +308,20 @@ int zsv_copy_file(const char *src, const char *dest) {
 int zsv_copy_filelike_ptr(
   FILE *src, size_t (*freadx)(void *restrict ptr, size_t size, size_t nitems, void *restrict stream), FILE *dest,
   size_t (*fwritex)(const void *restrict ptr, size_t size, size_t nitems, void *restrict stream)) {
+  // on the heap: too big for a small (e.g. wasm) stack
+  const size_t copy_buff_size = 4096 * 16;
+  char *buffer = malloc(copy_buff_size);
+  if (!buffer)
+    return ENOMEM;
   int err = 0;
-  char buffer[4096 * 16];
   size_t bytes_read;
-  while ((bytes_read = freadx(buffer, 1, sizeof(buffer), src)) > 0) {
+  while ((bytes_read = freadx(buffer, 1, copy_buff_size, src)) > 0) {
     if (fwritex(buffer, 1, bytes_read, dest) != bytes_read) {
       err = errno ? errno : -1;
       break;
     }
   }
+  free(buffer);
   return err;
 }
 
