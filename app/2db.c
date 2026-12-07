@@ -175,8 +175,10 @@ static void zsv_2db_delete(zsv_2db_handle data) {
 
   free(data->opts.table_name);
   free(data->db_fn_tmp);
-  if (data->db)
+  if (data->db) { // an open statement makes sqlite3_close fail with SQLITE_BUSY and leak the connection
+    sqlite3_finalize(data->json_parser.insert_stmt);
     sqlite3_close(data->db);
+  }
 
   zsv_2db_columns_delete(&data->json_parser.columns);
   zsv_2db_column_free(&data->json_parser.current_column);
@@ -373,9 +375,10 @@ static int zsv_2db_set_insert_stmt(struct zsv_2db_data *data) {
       if (!(err = zsv_2db_sqlite3_exec_2db(data->db, sqlite3_str_value(create_sql))) &&
           !(data->json_parser.insert_stmt = create_insert_statement(data->db, tname, data->json_parser.col_count))) {
         err = 1;
-        zsv_2db_start_transaction(data);
-      } else
+      } else if (!err) {
         data->json_parser.stmt_colcount = data->json_parser.col_count;
+        zsv_2db_start_transaction(data);
+      }
       sqlite3_free(sqlite3_str_finish(create_sql));
     }
 
@@ -764,8 +767,8 @@ static int zsv_2db_finish(zsv_2db_handle data) {
   if (!err) {
     if (data->db) {
       zsv_2db_end_transaction(data);
-      if (data->json_parser.insert_stmt)
-        sqlite3_finalize(data->json_parser.insert_stmt);
+      sqlite3_finalize(data->json_parser.insert_stmt);
+      data->json_parser.insert_stmt = NULL;
 
       sqlite3_close(data->db);
       data->db = NULL;

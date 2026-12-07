@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sqlite3.h>
 #include <errno.h>
 #include <limits.h>
@@ -47,6 +48,7 @@ static enum zsv_status zsv_overwrite_writer_init(struct zsv_overwrite *data) {
       if (sqlite3_step(query) != SQLITE_DONE) {
         err = zsv_status_error;
         fprintf(stderr, "Failed to step: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
+        sqlite3_finalize(query);
         return err;
       }
     } else {
@@ -62,6 +64,7 @@ static enum zsv_status zsv_overwrite_writer_init(struct zsv_overwrite *data) {
       if (sqlite3_step(query) != SQLITE_DONE) {
         err = zsv_status_error;
         fprintf(stderr, "Failed to step: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
+        sqlite3_finalize(query);
         return err;
       }
       if (query)
@@ -77,8 +80,8 @@ static enum zsv_status zsv_overwrite_writer_init(struct zsv_overwrite *data) {
 
 struct zsv_overwrite *zsv_overwrite_writer_new(struct zsv_overwrite_args *args, struct zsv_overwrite_opts *ctx_opts) {
   struct zsv_overwrite *data = calloc(1, sizeof(*data));
-  data->overwrite = calloc(1, sizeof(*data->overwrite));
-  data->overwrite->old_value = args->overwrite->old_value;
+  if (!data)
+    return NULL;
   data->force = args->force;
   data->all = args->all;
   data->a1 = args->a1;
@@ -93,13 +96,17 @@ struct zsv_overwrite *zsv_overwrite_writer_new(struct zsv_overwrite_args *args, 
   enum zsv_status err = zsv_status_ok;
   if (data->mode == zsvsheet_mode_list) {
     if ((err = (zsv_overwrite_open(data->ctx)))) // use open when it's read-only
-      fprintf(stderr, "Failed to initalize database\n");
+      fprintf(stderr, "Failed to initialize database\n");
   } else {
     if ((err = zsv_overwrite_writer_init(data))) // use init when writing to db
-      fprintf(stderr, "Failed to initalize database\n");
+      fprintf(stderr, "Failed to initialize database\n");
   }
 
-  return err == zsv_status_ok ? data : NULL;
+  if (err != zsv_status_ok) {
+    zsv_overwrite_writer_delete(data);
+    return NULL;
+  }
+  return data;
 }
 
 void zsv_overwrite_writer_delete(struct zsv_overwrite *data) {
@@ -107,14 +114,8 @@ void zsv_overwrite_writer_delete(struct zsv_overwrite *data) {
     if (data->writer)
       zsv_writer_delete(data->writer);
 
-    if (data->all && data->ctx && data->ctx->src)
-      zsv_remove(data->ctx->src);
-
     if (data->ctx)
       zsv_overwrite_context_delete(data->ctx);
-
-    if (data->overwrite && data->mode != zsvsheet_mode_bulk)
-      free(data->overwrite->val.str);
 
     free(data);
   }
@@ -177,6 +178,18 @@ enum zsv_status zsv_overwrite_writer_remove(struct zsv_overwrite *data) {
   enum zsv_status err = zsv_status_ok;
   if (data->all) {
     err = zsv_overwrite_writer_clear(data);
+    // remove --all also deletes the database, once it is closed. In bulk mode (this function
+    // runs once per bulk row) ctx->src names the bulk input file, which stays.
+    if (err == zsv_status_ok && data->mode == zsvsheet_mode_remove) {
+      sqlite3_finalize(data->ctx->sqlite3.stmt);
+      data->ctx->sqlite3.stmt = NULL;
+      sqlite3_close(data->ctx->sqlite3.db);
+      data->ctx->sqlite3.db = NULL;
+      if (zsv_remove(data->ctx->src)) {
+        perror(data->ctx->src);
+        err = zsv_status_error;
+      }
+    }
     return err;
   }
 
@@ -203,16 +216,19 @@ enum zsv_status zsv_overwrite_writer_remove(struct zsv_overwrite *data) {
     if (data->mode == zsvsheet_mode_bulk)
       sqlite3_exec(data->ctx->sqlite3.db, "ROLLBACK", NULL, NULL, NULL);
     fprintf(stderr, "Could not step: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
-    return err;
   }
-  if (query)
-    sqlite3_finalize(query);
+  sqlite3_finalize(query);
   return err;
 }
 
 enum zsv_status zsv_overwrite_writer_bulk(struct zsv_overwrite *data) {
+  char *src = strdup((const char *)data->bulk_file);
+  if (!src) {
+    fprintf(stderr, "Out of memory\n");
+    return zsv_status_memory;
+  }
   free(data->ctx->src);
-  data->ctx->src = (char *)data->bulk_file;
+  data->ctx->src = src;
   if (zsv_overwrite_open(data->ctx) != zsv_status_ok) {
     fprintf(stderr, "Could not open\n");
     return zsv_status_error;
@@ -238,7 +254,6 @@ enum zsv_status zsv_overwrite_writer_clear(struct zsv_overwrite *data) {
     if (sqlite3_step(query) != SQLITE_DONE) {
       err = zsv_status_error;
       fprintf(stderr, "Failed to step: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
-      return err;
     }
   } else {
     err = zsv_status_error;

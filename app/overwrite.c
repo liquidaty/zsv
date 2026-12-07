@@ -18,6 +18,7 @@
 #include <zsv.h>
 #include <zsv/utils/writer.h>
 #include <zsv/utils/cache.h>
+#include <zsv/utils/file.h>
 #include <zsv/utils/overwrite.h>
 #include <zsv/utils/clock.h>
 #include <zsv/utils/overwrite_writer.h>
@@ -100,12 +101,21 @@ static char *row_col_to_a1(size_t col, size_t row) {
   return result;
 }
 
-static int show_all_overwrites(struct zsv_overwrite *data, zsv_csv_writer writer) {
-  zsv_writer_cell(writer, 0, (const unsigned char *)"row", 3, 0);
-  zsv_writer_cell(writer, 0, (const unsigned char *)"column", 6, 0);
+// an A1 address fills one cell where a row and a column fill two
+static void write_overwrites_header(zsv_csv_writer writer, char a1) {
+  if (a1)
+    zsv_writer_cell(writer, 0, (const unsigned char *)"cell", 4, 0);
+  else {
+    zsv_writer_cell(writer, 0, (const unsigned char *)"row", 3, 0);
+    zsv_writer_cell(writer, 0, (const unsigned char *)"column", 6, 0);
+  }
   zsv_writer_cell(writer, 0, (const unsigned char *)"value", 5, 0);
   zsv_writer_cell(writer, 0, (const unsigned char *)"timestamp", 9, 0);
   zsv_writer_cell(writer, 0, (const unsigned char *)"author", 6, 0);
+}
+
+static int show_all_overwrites(struct zsv_overwrite *data, zsv_csv_writer writer) {
+  write_overwrites_header(writer, data->a1);
   struct zsv_overwrite_data odata = {.have = 1};
   while ((data->ctx->next(data->ctx, &odata) == zsv_status_ok) && odata.have) {
     if (data->a1) {
@@ -203,8 +213,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     if (!strcmp(opt, "-f") || !strcmp(opt, "--force")) {
       args.force = 1;
     } else if (!strcmp(opt, "--old-value")) {
-      overwrite.old_value.str = (unsigned char *)strdup(argv[++i]);
-      overwrite.old_value.len = strlen((const char *)overwrite.old_value.str);
+      if (i + 1 < argc) {
+        overwrite.old_value.str = (unsigned char *)argv[++i];
+        overwrite.old_value.len = strlen(argv[i]);
+      } else {
+        fprintf(stderr, "Expected a value after --old-value\n");
+        err = 1;
+      }
     } else if (!strcmp(opt, "--no-timestamp")) {
       overwrite.timestamp = 0;
     } else if (!strcmp(opt, "--A1")) {
@@ -217,9 +232,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       if (argc - i > 2) {
         args.mode = zsvsheet_mode_add;
         err = zsv_overwrite_parse_pos(&overwrite, argv[++i]);
-        overwrite.val.str = (unsigned char *)strdup(argv[++i]);
-        overwrite.val.len = strlen((const char *)overwrite.val.str);
-        if (err || !overwrite.val.str) {
+        overwrite.val.str = (unsigned char *)argv[++i];
+        overwrite.val.len = strlen(argv[i]);
+        if (err) {
           fprintf(stderr, "Expected row, column, and value\n");
           err = 1;
         }
@@ -244,7 +259,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     } else if (!strcmp(opt, "bulk-add")) {
       if (argc - i > 1) {
         args.mode = zsvsheet_mode_bulk;
-        args.bulk_file = (unsigned char *)strdup(argv[++i]);
+        args.bulk_file = (unsigned char *)argv[++i];
         args.next = zsv_overwrite_writer_add;
       } else {
         fprintf(stderr, "Expected overwrite filename\n");
@@ -253,7 +268,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     } else if (!strcmp(opt, "bulk-remove")) {
       if (argc - i > 1) {
         args.mode = zsvsheet_mode_bulk;
-        args.bulk_file = (unsigned char *)strdup(argv[++i]);
+        args.bulk_file = (unsigned char *)argv[++i];
         args.next = zsv_overwrite_writer_remove;
       } else {
         fprintf(stderr, "Expected overwrite filename\n");
@@ -273,7 +288,21 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   char *overwrites_fn =
     (char *)zsv_cache_filepath((const unsigned char *)args.filepath, zsv_cache_type_overwrite, 0, 0);
   ctx_opts.src = (char *)overwrites_fn;
-  struct zsv_overwrite *data = zsv_overwrite_writer_new(&args, &ctx_opts);
+  struct zsv_overwrite *data = NULL;
+  int open_err = 0;
+  if (!err && args.mode == zsvsheet_mode_list && overwrites_fn && !zsv_file_readable(overwrites_fn, &open_err, NULL) &&
+      open_err == ENOENT) {
+    // no overwrites saved yet: the list is the header alone
+    struct zsv_csv_writer_options writer_opts = {0};
+    zsv_csv_writer writer = zsv_writer_new(&writer_opts);
+    if (!writer)
+      err = 1;
+    else {
+      write_overwrites_header(writer, args.a1);
+      zsv_writer_delete(writer);
+    }
+  } else if (!err && !(data = zsv_overwrite_writer_new(&args, &ctx_opts)))
+    err = 1; // zsv_overwrite_writer_new reports why
   free(overwrites_fn);
 
   if (!err && data) {
