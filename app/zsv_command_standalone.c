@@ -11,6 +11,7 @@ int main(int argc, const char *argv[]) {
   enum zsv_status stat = zsv_args_to_opts(argc, argv, &argc, argv, &opts);
   if (stat != zsv_status_ok)
     return stat;
+  zsv_opts_set_cmd_engine(&opts, APPNAME);
   return ZSV_MAIN_FUNC(ZSV_COMMAND)(argc, argv, &opts, NULL);
 #endif
 }

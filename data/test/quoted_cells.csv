@@ -1,0 +1,19 @@
+id,"col a","say ""hi""",v
+1," x  y1 ","he said ""no""",plain1
+1,"",z,"line
+break"
+2," x  y2 ","he said ""no""",plain2
+2,"",z,"line
+break"
+3," x  y3 ","he said ""no""",plain3
+3,"",z,"line
+break"
+4," x  y4 ","he said ""no""",plain4
+4,"",z,"line
+break"
+5," x  y5 ","he said ""no""",plain5
+5,"",z,"line
+break"
+6," x  y6 ","he said ""no""",plain6
+6,"",z,"line
+break"

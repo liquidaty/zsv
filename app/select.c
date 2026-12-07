@@ -707,6 +707,24 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   if (data.use_header_indexes && (stat = zsv_select_check_exclusions_are_indexes(&data)))
     goto zsv_select_main_done;
 
+  // these options read cell values, which the fast engine stores raw (quotes kept); with a delimiter other than
+  // a comma, only compat marks a cell holding a comma for quoting; with '"' as the malformed-UTF-8 replacement,
+  // replaced bytes in a raw cell would read as quoting (see zsv_opts_set_cmd_engine in app/utils/arg.c)
+  if ((data.search_strings || (data.opts->delimiter && data.opts->delimiter != ',') ||
+       data.opts->malformed_utf8_replace == '"'
+#ifdef HAVE_PCRE2_8
+       || data.search_regexs
+#endif
+       || data.embedded_lineend || data.clean_white || data.unescape || data.distinct == ZSV_SELECT_DISTINCT_MERGE) &&
+      data.opts->scan_engine != ZSV_SCAN_ENGINE_COMPAT) {
+    if (data.opts->scan_engine == ZSV_SCAN_ENGINE_FAST && data.opts->verbose)
+      fprintf(
+        stderr,
+        "Note: select -t, -O, -u '\"', search, -e, -w, --unescape and --merge do not support --parser fast; using "
+        "compat\n");
+    data.opts->scan_engine = ZSV_SCAN_ENGINE_COMPAT;
+  }
+
 #ifndef ZSV_NO_PARALLEL
   if (data.num_chunks > 1) {
     enum zsv_chunk_status chstat = zsv_chunkable(data.input_path, data.opts);

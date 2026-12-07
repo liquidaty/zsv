@@ -31,9 +31,9 @@ enum zsv_status {
   zsv_status_nonstandard_csv,
   /* `overflow_error` is set and a row exceeded `max_columns` or the parse
    * buffer. Returned by zsv_parse_more() / zsv_parse_bytes() / zsv_next_row() when found
-   * mid-parse (zsv_finish() then returns zsv_status_cancelled), or by
-   * zsv_finish() when found in the final row. After this status, call only
-   * zsv_finish() and zsv_delete() */
+   * mid-parse, or by zsv_finish() when found in the final row. Each later zsv_parse_more(),
+   * zsv_parse_bytes() or zsv_next_row() call, and the first zsv_finish() call, returns it
+   * again. After this status, call only zsv_finish() and zsv_delete() */
   zsv_status_overflow,
   zsv_status_done = 100
 #ifdef ZSV_EXTRAS
@@ -94,7 +94,7 @@ typedef int (*zsv_generic_seek)(void *, long, int);
  * progress callback function signature
  * @param context pointer set in parser opts.progress.ctx
  * @param cumulative_row_count number of input rows read so far
- * @return zero to continue processing, non-zero to cancel parse
+ * @return non-zero to cancel the parse; zero leaves an earlier zsv_abort() in effect
  */
 typedef int (*zsv_progress_callback)(void *ctx, size_t cumulative_row_count);
 
@@ -129,6 +129,11 @@ struct zsv_opt_overwrite {
 };
 
 #endif
+
+/* zsv_opts.scan_engine values */
+#define ZSV_SCAN_ENGINE_DEFAULT 0
+#define ZSV_SCAN_ENGINE_FAST 3
+#define ZSV_SCAN_ENGINE_COMPAT 255
 
 struct zsv_opts {
   /**
@@ -252,7 +257,8 @@ struct zsv_opts {
   char only_crlf_rowend;
 #endif
   /**
-   * scan engine: 0 = default, 3 = fast (branchless SIMD)
+   * scan engine: ZSV_SCAN_ENGINE_DEFAULT, ZSV_SCAN_ENGINE_FAST (branchless SIMD; stores quoted cells
+   * raw, see zsv/utils/cell_unquote.h) or ZSV_SCAN_ENGINE_COMPAT
    *
    * cli option: --parser <default|fast|compat>
    */

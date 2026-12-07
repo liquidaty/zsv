@@ -1,0 +1,4 @@
+1," x  y1 ","he said ""no""",plain1
+1," x  y1 ","he said ""no""",plain1
+Row 1 column count (3) differs from header (2): "x ""y"" 0123456789012345678901234567890123456789012345678901234567890",2,3
+Note: 2json does not support --parser fast; using compat

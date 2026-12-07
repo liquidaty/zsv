@@ -166,8 +166,8 @@ struct zsv_scanner {
 #define ZSV_MODE_DELIM 0
 #define ZSV_MODE_FIXED 1
 #define ZSV_MODE_DELIM_PULL 2
-#define ZSV_MODE_DELIM_FAST 3
-#define ZSV_MODE_COMPAT 255
+#define ZSV_MODE_DELIM_FAST ZSV_SCAN_ENGINE_FAST
+#define ZSV_MODE_COMPAT ZSV_SCAN_ENGINE_COMPAT
   unsigned char mode;
   struct {
     unsigned *offsets; // 0-based position of each cell end. offset[0] = end of first cell
@@ -187,6 +187,7 @@ struct zsv_scanner {
     unsigned char *buff;
     size_t bytes_read;
     size_t row_used;
+    size_t inserted_len; // the inserted header row's bytes, out of cum_scanned_length before the next input read
     unsigned char now;
   } pull;
 
@@ -442,14 +443,35 @@ static enum zsv_status zsv_cancelled_status(const struct zsv_scanner *scanner) {
   return scanner->overflow_failed ? zsv_status_overflow : zsv_status_cancelled;
 }
 
-__attribute__((always_inline)) static inline enum zsv_status row_dl(struct zsv_scanner *scanner) {
+/*
+ * Pass the row to the row handler, after reporting any column overflow
+ */
+__attribute__((always_inline)) static inline void row_dl_handle(struct zsv_scanner *scanner) {
   if (VERY_UNLIKELY(scanner->row.overflow))
     zsv_row_overflow(scanner);
   if (VERY_LIKELY(scanner->opts.row_handler != NULL)) // TO DO: disallow row_handler to be null; if null, set to dummy
     scanner->opts.row_handler(scanner->opts.ctx);
-    // Note: scanner->data_row_count will be incremented AFTER this call
-    //       in order to accommodate pull parsing, in which case incrementing here
-    //       would be too early
+  // Note: scanner->data_row_count will be incremented AFTER this call
+  //       in order to accommodate pull parsing, in which case incrementing here
+  //       would be too early
+}
+
+/*
+ * After the row handler: zsv_status_cancelled if aborted, else clear the row
+ */
+__attribute__((always_inline)) static inline enum zsv_status row_dl_done(struct zsv_scanner *scanner) {
+  if (VERY_UNLIKELY(scanner->abort))
+    return zsv_status_cancelled;
+  scanner->have_cell = 0;
+  scanner->row.used = 0;
+  return zsv_status_ok;
+}
+
+/*
+ * Row end: the row handler, then the row count (progress callback, max_rows)
+ */
+__attribute__((always_inline)) static inline enum zsv_status row_dl(struct zsv_scanner *scanner) {
+  row_dl_handle(scanner);
 #ifdef ZSV_EXTRAS
   scanner->progress.cum_row_count++;
   if (VERY_UNLIKELY(scanner->opts.progress.rows_interval &&
@@ -468,8 +490,10 @@ __attribute__((always_inline)) static inline enum zsv_status row_dl(struct zsv_s
       } else
         ok = 0;
     }
+    // a nonzero return aborts; 0 keeps an earlier zsv_abort()
     if (ok && scanner->opts.progress.callback)
-      scanner->abort = scanner->opts.progress.callback(scanner->opts.progress.ctx, scanner->progress.cum_row_count);
+      scanner->abort |=
+        scanner->opts.progress.callback(scanner->opts.progress.ctx, scanner->progress.cum_row_count) != 0;
 #ifndef NDEBUG
     if (scanner->abort)
       scanner->errprintf(scanner->errf, "ZSV parsing aborted at %zu\n", scanner->progress.cum_row_count);
@@ -484,11 +508,7 @@ __attribute__((always_inline)) static inline enum zsv_status row_dl(struct zsv_s
   }
 
 #endif
-  if (VERY_UNLIKELY(scanner->abort))
-    return zsv_status_cancelled;
-  scanner->have_cell = 0;
-  scanner->row.used = 0;
-  return zsv_status_ok;
+  return row_dl_done(scanner);
 }
 
 __attribute__((always_inline)) static inline enum zsv_status cell_and_row_dl(struct zsv_scanner *scanner,
@@ -626,7 +646,7 @@ static void apply_callbacks(struct zsv_scanner *scanner) {
     scanner->opts.row_handler(scanner->opts.ctx);
 }
 
-static void set_callbacks(struct zsv_scanner *scanner);
+static void set_callbacks(struct zsv_scanner *scanner, char enter_data);
 
 /*
  * Turn skip_cells off. From a row handler called by the skip-cells loop, the loop parses the
@@ -661,7 +681,7 @@ static void skip_to_first_row_w_data(void *ctx) {
       scanner->errprintf(scanner->errf, "Warning: skipped %zu empty header rows; suggest using:\n  --skip-head %zu\n",
                          scanner->empty_header_rows, scanner->empty_header_rows + scanner->opts_orig.rows_to_ignore);
     }
-    set_callbacks(scanner);
+    set_callbacks(scanner, 1);
     apply_callbacks(scanner);
   } else // entire row was empty
     scanner->empty_header_rows++;
@@ -672,7 +692,7 @@ static void ignore_header_rows(void *ctx) {
   if (scanner->opts.rows_to_ignore)
     scanner->opts.rows_to_ignore--;
   if (!scanner->opts.rows_to_ignore)
-    set_callbacks(scanner);
+    set_callbacks(scanner, 1);
 }
 
 static void collate_header_row(void *ctx) {
@@ -696,7 +716,7 @@ static void collate_header_row(void *ctx) {
 
   if (!scanner->opts.header_span) {
     // finished with header; combine all rows into a single row
-    set_callbacks(scanner);
+    set_callbacks(scanner, 1);
     if (scanner->collate_header) {
       size_t offset = 0;
       for (size_t i = 0; i < scanner->collate_header->column_count; i++) {
@@ -717,7 +737,11 @@ static void collate_header_row(void *ctx) {
   }
 }
 
-static void set_callbacks(struct zsv_scanner *scanner) {
+/*
+ * Install the row handlers for the current header phase. enter_data: the header phases end here, so
+ * restart the row count and store cells for the caller's header row
+ */
+static void set_callbacks(struct zsv_scanner *scanner, char enter_data) {
   if (scanner->opts.rows_to_ignore) {
     scanner->opts.row_handler = ignore_header_rows;
     scanner->opts.cell_handler = NULL;
@@ -737,8 +761,10 @@ static void set_callbacks(struct zsv_scanner *scanner) {
     else
 #endif
       scanner->get_cell = zsv_get_cell_1;
-    scanner->data_row_count = 0;
-    zsv_skip_cells_off(scanner);
+    if (enter_data) {
+      scanner->data_row_count = 0;
+      zsv_skip_cells_off(scanner);
+    }
     scanner->opts.row_handler = scanner->opts_orig.row_handler;
     scanner->opts.cell_handler = scanner->opts_orig.cell_handler;
     scanner->opts.ctx = scanner->opts_orig.ctx;
@@ -752,9 +778,7 @@ static void zsv_throwaway_row(void *ctx) {
       scanner->opts.overflow_row_handler(ctx); // the parser, not opts.ctx (see common.h)
   }
   scanner->buffer_exceeded = 0;
-  size_t data_row_count = scanner->data_row_count; // set_callbacks() resets it for a header row
-  set_callbacks(ctx);
-  scanner->data_row_count = data_row_count;
+  set_callbacks(scanner, 0); // the phase in effect before the cut row
 }
 
 #ifdef ZSV_EXTRAS
@@ -865,7 +889,8 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
     scanner->opts_orig = *opts;
     if (!scanner->opts.max_columns)
       scanner->opts.max_columns = 1024;
-    set_callbacks(scanner);
+    scanner->get_cell = zsv_get_cell_1; // header phases: overflow_row_handler can read a cut row's cells
+    set_callbacks(scanner, 1);
     if ((scanner->row.allocated = scanner->opts.max_columns) &&
         (scanner->row.cells = calloc(scanner->row.allocated, sizeof(*scanner->row.cells)))) {
 #ifdef ZSV_EXTRAS

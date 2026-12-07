@@ -67,7 +67,7 @@ help:
 	@echo "#    make test # run all tests"
 	@echo "#    make test-parallel-1|test-parallel-2|test-parallel-3 # run individual tests"
 
-test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7
+test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8
 
 test-parallel-1: $(SELECT_EXE) ../worldcitiespop_mil.csv
 	@${TEST_INIT}
@@ -135,17 +135,28 @@ test-parallel-6: $(COUNT_EXE) ../worldcitiespop_mil.csv
 	done) && ${TEST_PASS} || ${TEST_FAIL}
 	@rm -f ${TMP_DIR}/$@.crlf.csv ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel ${TMP_DIR}/$@.err
 
-# count -j N applies the header options (-R, -d) once, as a serial count does, under either parser,
-# with no chunk re-parsed for a wrong split. (-0 is not covered: its inserted row's bytes count in
-# zsv_cum_scanned_length, so -j splits after it are late)
+# count -j N applies the header options (-R, -d, -0) once, as a serial count does, under either
+# parser, with no chunk re-parsed for a wrong split
 test-parallel-7: $(COUNT_EXE) ../worldcitiespop_mil.csv
 	@${TEST_INIT}
-	@(for p in fast compat; do for o in "-R 3" "-d 2"; do \
+	@(for p in fast compat; do for o in "-R 3" "-d 2" "-0 h1,h2,h3,h4,h5,h6,h7"; do \
 	  ${COUNT_EXE} --parser $$p $$o ../worldcitiespop_mil.csv > ${TMP_DIR}/$@.serial || exit 1; \
 	  ${COUNT_EXE} --parser $$p $$o -j 4 -v ../worldcitiespop_mil.csv > ${TMP_DIR}/$@.parallel 2>${TMP_DIR}/$@.err && \
 	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel && ! grep -q 'Overlap detected' ${TMP_DIR}/$@.err || exit 1; \
 	done; done) && ${TEST_PASS} || ${TEST_FAIL}
 	@rm -f ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel ${TMP_DIR}/$@.err
+
+# select -0 -j N gives the serial output byte for byte, under either parser: the inserted header
+# row's bytes are not counted as input, so every chunk starts at a row start
+test-parallel-8: $(SELECT_EXE) ../worldcitiespop_mil.csv
+	@${TEST_INIT}
+	@(for p in fast compat; do \
+	  ${SELECT_EXE} --parser $$p -0 h1,h2,h3,h4,h5,h6,h7 ../worldcitiespop_mil.csv > ${TMP_DIR}/$@.$$p.serial || exit 1; \
+	  ${SELECT_EXE} --parser $$p -0 h1,h2,h3,h4,h5,h6,h7 -j 4 ../worldcitiespop_mil.csv > ${TMP_DIR}/$@.$$p.parallel || exit 1; \
+	done)
+	@${CMP} ${TMP_DIR}/$@.fast.serial ${TMP_DIR}/$@.fast.parallel && ${TEST_PASS} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.compat.serial ${TMP_DIR}/$@.compat.parallel && ${TEST_PASS} || ${TEST_FAIL}
+	@rm -f ${TMP_DIR}/$@.fast.serial ${TMP_DIR}/$@.fast.parallel ${TMP_DIR}/$@.compat.serial ${TMP_DIR}/$@.compat.parallel
 
 clean:
 	rm -rf ${TMP_DIR}

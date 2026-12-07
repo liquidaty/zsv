@@ -281,9 +281,12 @@ ZSV_EXPORT
 void zsv_set_skip_cells(zsv_parser parser, int skip);
 
 /**
- * Abort parsing. After this function is called, no further
- * `row_handler()` or `cell_handler()` calls will be made, and parse functions
- * will return zsv_status_cancelled
+ * Abort parsing. After this function is called, the parser makes no
+ * `row_handler()` or `cell_handler()` call for a later row, and parse functions
+ * return zsv_status_cancelled (zsv_status_overflow after an `overflow_error`
+ * failure; zsv_next_row() returns zsv_status_done if the `max_rows` limit had
+ * already ended the parse). Called from a `cell_handler()`, the rest of that
+ * row's cells and its `row_handler()` may still be called
  */
 ZSV_EXPORT
 void zsv_abort(zsv_parser);
@@ -294,7 +297,10 @@ void zsv_abort(zsv_parser);
 ZSV_EXPORT size_t zsv_scanned_length(zsv_parser);
 
 /**
- * @return cumulative number of bytes scanned across all requests by this parser
+ * @return cumulative number of input bytes scanned across all requests by this parser. A row inserted
+ * by opts.insert_header_row is not input: its bytes are not counted, and the value inside its row
+ * handler (or, for zsv_next_row() and for a parse that reads no input, until the next input is read)
+ * is not an input position
  */
 ZSV_EXPORT size_t zsv_cum_scanned_length(zsv_parser parser);
 
@@ -351,7 +357,7 @@ ZSV_EXPORT void zsv_opts_delete(struct zsv_opts *);
  * To use pull parsing, do not use row or cell handlers, handler context
  * or zsv_parse_more(). Instead, call zsv_next_row() until a non-ok result
  * @param  parser parser handle
- * @return zsv_status_ok on success, other status code on error
+ * @return zsv_status_row for each row, then zsv_status_done at the end of input, or another status on error
  */
 ZSV_EXPORT
 enum zsv_status zsv_next_row(zsv_parser parser);

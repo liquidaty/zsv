@@ -56,7 +56,10 @@ static const char *common_options[] = {
   "                           : select parser engine. 'fast' uses branchless SIMD",
   "                             (aarch64 NEON or x86-64 AVX2/SSE2).",
   "                             'compat' uses the scalar engine that works with",
-  "                             all CSV including non-4180-compliant quoting",
+  "                             all CSV including non-4180-compliant quoting.",
+  "                             Only select, count, check, echo and 2tsv use 'fast';",
+  "                             other commands, and select and echo with a non-comma",
+  "                             delimiter or a value-reading option, use compat.",
   "  -v,--verbose             : verbose output",
   NULL,
 };

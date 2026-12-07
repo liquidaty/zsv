@@ -87,6 +87,14 @@ void zsv_set_default_completed_callback(zsv_completed_callback cb, void *ctx);
 enum zsv_status zsv_args_to_opts(int argc, const char *argv[], int *argc_out, const char **argv_out,
                                  struct zsv_opts *opts_out);
 
+/**
+ * Set opts->scan_engine for command cmd. The fast engine stores quoted cells raw (quotes kept; see
+ * zsv/utils/cell_unquote.h): only select, count, check, echo and 2tsv (which unquotes them) handle
+ * that, so every other command parses with ZSV_SCAN_ENGINE_COMPAT (with a note on stderr if --parser
+ * fast and -v were given)
+ */
+void zsv_opts_set_cmd_engine(struct zsv_opts *opts, const char *cmd);
+
 enum zsv_arg_match {
   zsv_arg_none = 0, /* not a common option: the caller handles argv[*arg_i] */
   zsv_arg_ok,       /* applied to opts */

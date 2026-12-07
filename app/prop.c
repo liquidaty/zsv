@@ -967,8 +967,10 @@ int ZSV_MAIN_NO_OPTIONS_FUNC(ZSV_COMMAND)(int m_argc, const char *m_argv[]) {
         struct zsv_opts zsv_opts;
         if (zsv_args_to_opts(m_argc, m_argv, &m_argc, m_argv, &zsv_opts) != zsv_status_ok)
           err = 1;
-        else
+        else {
+          zsv_opts_set_cmd_engine(&zsv_opts, "prop"); // property detection reads header cell values
           err = zsv_prop_execute_default(filepath, &zsv_opts, opts);
+        }
       } break;
       }
     }

@@ -62,6 +62,7 @@ Optional features:
   --default-parser=fast|compat
                           set the default parsing engine when --parser is
                           not specified on the command line [compat]
+                          ('fast' applies to select, count, check, echo and 2tsv only)
   --parallel-tempfile     use temp files + sendfile for parallel select
                           output merge instead of in-memory buffers.
                           May be faster on systems with fast local storage [no]

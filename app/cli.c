@@ -510,6 +510,7 @@ static enum zsv_ext_status run_extension(int argc, const char *argv[], struct zs
         execution_context_free(&ctx);
         return zsv_ext_status_other; // error already printed
       }
+      zsv_opts_set_cmd_engine(&opts, argv[1]);
       zsv_set_default_opts(opts);
       // need a corresponding zsv_set_default_custom_prop_handler?
 
@@ -623,8 +624,10 @@ static int zsv_cli_run(int argc, const char *argv[]) {
 
       struct zsv_opts opts;
       enum zsv_status stat = zsv_args_to_opts(argc, argv, &argc, argv, &opts);
-      if (stat == zsv_status_ok)
+      if (stat == zsv_status_ok) {
+        zsv_opts_set_cmd_engine(&opts, builtin->name);
         return builtin->cmd(argc - 1, argc > 1 ? &argv[1] : NULL, &opts, NULL);
+      }
       return stat;
     }
   }

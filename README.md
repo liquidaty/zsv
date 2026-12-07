@@ -111,6 +111,14 @@ When it meets non-standard quoting such as an unescaped quote in an unquoted fie
 parser, at compat speed. For such data, use the default compat parser, which handles all
 real-world CSV the same way spreadsheet programs do.
 
+The fast parser keeps the quotes of a quoted cell (it does not copy the cell to unquote it).
+`count`, `check`, `select`, `echo` and `2tsv` handle such cells (`select` and `echo` write them as
+read; `2tsv` unquotes them), so only they use it; other commands, including extension commands,
+parse with the compat parser (`-v` notes this when `--parser fast` is given). `select`, `echo`
+and `2tsv` also use the compat parser with `-u '"'`; `select` and `echo` also with a delimiter
+other than a comma (`-t`, `-O`), `select` with `-s`, `--regex-search`, `-e`, `-w`, `--unescape` or
+`--merge`, and `echo` with `--trim`, `--trim-columns`, `--contiguous` or `--skip-until`.
+
 ## Parallel parsing
 Either the fast or compat parser can be combined with `--parallel` for multi-threaded parsing:
 

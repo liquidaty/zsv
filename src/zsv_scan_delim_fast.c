@@ -171,8 +171,10 @@ __attribute__((noinline)) static enum zsv_status fast_row_end_slow(struct zsv_sc
       } else
         ok = 0;
     }
+    // a nonzero return aborts; 0 keeps an earlier zsv_abort()
     if (ok && scanner->opts.progress.callback)
-      scanner->abort = scanner->opts.progress.callback(scanner->opts.progress.ctx, scanner->progress.cum_row_count);
+      scanner->abort |=
+        scanner->opts.progress.callback(scanner->opts.progress.ctx, scanner->progress.cum_row_count) != 0;
   }
   if (VERY_UNLIKELY(scanner->progress.max_rows > 0)) {
     if (VERY_UNLIKELY(scanner->progress.cum_row_count == scanner->progress.max_rows)) {

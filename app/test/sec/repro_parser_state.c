@@ -15,6 +15,15 @@
  *   parse-bytes-insert: zsv_parse_bytes() delivers opts.insert_header_row first
  *   caller-buff: a caller buffer under the minimum is rejected; at or above it, max_row_size is
  *             ignored and nothing is written past the buffer
+ *   insert-offset: with an inserted header row, zsv_cum_scanned_length() counts input bytes only
+ *   cut-skip: a row cut at the buffer size leaves skip_cells as it was, and is reported once
+ *   finish-bytes: zsv_finish() after zsv_parse_bytes() gives the rows zsv_parse_more() gives
+ *   cut-pull: zsv_next_row() gives the rows zsv_parse_more() gives when rows are cut at the buffer size;
+ *             a cut row counts once toward max_rows and the progress count, and both stop at the same row
+ *   pull-abort: after zsv_abort(), zsv_next_row() returns no further row, then zsv_status_cancelled,
+ *             also after the last row of input with no final newline; at the max_rows limit, done
+ *   push-abort: after zsv_abort() or max_rows, no parse function reads input or calls a handler for a
+ *             later row; they return zsv_status_cancelled (overflow after an overflow_error abort)
  */
 
 #include <limits.h> // UINT_MAX
@@ -293,23 +302,6 @@ static int test_skip_off_then_stray_quote(void) {
 
 /* ---- skip_cells handoff ---- */
 
-static size_t read_nothing(void *buff, size_t n, size_t size, void *in) {
-  (void)buff, (void)n, (void)size, (void)in;
-  return 0;
-}
-
-/*
- * End input given to zsv_parse_bytes() as zsv_parse_more() does at end of file, then finish.
- * (zsv_finish() straight after zsv_parse_bytes() input that ends in a row end adds an empty row)
- */
-static enum zsv_status finish_bytes(zsv_parser p) {
-  zsv_set_read(p, read_nothing);
-  enum zsv_status stat = zsv_parse_more(p);
-  if (stat != zsv_status_no_more_input && stat != zsv_status_ok)
-    return stat;
-  return zsv_finish(p);
-}
-
 struct handoff_ctx {
   zsv_parser p;
   size_t rows;
@@ -389,7 +381,7 @@ static int handoff_parse(struct handoff_run *r, const unsigned char *input, size
   for (size_t off = 0; off < len && r->stat == zsv_status_ok; off += chunk)
     r->stat = zsv_parse_bytes(handoff.p, input + off, len - off < chunk ? len - off : chunk);
   if (r->stat == zsv_status_ok)
-    r->stat = finish_bytes(handoff.p);
+    r->stat = zsv_finish(handoff.p);
   zsv_delete(handoff.p);
   return 0;
 }
@@ -546,7 +538,7 @@ static size_t crlf_skip_count(const unsigned char *input, size_t n, size_t chunk
   crlf_rows = 0;
   for (size_t off = 0; off < n; off += chunk)
     zsv_parse_bytes(p, input + off, n - off < chunk ? n - off : chunk);
-  finish_bytes(p);
+  zsv_finish(p);
   zsv_delete(p);
   return crlf_rows;
 }
@@ -611,10 +603,884 @@ static int test_parse_bytes_insert(void) {
       return fail("parse-bytes-insert: zsv_new");
     enum zsv_status stat = zsv_parse_bytes(x.p, (const unsigned char *)"1,2\n3,4\n", 8);
     if (stat == zsv_status_ok)
-      stat = finish_bytes(x.p);
+      stat = zsv_finish(x.p);
     zsv_delete(x.p);
     if (stat != zsv_status_ok || x.rows != 3 || x.cells != 2 || strcmp(x.cell[0], "h1") || strcmp(x.cell[1], "h2"))
       return fail("parse-bytes-insert: inserted header not the first row");
+  }
+  return 0;
+}
+
+/* ---- input from memory through zsv_parse_more() ---- */
+
+struct mem_input {
+  const unsigned char *s;
+  size_t len, pos;
+};
+
+static size_t mem_read(void *buff, size_t n, size_t size, void *in) {
+  struct mem_input *m = in;
+  size_t want = n * size, left = m->len - m->pos;
+  if (want > left)
+    want = left;
+  memcpy(buff, m->s + m->pos, want);
+  m->pos += want;
+  return want;
+}
+
+enum parse_mode {
+  PARSE_MORE,
+  PARSE_BYTES,
+  PARSE_PULL
+};
+
+/* parse all of input with zsv_parse_more(), zsv_parse_bytes() or zsv_next_row(), then zsv_finish() */
+static enum zsv_status parse_all(zsv_parser p, enum parse_mode mode, struct mem_input *in, void (*pull_row)(void)) {
+  enum zsv_status stat = zsv_status_ok;
+  switch (mode) {
+  case PARSE_MORE:
+    while ((stat = zsv_parse_more(p)) == zsv_status_ok)
+      ;
+    break;
+  case PARSE_BYTES:
+    stat = zsv_parse_bytes(p, in->s, in->len);
+    break;
+  case PARSE_PULL:
+    while ((stat = zsv_next_row(p)) == zsv_status_row)
+      pull_row();
+    return stat == zsv_status_done ? zsv_status_ok : stat; // zsv_next_row() finishes at end of input
+  }
+  if (stat != zsv_status_ok && stat != zsv_status_no_more_input)
+    return stat;
+  return zsv_finish(p);
+}
+
+static int quiet_errprintf(void *ctx, const char *format, ...) {
+  (void)ctx;
+  (void)format;
+  return 0;
+}
+
+static const unsigned char parse_engines[] = {ZSV_MODE_COMPAT
+#ifdef ZSV_FAST_PARSER_AVAILABLE
+                                              ,
+                                              ZSV_MODE_DELIM_FAST
+#endif
+};
+
+/* ---- zsv_cum_scanned_length() after an inserted header row ---- */
+
+#define OFFSET_ROWS 700 // input over BUFF_SIZE: offsets across buffer reads
+
+struct offset_ctx {
+  zsv_parser p;
+  size_t rows;
+  size_t cum[OFFSET_ROWS + 2];
+};
+
+static struct offset_ctx offset;
+
+static void offset_row(void *ctx) {
+  (void)ctx;
+  if (offset.rows < sizeof(offset.cum) / sizeof(offset.cum[0]))
+    offset.cum[offset.rows] = zsv_cum_scanned_length(offset.p);
+  offset.rows++;
+}
+
+static void offset_pull_row(void) {
+  offset_row(NULL);
+}
+
+static size_t offset_abort_at;
+
+#ifdef ZSV_EXTRAS
+static int offset_progress(void *ctx, size_t cumulative_row_count) {
+  (void)ctx;
+  return cumulative_row_count == offset_abort_at;
+}
+#endif
+
+// stop_at: if not 0, end the parse at that row count, by the max_rows limit or (by_abort) a progress abort
+static int offset_run(unsigned char engine, enum parse_mode mode, const char *insert, size_t stop_at, int by_abort,
+                      const unsigned char *input, size_t len, struct offset_ctx *out) {
+  struct mem_input in = {input, len, 0};
+  memset(&offset, 0, sizeof(offset));
+  struct zsv_opts opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.scan_engine = engine;
+  opts.insert_header_row = insert;
+  offset_abort_at = 0;
+#ifdef ZSV_EXTRAS
+  if (!by_abort)
+    opts.max_rows = stop_at;
+  else if ((offset_abort_at = stop_at)) {
+    opts.progress.rows_interval = 1;
+    opts.progress.callback = offset_progress;
+  }
+#else
+  (void)stop_at, (void)by_abort;
+#endif
+  opts.buffsize = BUFF_SIZE;
+  opts.max_row_size = BUFF_SIZE / 2;
+  opts.row_handler = offset_row;
+  opts.errprintf = quiet_errprintf;
+  opts.read = mem_read;
+  opts.stream = &in;
+  if (!(offset.p = zsv_new(&opts)))
+    return fail("insert-offset: zsv_new");
+  enum zsv_status stat = parse_all(offset.p, mode, &in, offset_pull_row);
+  zsv_delete(offset.p);
+  *out = offset;
+#ifdef ZSV_EXTRAS
+  if (stop_at && stat == (by_abort ? zsv_status_cancelled : zsv_status_max_rows_read))
+    return 0; // zsv_parse_more() stopped at the limit; zsv_next_row() reports done
+#endif
+  return stat == zsv_status_ok ? 0 : fail("insert-offset: parse failed");
+}
+
+// with an inserted header, each input row reports the input offset it reports without one; the inserted
+// rows report their own offsets (the inserted text's length), also when the row limit or a progress abort ends the
+// parse there
+static int test_insert_offset(void) {
+  static unsigned char input[OFFSET_ROWS * 16];
+  size_t len = (size_t)snprintf((char *)input, sizeof(input), "a,b\n");
+  for (int r = 1; r < OFFSET_ROWS; r++)
+    len += (size_t)snprintf((char *)input + len, sizeof(input) - len, "%d,x%d\n", r * 7, r);
+  for (size_t e = 0; e < sizeof(parse_engines); e++)
+    for (enum parse_mode m = PARSE_MORE; m <= PARSE_PULL; m++) {
+      struct offset_ctx plain, inserted;
+      if (offset_run(parse_engines[e], m, NULL, 0, 0, input, len, &plain) ||
+          offset_run(parse_engines[e], m, "h1,h2", 0, 0, input, len, &inserted))
+        return 1;
+      if (plain.rows != OFFSET_ROWS || inserted.rows != OFFSET_ROWS + 1)
+        return fail("insert-offset: row count");
+      if (inserted.cum[0] != strlen("h1,h2")) // in every mode
+        return fail("insert-offset: offset at the inserted header row");
+      for (size_t r = 0; r < OFFSET_ROWS; r++)
+        if (inserted.cum[r + 1] != plain.cum[r])
+          return fail("insert-offset: inserted header bytes counted as input");
+#ifdef ZSV_EXTRAS
+      for (int by_abort = 0; by_abort < 2; by_abort++) {
+        struct offset_ctx one, two, first;
+        if (offset_run(parse_engines[e], m, "h1,h2", 1, by_abort, input, len, &one) ||
+            offset_run(parse_engines[e], m, "h1\nh2", 2, by_abort, input, len, &two) ||
+            offset_run(parse_engines[e], m, "h1,h2", 2, by_abort, input, len, &first))
+          return 1;
+        if (one.rows != 1 || one.cum[0] != strlen("h1,h2") || two.rows != 2 || two.cum[0] != strlen("h1") ||
+            two.cum[1] != strlen("h1\nh2") || first.rows != 2 || first.cum[1] != plain.cum[0])
+          return fail("insert-offset: offset at a row that ends the parse at max_rows or a progress abort");
+      }
+#endif
+    }
+  return 0;
+}
+
+/* ---- a cut row in skip-cells mode ---- */
+
+enum {
+  CUT_ROW_INDEX = 11, // rows before the cut row: a header and ten data rows
+  CUT_ROWS_AFTER = 300
+};
+
+struct cut_ctx {
+  zsv_parser p;
+  size_t rows;
+  size_t rows_skip_off; // rows after the cut row seen with skip_cells off
+  size_t warnings;      // "truncated" messages
+};
+
+static struct cut_ctx cut;
+
+// as count's header handler: skip cells from the first data row
+static void cut_row(void *ctx) {
+  (void)ctx;
+  if (cut.rows++ == 0)
+    zsv_set_skip_cells(cut.p, 1);
+  else if (cut.rows > CUT_ROW_INDEX + 2 && !cut.p->skip_cells)
+    cut.rows_skip_off++;
+}
+
+static int cut_errprintf(void *ctx, const char *format, ...) {
+  (void)ctx;
+  if (strstr(format, "truncated"))
+    cut.warnings++;
+  return 0;
+}
+
+// a header, ten rows, a row of row_len bytes, then CUT_ROWS_AFTER rows
+static unsigned char *cut_input(size_t row_len, size_t *len) {
+  size_t cap = row_len + (CUT_ROW_INDEX + CUT_ROWS_AFTER) * 16;
+  unsigned char *s = malloc(cap);
+  if (!s)
+    return NULL;
+  size_t n = (size_t)snprintf((char *)s, cap, "h1,h2\n");
+  for (int r = 1; r < CUT_ROW_INDEX; r++)
+    n += (size_t)snprintf((char *)s + n, cap - n, "%d,x\n", r);
+  memset(s + n, 'c', row_len);
+  n += row_len;
+  s[n++] = '\n';
+  for (int r = 0; r < CUT_ROWS_AFTER; r++)
+    n += (size_t)snprintf((char *)s + n, cap - n, "%d,\"y\"\n", r);
+  *len = n;
+  return s;
+}
+
+static int cut_run(unsigned char engine, unsigned rows_to_ignore, const unsigned char *input, size_t len) {
+  struct mem_input in = {input, len, 0};
+  memset(&cut, 0, sizeof(cut));
+  struct zsv_opts opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.scan_engine = engine;
+  opts.buffsize = BUFF_SIZE;
+  opts.max_row_size = BUFF_SIZE / 2;
+  opts.rows_to_ignore = rows_to_ignore;
+  opts.row_handler = cut_row;
+  opts.errprintf = cut_errprintf;
+  opts.read = mem_read;
+  opts.stream = &in;
+  if (!(cut.p = zsv_new(&opts)))
+    return fail("cut-skip: zsv_new");
+  enum zsv_status stat = parse_all(cut.p, PARSE_MORE, &in, NULL);
+  zsv_delete(cut.p);
+  return stat == zsv_status_ok ? 0 : fail("cut-skip: parse failed");
+}
+
+/*
+ * a row cut at the buffer size, after the header handler turned skip_cells on: the rows after it
+ * are still scanned without cells, the cut is reported once although the row spans three buffers,
+ * and the row count matches the other engine. Also with the cut row discarded by rows_to_ignore
+ */
+static int test_cut_skip(void) {
+  size_t len;
+  unsigned char *input = cut_input(BUFF_SIZE * 2 + 100, &len);
+  if (!input)
+    return fail("cut-skip: malloc");
+  int rc = 0;
+  size_t rows[sizeof(parse_engines)];
+  for (size_t e = 0; e < sizeof(parse_engines) && !rc; e++) {
+    if ((rc = cut_run(parse_engines[e], 0, input, len)))
+      break;
+    rows[e] = cut.rows;
+    if (cut.rows != CUT_ROW_INDEX + 1 + CUT_ROWS_AFTER)
+      rc = fail("cut-skip: row count");
+    else if (cut.rows_skip_off)
+      rc = fail("cut-skip: skip_cells off after the cut row");
+    else if (cut.warnings != 1)
+      rc = fail("cut-skip: cut reported more than once");
+  }
+  for (size_t e = 1; e < sizeof(parse_engines) && !rc; e++)
+    if (rows[e] != rows[0])
+      rc = fail("cut-skip: engines count different rows");
+  free(input);
+
+  // the cut row first, discarded by rows_to_ignore: the header after it turns skip_cells on
+  input = malloc(BUFF_SIZE * 2 + 100 + CUT_ROWS_AFTER * 16);
+  if (!rc && !input)
+    rc = fail("cut-skip: malloc");
+  if (!rc) {
+    size_t n = BUFF_SIZE * 2 + 100;
+    memset(input, 'c', n);
+    input[n++] = '\n';
+    n += (size_t)snprintf((char *)input + n, 16, "h1,h2\n");
+    for (int r = 0; r < CUT_ROWS_AFTER - 1; r++)
+      n += (size_t)snprintf((char *)input + n, 16, "%d,\"y\"\n", r);
+    for (size_t e = 0; e < sizeof(parse_engines) && !rc; e++) {
+      if ((rc = cut_run(parse_engines[e], 1, input, n)))
+        break;
+      if (cut.rows != CUT_ROWS_AFTER)
+        rc = fail("cut-skip: rows_to_ignore row count");
+      else if (cut.rows_skip_off)
+        rc = fail("cut-skip: skip_cells off after a cut row discarded by rows_to_ignore");
+    }
+  }
+  free(input);
+  return rc;
+}
+
+/* ---- zsv_finish() straight after zsv_parse_bytes() ---- */
+
+enum {
+  ROWS_MAX_SUMS = 2048
+};
+
+// how the progress callback aborts at rows_ctl.abort_at
+enum rows_abort_how {
+  ROWS_ABORT_RETURN,   // returns 2: any nonzero value aborts
+  ROWS_ABORT_CALL,     // calls zsv_abort() and returns nonzero
+  ROWS_ABORT_CALL_ONLY // calls zsv_abort() and returns 0: the abort stays
+};
+
+// rows_run() controls; NULL or all zero: none
+struct rows_ctl {
+  size_t abort_at; // the progress callback aborts at this row count, if not 0
+  enum rows_abort_how abort_how;
+  int abort_cut;       // the row handler aborts at row first_cut
+  unsigned long *sums; // if not NULL: sum after each row, up to ROWS_MAX_SUMS rows
+};
+
+struct rows_ctx {
+  zsv_parser p;
+  struct rows_ctl ctl;
+  size_t rows;
+  size_t last_cells; // cells in the last row
+  unsigned long sum;
+  unsigned long overflow_sum; // cut rows' remainders, from overflow_row_handler
+  size_t last_cum;            // zsv_cum_scanned_length() at the last row
+  size_t first_cut;           // 1-based index of the first row given at or after the first cut row, or 0
+  enum zsv_status stat;       // the parse's result
+};
+
+static struct rows_ctx rows_seen;
+
+static void rows_row(void *ctx) {
+  (void)ctx;
+  size_t n = zsv_cell_count(rows_seen.p);
+  rows_seen.rows++;
+  rows_seen.last_cells = n;
+  rows_seen.sum = rows_seen.sum * 31 + n + 1;
+  for (size_t i = 0; i < n; i++)
+    rows_seen.sum = sum_cell(rows_seen.sum, zsv_get_cell(rows_seen.p, i));
+  if (rows_seen.ctl.abort_cut && rows_seen.first_cut == rows_seen.rows)
+    zsv_abort(rows_seen.p);
+  if (rows_seen.ctl.sums && rows_seen.rows <= ROWS_MAX_SUMS)
+    rows_seen.ctl.sums[rows_seen.rows - 1] = rows_seen.sum;
+  rows_seen.last_cum = zsv_cum_scanned_length(rows_seen.p);
+}
+
+#ifdef ZSV_EXTRAS
+static int rows_progress(void *ctx, size_t cumulative_row_count) {
+  (void)ctx;
+  if (cumulative_row_count != rows_seen.ctl.abort_at)
+    return 0;
+  if (rows_seen.ctl.abort_how != ROWS_ABORT_RETURN)
+    zsv_abort(rows_seen.p);
+  if (rows_seen.ctl.abort_how == ROWS_ABORT_RETURN)
+    return 2;
+  return rows_seen.ctl.abort_how != ROWS_ABORT_CALL_ONLY; // CALL_ONLY: the zsv_abort() alone stops
+}
+#endif
+
+static void rows_overflow_row(void *parser) {
+  size_t n = zsv_cell_count(parser);
+  rows_seen.overflow_sum = rows_seen.overflow_sum * 31 + n + 1;
+  for (size_t i = 0; i < n; i++)
+    rows_seen.overflow_sum = sum_cell(rows_seen.overflow_sum, zsv_get_cell(parser, i));
+}
+
+static void rows_pull_row(void) {
+  rows_row(NULL);
+}
+
+// quiet; records first_cut at the first truncation warning, which comes before the cut row is given
+static int rows_errprintf(void *ctx, const char *format, ...) {
+  (void)ctx;
+  if (!rows_seen.first_cut && !strncmp(format, "Warning: row ", strlen("Warning: row ")))
+    rows_seen.first_cut = rows_seen.rows + 1;
+  return 0;
+}
+
+// parse input with opts (engine, buffer, header and row-limit options), rows_row as the row handler and
+// the controls in ctl (may be NULL)
+static int rows_run(struct zsv_opts opts, enum parse_mode mode, const char *input, size_t len,
+                    const struct rows_ctl *ctl, struct rows_ctx *out) {
+  struct mem_input in = {(const unsigned char *)input, len, 0};
+  memset(&rows_seen, 0, sizeof(rows_seen));
+  if (ctl)
+    rows_seen.ctl = *ctl;
+#ifdef ZSV_EXTRAS
+  if (rows_seen.ctl.abort_at) {
+    opts.progress.rows_interval = 1;
+    opts.progress.callback = rows_progress;
+  }
+#endif
+  opts.errprintf = rows_errprintf;
+  opts.row_handler = rows_row;
+  opts.read = mem_read;
+  opts.stream = &in;
+  if (!(rows_seen.p = zsv_new(&opts)))
+    return fail("rows: zsv_new");
+  enum zsv_status stat = parse_all(rows_seen.p, mode, &in, rows_pull_row);
+  zsv_delete(rows_seen.p);
+  rows_seen.stat = stat;
+  *out = rows_seen;
+#ifdef ZSV_EXTRAS
+  if (opts.max_rows && (stat == zsv_status_max_rows_read || stat == zsv_status_cancelled))
+    return 0; // zsv_parse_more() stopped at the limit; zsv_next_row() reports done
+#endif
+  if ((rows_seen.ctl.abort_at || rows_seen.ctl.abort_cut) && stat == zsv_status_cancelled)
+    return 0;
+  return stat == zsv_status_ok ? 0 : fail("rows: parse failed");
+}
+
+// zsv_parse_bytes() + zsv_finish() gives the rows zsv_parse_more() gives: no empty row after a final
+// row end, and an empty last cell after a final delimiter
+static int test_finish_bytes(void) {
+  static const struct {
+    const char *s;
+    size_t rows;       // rows zsv_parse_more() gives
+    size_t last_cells; // cells in the last row
+  } cases[] = {
+    {"a,b\n1,2\n", 2, 2},        {"a,b\r\n1,2\r\n", 2, 2}, {"a,b\n1,", 2, 2},     {"a,b\n1,2", 2, 2},
+    {"a,b\n\"x\"\n", 2, 1},      {"a,b\n\n", 2, 1},        {"\n", 1, 1},          {"a,b\r", 1, 2},
+    {"a,b\n1,\"\"", 2, 2},       {"a,b\n1,\n", 2, 2},      {"a,b\n1,\r\n", 2, 2}, {"a,b\n1,\"a\"\"b", 2, 2},
+    {"a,b\n\"a\"\"b\"\"", 2, 1}, // unterminated last cell holding ""
+  };
+  char padded[256];
+  for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+    for (int pad = 0; pad < 2; pad++) { // pad: past the 64-byte SIMD block
+      int n = snprintf(padded, sizeof(padded), "%s%s",
+                       pad ? "0123456789,0123456789,0123456789,0123456789,"
+                             "0123456789,0123456789,0123456789\n"
+                           : "",
+                       cases[c].s);
+      unsigned long first_sum = 0; // cell values must not depend on the engine
+      for (size_t e = 0; e < sizeof(parse_engines); e++) {
+        struct rows_ctx more, bytes;
+        struct zsv_opts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.scan_engine = parse_engines[e];
+        opts.keep_empty_header_rows = 1;
+        if (rows_run(opts, PARSE_MORE, padded, (size_t)n, NULL, &more) ||
+            rows_run(opts, PARSE_BYTES, padded, (size_t)n, NULL, &bytes))
+          return 1;
+        if (more.rows != cases[c].rows + (size_t)pad || more.last_cells != cases[c].last_cells ||
+            bytes.rows != more.rows || bytes.sum != more.sum) {
+          fprintf(stderr, "  input %zu, pad %d, engine %u: parse_more %zu rows, parse_bytes %zu\n", c, pad,
+                  parse_engines[e], more.rows, bytes.rows);
+          return fail("finish-bytes: rows differ from zsv_parse_more()");
+        }
+        if (e == 0)
+          first_sum = more.sum;
+        else if (more.sum != first_sum) {
+          fprintf(stderr, "  input %zu, pad %d: engine %u cell values differ from engine %u\n", c, pad,
+                  parse_engines[e], parse_engines[0]);
+          return fail("finish-bytes: cell values differ between engines");
+        }
+      }
+    }
+  return 0;
+}
+
+/* ---- a row cut at the buffer size, pulled with zsv_next_row() ---- */
+
+enum cut_pull_shape {
+  CUT_PULL_MID,    // one cut row between short rows
+  CUT_PULL_HEADER, // the cut row is the header
+  CUT_PULL_RUN,    // three cut rows in a row
+  CUT_PULL_LAST,   // the cut row is the last, without a row end
+  CUT_PULL_QUOTED, // the cut row's long cell is quoted and holds a row end; quoted cells follow it
+  CUT_PULL_SHAPES
+};
+
+// a header and short rows up to prefix bytes, the cut rows (a cell of long_len bytes each), then short rows
+static char *cut_pull_input(enum cut_pull_shape shape, size_t prefix, size_t long_len, size_t *len) {
+  size_t cap = prefix + 3 * (long_len + 32) + 64;
+  char *s = malloc(cap);
+  if (!s)
+    return NULL;
+  size_t n = 0;
+  if (shape != CUT_PULL_HEADER) {
+    n = (size_t)snprintf(s, cap, "a,b\n");
+    while (n + 4 <= prefix)
+      n += (size_t)snprintf(s + n, cap - n, "%c,%c\n", 'a' + (int)(n % 26), 'A' + (int)(n % 26));
+    while (n < prefix) // a row end before the cut row's head
+      s[n++] = '\n';
+  }
+  for (int r = 0; r < (shape == CUT_PULL_RUN ? 3 : 1); r++) {
+    n += (size_t)snprintf(s + n, cap - n, shape == CUT_PULL_QUOTED ? "%d,\"q\nq" : "%d,", r + 1);
+    memset(s + n, 'l', long_len);
+    n += long_len;
+    if (shape == CUT_PULL_QUOTED)
+      n += (size_t)snprintf(s + n, cap - n, "\",t1,\"t\n2\"");
+    if (shape == CUT_PULL_LAST)
+      break;
+    s[n++] = '\n';
+  }
+  if (shape != CUT_PULL_LAST)
+    n += (size_t)snprintf(s + n, cap - n, "2,y\n3,z\n");
+  *len = n;
+  return s;
+}
+
+/*
+ * One cut-pull case: zsv_parse_more() and zsv_next_row() with opts and ctl (may be NULL), limited by
+ * opts.max_rows or aborted by the progress callback, on input of total rows. Both give the same rows,
+ * remainders and offsets: the first expect rows of the unlimited run (full_sums). An abort cancels both; a
+ * limit reached ends zsv_parse_more() (or zsv_finish()) with max_rows_read and zsv_next_row() with done
+ */
+static size_t cut_pull_max_rows(const struct zsv_opts *opts) {
+#ifdef ZSV_EXTRAS
+  return opts->max_rows;
+#else
+  (void)opts;
+  return 0;
+#endif
+}
+
+static int cut_pull_compare(struct zsv_opts opts, const char *input, size_t len, const struct rows_ctl *ctl,
+                            size_t expect, const unsigned long *full_sums, size_t total, const char *what) {
+  struct rows_ctx more, pull;
+  if (rows_run(opts, PARSE_MORE, input, len, ctl, &more) || rows_run(opts, PARSE_PULL, input, len, ctl, &pull))
+    return 1;
+  size_t abort_at = ctl ? ctl->abort_at : 0;
+  enum zsv_status want_more = zsv_status_ok, want_pull = zsv_status_ok; // parse_all() maps done to ok
+  if (abort_at && abort_at <= total)
+    want_more = want_pull = zsv_status_cancelled;
+#ifdef ZSV_EXTRAS
+  else if (opts.max_rows && opts.max_rows <= total)
+    want_more = zsv_status_max_rows_read;
+#endif
+  if (pull.rows != more.rows || pull.sum != more.sum || pull.overflow_sum != more.overflow_sum ||
+      pull.last_cum != more.last_cum || more.rows != expect || more.sum != (expect ? full_sums[expect - 1] : 0) ||
+      more.stat != want_more || pull.stat != want_pull) {
+    fprintf(stderr,
+            "  %s: max_rows %zu, abort at %zu: %zu rows pulled, %zu pushed, %zu expected, statuses %d/%d, "
+            "expected %d/%d\n",
+            what, cut_pull_max_rows(&opts), abort_at, pull.rows, more.rows, expect, more.stat, pull.stat, want_more,
+            want_pull);
+    return 1;
+  }
+  return 0;
+}
+
+/*
+ * One cut-pull input with one engine; case: bit 0 keeps empty header rows, bit 1 ignores the first row.
+ * zsv_next_row() and zsv_parse_more() give the same rows; a row handler abort at the cut row, and (with
+ * ZSV_EXTRAS) every row limit and progress abort (returned, or through zsv_abort()) at, around and past
+ * the cut rows, stop both after the same rows. Each input row counts once
+ */
+static int cut_pull_case(const char *input, size_t len, unsigned char engine, unsigned k) {
+  static unsigned long full_sums[ROWS_MAX_SUMS];
+  struct zsv_opts opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.scan_engine = engine;
+  opts.buffsize = BUFF_SIZE;
+  opts.max_row_size = BUFF_SIZE / 2;
+  opts.overflow_row_handler = rows_overflow_row;
+  opts.keep_empty_header_rows = k & 1;
+  opts.rows_to_ignore = k >> 1;
+  struct rows_ctx full;
+  struct rows_ctl ctl = {.sums = full_sums};
+  if (rows_run(opts, PARSE_MORE, input, len, &ctl, &full) || full.rows > ROWS_MAX_SUMS ||
+      cut_pull_compare(opts, input, len, NULL, full.rows, full_sums, full.rows, "all"))
+    return 1;
+  if (full.overflow_sum && !full.first_cut) // a cut row's rest reached overflow_row_handler
+    return fail("cut-pull: no truncation warning for a cut row");
+
+  // a row handler that aborts at the cut row (or the first row given after it) stops both there, before
+  // overflow_row_handler sees that row's rest; also with a progress callback (EXTRAS) that returns 0 there
+  for (int with_progress = 0; with_progress < 2 && full.first_cut && full.first_cut <= full.rows; with_progress++) {
+    struct rows_ctx more, pull;
+    struct rows_ctl at_cut = {.abort_cut = 1, .abort_at = with_progress ? SIZE_MAX : 0};
+    if (rows_run(opts, PARSE_MORE, input, len, &at_cut, &more) ||
+        rows_run(opts, PARSE_PULL, input, len, &at_cut, &pull))
+      return 1;
+    if (more.rows != full.first_cut || more.sum != full_sums[more.rows - 1] || pull.rows != more.rows ||
+        pull.sum != more.sum || pull.overflow_sum != more.overflow_sum || more.stat != zsv_status_cancelled ||
+        pull.stat != zsv_status_cancelled) {
+      fprintf(stderr, "  abort at the cut row: %zu rows pushed, %zu pulled, %zu expected; statuses %d/%d\n", more.rows,
+              pull.rows, full.first_cut, more.stat, pull.stat);
+      return 1;
+    }
+  }
+#ifdef ZSV_EXTRAS
+  // row counts: the ignored row and skipped empty rows before the first row given, the rows up to the
+  // first cut row, the cut rows and the rows after
+  struct zsv_opts kept = opts;
+  kept.keep_empty_header_rows = 1;
+  struct rows_ctx full_kept;
+  if (rows_run(kept, PARSE_MORE, input, len, NULL, &full_kept))
+    return 1;
+  size_t before = opts.rows_to_ignore + full_kept.rows - full.rows;
+  size_t cut_at = before + (full.first_cut ? full.first_cut : 1), total = before + full.rows;
+  size_t limits[] = {1,          2,          3,          cut_at - 1, cut_at, cut_at + 1,
+                     cut_at + 2, cut_at + 3, cut_at + 4, total - 1,  total,  total + 1};
+  for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+    size_t m = limits[i];
+    if (!m)
+      continue;
+    size_t expect = m <= before ? 0 : m - before < full.rows ? m - before : full.rows;
+    struct zsv_opts limited = opts;
+    limited.max_rows = m;
+    struct rows_ctl returned = {.abort_at = m}, called = {.abort_at = m, .abort_how = ROWS_ABORT_CALL},
+                    call_only = {.abort_at = m, .abort_how = ROWS_ABORT_CALL_ONLY};
+    if (cut_pull_compare(limited, input, len, NULL, expect, full_sums, total, "row limit") ||
+        cut_pull_compare(opts, input, len, &returned, expect, full_sums, total, "progress abort") ||
+        cut_pull_compare(opts, input, len, &called, expect, full_sums, total, "progress zsv_abort()") ||
+        cut_pull_compare(opts, input, len, &call_only, expect, full_sums, total, "progress zsv_abort(), 0"))
+      return 1;
+  }
+#endif
+  return 0;
+}
+
+/*
+ * zsv_next_row() gives the rows zsv_parse_more() gives when rows are cut at the buffer size: the cut
+ * row's head as one row, the same remainder to overflow_row_handler and the same offsets. Cut rows at
+ * and around buffer boundaries, in a run, as the header and as the last row without a row end; each
+ * engine and cut_pull_case() case
+ */
+static int test_cut_pull(void) {
+  static const size_t prefixes[] = {0, 5, 100, BUFF_SIZE - 3, BUFF_SIZE - 1, BUFF_SIZE, BUFF_SIZE + 7};
+  static const size_t long_lens[] = {BUFF_SIZE - 2, BUFF_SIZE, BUFF_SIZE + 1, 2 * BUFF_SIZE, 3 * BUFF_SIZE + 5};
+  for (int shape = 0; shape < CUT_PULL_SHAPES; shape++)
+    for (size_t pi = 0; pi < sizeof(prefixes) / sizeof(prefixes[0]); pi++)
+      for (size_t li = 0; li < sizeof(long_lens) / sizeof(long_lens[0]); li++) {
+        size_t len;
+        char *input = cut_pull_input((enum cut_pull_shape)shape, prefixes[pi], long_lens[li], &len);
+        if (!input)
+          return fail("cut-pull: malloc");
+        for (size_t e = 0; e < sizeof(parse_engines); e++)
+          for (unsigned k = 0; k < 4; k++)
+            if (cut_pull_case(input, len, parse_engines[e], k)) {
+              fprintf(stderr, "  shape %d, prefix %zu, long row %zu, engine %u, case %u\n", shape, prefixes[pi],
+                      long_lens[li], parse_engines[e], k);
+              free(input);
+              return fail("cut-pull: rows differ");
+            }
+        free(input);
+      }
+  return 0;
+}
+
+/* ---- zsv_abort() between pulled rows ---- */
+
+// zsv_abort() before the first zsv_next_row() or after any row returned: no further row, then cancelled;
+// with and without an inserted header row, each engine
+static int test_pull_abort(void) {
+  static const char *const inputs[] = {"a,b\n1,2\n3,4\n", "a,b\n1,2\n3,4"};
+  for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); i++)
+    for (size_t e = 0; e < sizeof(parse_engines); e++)
+      for (int ins = 0; ins < 2; ins++)
+        for (size_t after = 0; after <= 3 + (size_t)ins; after++) { // to the last row
+          struct mem_input in = {(const unsigned char *)inputs[i], strlen(inputs[i]), 0};
+          struct zsv_opts opts;
+          memset(&opts, 0, sizeof(opts));
+          opts.scan_engine = parse_engines[e];
+          opts.insert_header_row = ins ? "h1,h2" : NULL;
+          opts.read = mem_read;
+          opts.stream = &in;
+          zsv_parser p = zsv_new(&opts);
+          if (!p)
+            return fail("pull-abort: zsv_new");
+          size_t rows = 0;
+          enum zsv_status stat = zsv_status_row;
+          while (rows < after && (stat = zsv_next_row(p)) == zsv_status_row)
+            rows++;
+          zsv_abort(p);
+          if (stat == zsv_status_row)
+            stat = zsv_next_row(p);
+          enum zsv_status again = zsv_next_row(p);
+          zsv_delete(p);
+          if (rows != after || stat != zsv_status_cancelled || again != zsv_status_cancelled) {
+            fprintf(stderr, "  input %zu, engine %u, insert %d, abort after %zu rows: %zu rows, statuses %d %d\n", i,
+                    parse_engines[e], ins, after, rows, stat, again);
+            return fail("pull-abort: a row or status after zsv_abort()");
+          }
+        }
+#ifdef ZSV_EXTRAS
+  // zsv_abort() after the row at the max_rows limit: done, as push reports max_rows_read
+  for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); i++)
+    for (size_t e = 0; e < sizeof(parse_engines); e++)
+      for (size_t limit = 1; limit <= 3; limit++) {
+        struct mem_input in = {(const unsigned char *)inputs[i], strlen(inputs[i]), 0};
+        struct zsv_opts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.scan_engine = parse_engines[e];
+        opts.max_rows = limit;
+        opts.read = mem_read;
+        opts.stream = &in;
+        zsv_parser p = zsv_new(&opts);
+        if (!p)
+          return fail("pull-abort: zsv_new");
+        size_t rows = 0;
+        while (rows < limit && zsv_next_row(p) == zsv_status_row)
+          rows++;
+        zsv_abort(p);
+        enum zsv_status stat = zsv_next_row(p);
+        enum zsv_status again = zsv_next_row(p);
+        zsv_delete(p);
+        if (rows != limit || stat != zsv_status_done || again != zsv_status_done) {
+          fprintf(stderr, "  input %zu, engine %u, max_rows %zu: %zu rows, statuses %d %d\n", i, parse_engines[e],
+                  limit, rows, stat, again);
+          return fail("pull-abort: zsv_abort() at the max_rows limit");
+        }
+      }
+#endif
+  return 0;
+}
+
+/* ---- zsv_abort() in push mode ---- */
+
+static struct {
+  zsv_parser p;
+  size_t abort_at; // the cell handler aborts at this cell count; 0: never
+  size_t cells, rows, reads;
+  size_t reads_at_abort; // reads when the abort came; SIZE_MAX: no abort yet
+  size_t late_calls;     // handler calls after the abort, from a buffer read after it
+} push_abort;
+
+static size_t push_abort_read(void *buff, size_t n, size_t size, void *in) {
+  push_abort.reads++;
+  return mem_read(buff, n, size, in);
+}
+
+static void push_abort_note(void) {
+  if (push_abort.reads > push_abort.reads_at_abort)
+    push_abort.late_calls++;
+}
+
+static void push_abort_cell(void *ctx, unsigned char *s, size_t n) {
+  (void)ctx, (void)s, (void)n;
+  push_abort_note();
+  if (++push_abort.cells == push_abort.abort_at) {
+    zsv_abort(push_abort.p);
+    push_abort.reads_at_abort = push_abort.reads;
+  }
+}
+
+static void push_abort_row(void *ctx) {
+  (void)ctx;
+  push_abort_note();
+  push_abort.rows++;
+}
+
+static zsv_parser push_abort_new(const char *input, size_t len, struct mem_input *in, unsigned char engine,
+                                 size_t max_rows, char overflow_error) {
+  *in = (struct mem_input){(const unsigned char *)input, len, 0};
+  struct zsv_opts opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.scan_engine = engine;
+  opts.buffsize = BUFF_SIZE;
+  opts.max_row_size = BUFF_SIZE / 2;
+  opts.keep_empty_header_rows = 1; // no header phase: the cell handler runs from the first row
+#ifdef ZSV_EXTRAS
+  opts.max_rows = max_rows;
+#else
+  (void)max_rows;
+#endif
+  if (overflow_error) {
+    opts.max_columns = 1;
+    opts.overflow_error = 1;
+    opts.errf = fopen("/dev/null", "w");
+    opts.errclose = (int (*)(void *))fclose;
+  }
+  opts.read = push_abort_read;
+  opts.stream = in;
+  opts.cell_handler = push_abort_cell;
+  opts.row_handler = push_abort_row;
+  memset(&push_abort, 0, sizeof(push_abort));
+  push_abort.reads_at_abort = SIZE_MAX;
+  return push_abort.p = zsv_new(&opts);
+}
+
+// After zsv_abort(), zsv_parse_more(), zsv_parse_bytes() and zsv_finish() read no further input, call no
+// handler for it and return zsv_status_cancelled (zsv_status_overflow after an overflow_error abort): an
+// abort before the first call, and a cell handler abort at each cell of rows that span buffer ends (the
+// rest of the aborted row may still be delivered from its buffer); one zsv_parse_bytes() call of the whole
+// input makes the handler calls zsv_parse_more() makes. After max_rows a further call parses
+// nothing (the fast engine would scan from stale offsets)
+static int test_push_abort(void) {
+  // 9700 bytes: rows across the ends of 4096-byte buffers, each with its first cell (10 bytes) whole in
+  // the buffer where the row starts
+  enum {
+    ROWS = 100,
+    ROW_LEN = 97,
+    CELLS = 2 * ROWS
+  };
+  static char input[ROWS * ROW_LEN];
+  for (size_t r = 0; r < ROWS; r++) {
+    memset(input + r * ROW_LEN, 'a' + r % 26, ROW_LEN - 1);
+    input[r * ROW_LEN + 10] = ',';
+    input[r * ROW_LEN + ROW_LEN - 1] = '\n';
+  }
+  struct mem_input in;
+  static const unsigned char bytes[] = "x,y\n";
+  for (size_t e = 0; e < sizeof(parse_engines); e++) {
+    size_t cut_short = 0;                    // aborts in a row that then ended in a later buffer
+    for (size_t at = 0; at <= CELLS; at++) { // at 0: zsv_abort() before the first zsv_parse_more()
+      zsv_parser p = push_abort_new(input, sizeof(input), &in, parse_engines[e], 0, 0);
+      if (!p)
+        return fail("push-abort: zsv_new");
+      push_abort.abort_at = at;
+      if (!at) {
+        zsv_abort(p);
+        push_abort.reads_at_abort = 0;
+      }
+      enum zsv_status stat;
+      while ((stat = zsv_parse_more(p)) == zsv_status_ok)
+        ;
+      enum zsv_status again = zsv_parse_more(p);
+      enum zsv_status by_bytes = zsv_parse_bytes(p, bytes, sizeof(bytes) - 1);
+      enum zsv_status fin = zsv_finish(p);
+      zsv_delete(p);
+      size_t row_of_abort = (at + 1) / 2; // rows up to the aborted one; 0 for at 0
+      if (push_abort.rows < row_of_abort)
+        cut_short++;
+      if (stat != zsv_status_cancelled || again != zsv_status_cancelled || by_bytes != zsv_status_cancelled ||
+          fin != zsv_status_cancelled || push_abort.late_calls || push_abort.rows > row_of_abort ||
+          push_abort.rows + 1 < row_of_abort) {
+        fprintf(stderr, "  engine %u, abort at cell %zu: %zu rows, %zu late calls, statuses %d %d %d %d\n",
+                parse_engines[e], at, push_abort.rows, push_abort.late_calls, stat, again, by_bytes, fin);
+        return fail("push-abort: a handler call or status after zsv_abort()");
+      }
+      // the whole input in one zsv_parse_bytes() call: the handler calls zsv_parse_more() gave
+      size_t cells = push_abort.cells, rows = push_abort.rows;
+      if (!(p = push_abort_new(input, sizeof(input), &in, parse_engines[e], 0, 0)))
+        return fail("push-abort: zsv_new");
+      push_abort.abort_at = at;
+      if (!at)
+        zsv_abort(p);
+      stat = zsv_parse_bytes(p, (const unsigned char *)input, sizeof(input));
+      fin = zsv_finish(p);
+      zsv_delete(p);
+      if (stat != zsv_status_cancelled || fin != zsv_status_cancelled || push_abort.cells != cells ||
+          push_abort.rows != rows) {
+        fprintf(stderr, "  engine %u, abort at cell %zu: parse_bytes %zu cells, %zu rows; parse_more %zu, %zu\n",
+                parse_engines[e], at, push_abort.cells, push_abort.rows, cells, rows);
+        return fail("push-abort: zsv_parse_bytes() handler calls after zsv_abort()");
+      }
+    }
+    if (!cut_short) // the case above for a row that spans a buffer end: input layout check
+      return fail("push-abort: no abort fell in a row that spans a buffer end");
+
+#ifdef ZSV_EXTRAS
+    { // max_rows: a further zsv_parse_more() reads nothing
+      zsv_parser p = push_abort_new(input, sizeof(input), &in, parse_engines[e], 5, 0);
+      if (!p)
+        return fail("push-abort: zsv_new");
+      enum zsv_status stat;
+      while ((stat = zsv_parse_more(p)) == zsv_status_ok)
+        ;
+      size_t reads = push_abort.reads;
+      enum zsv_status again = zsv_parse_more(p);
+      zsv_delete(p);
+      if (stat != zsv_status_max_rows_read || again != zsv_status_cancelled || push_abort.reads != reads ||
+          push_abort.rows != 5) {
+        fprintf(stderr, "  engine %u, max_rows: %zu rows, statuses %d %d\n", parse_engines[e], push_abort.rows, stat,
+                again);
+        return fail("push-abort: zsv_parse_more() after max_rows");
+      }
+    }
+#endif
+
+    // an overflow_error abort: each later call reports the overflow again
+    zsv_parser p = push_abort_new(input, sizeof(input), &in, parse_engines[e], 0, 1);
+    if (!p)
+      return fail("push-abort: zsv_new");
+    enum zsv_status stat;
+    while ((stat = zsv_parse_more(p)) == zsv_status_ok)
+      ;
+    enum zsv_status again = zsv_parse_more(p);
+    enum zsv_status by_bytes = zsv_parse_bytes(p, bytes, sizeof(bytes) - 1);
+    enum zsv_status fin = zsv_finish(p);
+    zsv_delete(p);
+    if (stat != zsv_status_overflow || again != zsv_status_overflow || by_bytes != zsv_status_overflow ||
+        fin != zsv_status_overflow) {
+      fprintf(stderr, "  engine %u, overflow_error: statuses %d %d %d %d\n", parse_engines[e], stat, again, by_bytes,
+              fin);
+      return fail("push-abort: a call after an overflow_error abort");
+    }
   }
   return 0;
 }
@@ -708,6 +1574,12 @@ int main(int argc, char *argv[]) {
     {"crlf-split", test_crlf_split},
     {"parse-bytes-insert", test_parse_bytes_insert},
     {"caller-buff", test_caller_buff},
+    {"insert-offset", test_insert_offset},
+    {"cut-skip", test_cut_skip},
+    {"finish-bytes", test_finish_bytes},
+    {"cut-pull", test_cut_pull},
+    {"pull-abort", test_pull_abort},
+    {"push-abort", test_push_abort},
   };
   int failed = 0, ran = 0;
   for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
