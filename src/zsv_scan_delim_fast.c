@@ -146,6 +146,31 @@ __attribute__((always_inline)) static inline void fast_store_cell_cached(struct 
 }
 
 /*
+ * The loop saw abort after the row handler for the row ending at pos - 1. Returns zsv_status_cancelled.
+ * With handoff set (zsv_fast_handoff()), the scanner is set so that zsv_scan() parses the rest of the
+ * buffer from the next row. (A call here back into zsv_scan_delim_fast() would keep gcc from inlining
+ * it into zsv_scan(), which costs every fast parse)
+ */
+__attribute__((noinline)) static enum zsv_status fast_stop(struct zsv_scanner *scanner, size_t pos) {
+  if (scanner->handoff) {
+    scanner->abort = 0;
+    scanner->quoted = 0; // a row end is outside any quoted cell
+    scanner->cell_start = scanner->row_start = scanner->partial_row_length = pos;
+  }
+  return zsv_status_cancelled;
+}
+
+/* fast_stop() for the cell loop, whose row ends at scanned_length. With handoff set, it first does the row
+ * reset and row count that a row end without abort does */
+__attribute__((noinline)) static enum zsv_status fast_row_stop(struct zsv_scanner *scanner) {
+  if (scanner->handoff) {
+    scanner->row.used = 0;
+    scanner->data_row_count++;
+  }
+  return fast_stop(scanner, scanner->scanned_length + 1);
+}
+
+/*
  * Out-of-line row-end handler: column overflow check, progress tracking,
  * max_rows check. Kept out of the hot loop.
  */
@@ -171,8 +196,12 @@ __attribute__((noinline)) static enum zsv_status fast_row_end_slow(struct zsv_sc
       } else
         ok = 0;
     }
-    if (ok && scanner->opts.progress.callback)
-      scanner->abort = scanner->opts.progress.callback(scanner->opts.progress.ctx, scanner->progress.cum_row_count);
+    // a nonzero return aborts, and cancels a handoff; 0 keeps an earlier zsv_abort()
+    if (ok && scanner->opts.progress.callback &&
+        scanner->opts.progress.callback(scanner->opts.progress.ctx, scanner->progress.cum_row_count)) {
+      scanner->abort = 1;
+      scanner->handoff = 0;
+    }
   }
   if (VERY_UNLIKELY(scanner->progress.max_rows > 0)) {
     if (VERY_UNLIKELY(scanner->progress.cum_row_count == scanner->progress.max_rows)) {
@@ -184,7 +213,7 @@ __attribute__((noinline)) static enum zsv_status fast_row_end_slow(struct zsv_sc
 #endif
 
   if (VERY_UNLIKELY(scanner->abort))
-    return zsv_status_cancelled;
+    return fast_row_stop(scanner);
   scanner->have_cell = 0;
   scanner->row.used = 0;
   return zsv_status_ok;
@@ -259,7 +288,8 @@ __attribute__((always_inline)) static inline enum zsv_status fast_store_cell_and
 __attribute__((noinline)) static enum zsv_status fast_fallback_compat(struct zsv_scanner *scanner, unsigned char *buff,
                                                                       size_t bytes_read) {
   scanner->mode = ZSV_MODE_DELIM;
-  scanner->skip_scanning = 0; // compat ignores skip_cells: a skip-off from its row handlers just clears it
+  // compat ignores skip_cells and calls cell_handler per cell: a row handler's change needs no handoff
+  scanner->skip_scanning = scanner->plain_scanning = 0;
   scanner->partial_row_length = scanner->cell_start;
   scanner->quoted = 0; // compat restarts at a cell boundary (the skip-to-normal switch may have set UNCLOSED)
   return zsv_scan_delim(scanner, buff, bytes_read - scanner->cell_start);
@@ -298,22 +328,6 @@ __attribute__((always_inline)) static inline int fast_quote_is_stray(struct zsv_
          !fast_quote_can_open_after(i > 0 ? buff[i - 1] : (unsigned char)scanner->last, delimiter);
 }
 #endif
-
-/*
- * The skip-cells loop saw abort after the row handler for the row ending at pos - 1. Unless that
- * handler turned skip_cells off (zsv_skip_cells_off()), the parse was cancelled. Otherwise return
- * ok with skip_handoff still set and the scanner set so that zsv_scan() parses the rest of the
- * buffer, from the next row, with cells. (A call here back into zsv_scan_delim_fast() would keep
- * gcc from inlining it into zsv_scan(), which costs every fast parse)
- */
-__attribute__((noinline)) static enum zsv_status fast_skip_stop(struct zsv_scanner *scanner, size_t pos) {
-  if (!scanner->skip_handoff)
-    return zsv_status_cancelled;
-  scanner->abort = 0;
-  scanner->quoted = 0; // a row end is outside any quoted cell
-  scanner->cell_start = scanner->row_start = scanner->partial_row_length = pos;
-  return zsv_status_ok;
-}
 
 static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
   /* Guard: fall back for unsupported configurations */
@@ -436,7 +450,7 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
             }
 #endif
             if (VERY_UNLIKELY(scanner->abort))
-              return fast_skip_stop(scanner, rowend_pos + 1);
+              return fast_stop(scanner, rowend_pos + 1);
             re &= re - 1; /* clear lowest set bit */
           }
           int last_bit = 63 - __builtin_clzll(row_ends);
@@ -484,7 +498,7 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
         }
 #endif
         if (VERY_UNLIKELY(scanner->abort))
-          return fast_skip_stop(scanner, i + 1);
+          return fast_stop(scanner, i + 1);
       } else if (c == '\n') {
         scanner->cell_start = i + 1;
         scanner->row_start = i + 1;
@@ -504,6 +518,8 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
     scanner->old_bytes_read = bytes_read;
     return zsv_status_ok;
   }
+
+  scanner->plain_scanning = !need_slow; // a cell_handler from a row handler needs a handoff (set_callbacks())
 
   /* Process 64 bytes at a time */
   while (i + 64 <= bytes_read) {

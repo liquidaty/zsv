@@ -296,6 +296,18 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     return 1;
   }
 
+  // these options read cell values, which the fast engine stores raw (quotes kept); with a delimiter other than
+  // a comma, only compat marks a cell holding a comma for quoting; with '"' as the malformed-UTF-8 replacement,
+  // replaced bytes in a raw cell would read as quoting (see zsv_opts_set_cmd_engine in app/utils/arg.c)
+  if ((data.trim_white || data.trim_columns || data.contiguous || data.skip_until_prefix ||
+       (opts.delimiter && opts.delimiter != ',') || opts.malformed_utf8_replace == '"') &&
+      opts.scan_engine != ZSV_SCAN_ENGINE_COMPAT) {
+    if (opts.scan_engine == ZSV_SCAN_ENGINE_FAST && opts.verbose)
+      fprintf(stderr, "Note: echo -t, -O, -u '\"', --trim, --trim-columns, --contiguous and --skip-until do not "
+                      "support --parser fast; using compat\n");
+    opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT;
+  }
+
   unsigned char buff[4096];
 
   if (data.start_row)

@@ -119,7 +119,7 @@ TESTS+=test-quoted-nonstandard
 TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
-TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options
+TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
 TESTS+=test-tab-auto-recognize
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
@@ -814,6 +814,76 @@ test-blank-quoted-rows: ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_se
 	@$(foreach c,${BQR_CMDS},${CMP} ${TMP_DIR}/$@.$c.fast ${TMP_DIR}/$@.$c.compat &&) \
 	  ${CMP} ${TMP_DIR}/$@.count.fast expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} ${BUILD_DIR}/bin/zsv_count${EXE} ${TEST_DATA_DIR}/test/blank_quoted_rows.csv --parser fast 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# A row longer than the default row limit (64K), cut after count has switched to its row-only scan:
+# both parsers give the same count, with the default and a small buffer (parser-state test cut-skip
+# checks the scan mode)
+test-count-cut-row: ${BUILD_DIR}/bin/zsv_count${EXE}
+	@${TEST_INIT}
+	@rm -f ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat
+	@(printf 'a,b\n'; i=0; while [ $$i -lt 10 ]; do echo "$$i,x"; i=$$((i+1)); done; \
+	  awk 'BEGIN { while (n++ < 100000) printf "c"; print "" }'; \
+	  i=0; while [ $$i -lt 3000 ]; do echo "$$i,\"y\""; i=$$((i+1)); done) > ${TMP_DIR}/$@.csv
+	@(for b in "" "-r 1024 -B 4096"; do for p in fast compat; do \
+	  ${PREFIX} $< --parser $$p $$b ${TMP_DIR}/$@.csv 2>/dev/null >> ${TMP_DIR}/$@.$$p || exit 1; \
+	done; done)
+	@printf '3011\n3011\n' > ${TMP_DIR}/$@.expected
+	@${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.compat ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+
+# --parser fast stores quoted cells raw (quotes kept). Commands that print cell values give
+# compat's output byte for byte (they parse with compat), standalone and through the cli; so do
+# select and echo with an option that reads values or a delimiter other than a comma, and 2tsv,
+# which unquotes raw cells itself. select and echo otherwise keep the raw cells, and they, count,
+# check and 2tsv print no fallback note
+PARSER_FAST_ARGS=2json 2tsv pretty desc serialize "stack X X" "flatten X --row-id id --col-name v -V 'col a'" \
+  "select X -e '|'" "select X -w" "select X --unescape" "select X --merge" "select X -s x" \
+  "select X --regex-search '^x'" "echo X --trim" "echo X --trim-columns" "echo X --skip-until 3" \
+  "2tsv X --convert-to-space" "2tsv X -0 h1,h2,h3,h4" "cli 2toon X" "cli 2tsv X"
+test-parser-fast: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_echo${EXE} ${BUILD_DIR}/bin/zsv_2json${EXE} \
+  ${BUILD_DIR}/bin/zsv_count${EXE} ${BUILD_DIR}/bin/zsv_check${EXE} \
+  ${BUILD_DIR}/bin/zsv_2tsv${EXE} ${BUILD_DIR}/bin/zsv_pretty${EXE} ${BUILD_DIR}/bin/zsv_desc${EXE} \
+  ${BUILD_DIR}/bin/zsv_serialize${EXE} ${BUILD_DIR}/bin/zsv_stack${EXE} ${BUILD_DIR}/bin/zsv_flatten${EXE} \
+  ${BUILD_DIR}/bin/cli${EXE}
+	@${TEST_INIT}
+	@rm -f ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat ${TMP_DIR}/$@.err ${TMP_DIR}/$@.raw
+	@(f=${TEST_DATA_DIR}/test/quoted_cells.csv; for a in ${PARSER_FAST_ARGS}; do \
+	  set -- $$a; c=$$1; shift; case $$c in cli) bin=${BUILD_DIR}/bin/cli${EXE};; *) bin=${BUILD_DIR}/bin/zsv_$$c${EXE};; esac; \
+	  [ $$# -gt 0 ] || set -- X; args=`echo "$$*" | sed "s|X|$$f|g"`; \
+	  for p in fast compat; do echo "== $$a" >> ${TMP_DIR}/$@.$$p; \
+	    eval "${PREFIX} $$bin $$args --parser $$p" >> ${TMP_DIR}/$@.$$p 2>&1 || exit 1; done; \
+	done)
+	@(printf 'h1\th2\n'; i=0; while [ $$i -lt 12 ]; do printf 'a,b\tc\n'; i=$$((i+1)); done) > ${TMP_DIR}/$@.tsv
+	@(for c in select echo 2tsv; do for p in fast compat; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} -t ${TMP_DIR}/$@.tsv --parser $$p >> ${TMP_DIR}/$@.$$p 2>&1 || exit 1; \
+	done; done)
+	@(printf '"h,1",h2\n'; i=0; while [ $$i -lt 12 ]; do printf '"a ""b"" %d",c\n' $$i; printf '"a\tb ""q""",x"y"z\n'; i=$$((i+1)); done) > ${TMP_DIR}/$@.q1.csv
+	@(for p in fast compat; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_2tsv${EXE} ${TMP_DIR}/$@.q1.csv --parser $$p >> ${TMP_DIR}/$@.$$p 2>&1 || exit 1; \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_2tsv${EXE} -u '"' ${TEST_DATA_DIR}/test/latin1.csv --parser $$p >> ${TMP_DIR}/$@.$$p 2>&1 || exit 1; \
+	done)
+	@# -u '"' with a malformed byte inside a quoted cell
+	@(printf 'h,g\n'; i=0; while [ $$i -lt 8 ]; do printf '"a\377b %d",x\n' $$i; i=$$((i+1)); done) > ${TMP_DIR}/$@.u.csv
+	@(for p in fast compat; do for c in select echo; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} -u '"' ${TMP_DIR}/$@.u.csv --parser $$p >> ${TMP_DIR}/$@.$$p 2>&1 || exit 1; \
+	done; done)
+	@# an unterminated quoted last cell holding "" (end of input)
+	@(for s in 'h\n"a""b' 'x,y\n1,"a""b""' 'h\n"a""b\n'; do printf "$$s" > ${TMP_DIR}/$@.eof.csv; \
+	  for p in fast compat; do for c in 2tsv echo; do \
+	    ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} ${TMP_DIR}/$@.eof.csv --parser $$p >> ${TMP_DIR}/$@.$$p 2>&1 || exit 1; \
+	done; done; done)
+	@${CMP} ${TMP_DIR}/$@.fast ${TMP_DIR}/$@.compat && ${TEST_PASS} || ${TEST_FAIL}
+	@(for c in "select -W" echo; do set -- $$c; \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$1${EXE} $$2 ${TEST_DATA_DIR}/test/quoted_cells.csv --parser fast -v 2>>${TMP_DIR}/$@.err | \
+	    sed -n 2p >> ${TMP_DIR}/$@.raw || exit 1; \
+	done; for c in count check 2tsv; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} ${TEST_DATA_DIR}/test/quoted_cells.csv --parser fast -v >/dev/null 2>>${TMP_DIR}/$@.err || exit 1; \
+	done; printf 'a,b\n"x ""y"" 0123456789012345678901234567890123456789012345678901234567890",2,3\n' > ${TMP_DIR}/$@.check.csv; \
+	${PREFIX} ${BUILD_DIR}/bin/zsv_check${EXE} --display-row --parser fast ${TMP_DIR}/$@.check.csv >> ${TMP_DIR}/$@.raw; \
+	${PREFIX} ${BUILD_DIR}/bin/zsv_2json${EXE} ${TEST_DATA_DIR}/test/quoted_cells.csv --parser fast -v 2>&1 >/dev/null | \
+	  grep Note >> ${TMP_DIR}/$@.raw; true)
+	@! grep -q Note ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.raw expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 
 # Rows 3, 6 and 9 are cut at the buffer size: each warning names its own row
 test-cut-row-numbers: ${BUILD_DIR}/bin/zsv_select${EXE}
@@ -1557,7 +1627,7 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} ${STDIN_ERROR_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
           test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
-          test-sql-join-err test-sql-err-output
+          test-sql-join-err test-sql-err-output test-sql-cut-row
 
 # min()/max() keep their best value across rows, so a cell must outlive the
 # parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
@@ -1569,6 +1639,15 @@ test-sql-minmax-buffer: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  for(i=3;i<=1000;i++) printf "m%05d,%s%05d\n", i, substr("amz", i%3+1, 1), i}' > ${TMP_DIR}/$@.csv
 	@printf 'min(a),max(a),min(b),max(b)\na00000,z99999,a00003,z00998\n' > ${TMP_DIR}/$@.expected
 	@(${PREFIX} $< -r 2048 -B 4096 ${TMP_DIR}/$@.csv 'select min(a),max(a),min(b),max(b) from data' ${REDIRECT1} ${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+
+# A row longer than the buffer: sql (pull parser) gives the row's head, as echo does, then the
+# rows after it (parser-state test cut-pull checks the other shapes)
+test-sql-cut-row: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@awk 'BEGIN{print "a,b"; printf "1,"; while (n++ < 9000) printf "x"; print ""; print "2,y"; print "3,z"}' > ${TMP_DIR}/$@.csv
+	@printf 'a,length(b),b\n1,,\n2,1,y\n3,1,z\n' > ${TMP_DIR}/$@.expected
+	@(${PREFIX} $< -r 1024 -B 4096 ${TMP_DIR}/$@.csv 'select a,length(b),b from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 
 test-sql2: ${BUILD_DIR}/bin/zsv_sql${EXE}

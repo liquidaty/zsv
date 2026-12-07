@@ -198,11 +198,11 @@ enum zsv_arg_match zsv_arg_to_opts(int argc, const char *argv[], int *arg_i, str
     if (++i >= argc)
       err = fprintf(stderr, "Error: --parser requires a value (default, fast, or compat)\n");
     else if (!strcmp(argv[i], "default"))
-      opts->scan_engine = 0; /* use compiled default */
+      opts->scan_engine = ZSV_SCAN_ENGINE_DEFAULT;
     else if (!strcmp(argv[i], "fast"))
-      opts->scan_engine = 3; /* ZSV_MODE_DELIM_FAST */
+      opts->scan_engine = ZSV_SCAN_ENGINE_FAST;
     else if (!strcmp(argv[i], "compat"))
-      opts->scan_engine = 255; /* force compat/standard engine */
+      opts->scan_engine = ZSV_SCAN_ENGINE_COMPAT;
     else
       err = fprintf(stderr, "Error: --parser value must be 'default', 'fast', or 'compat' (got '%s')\n", argv[i]);
     *arg_i = i < argc ? i : argc - 1;
@@ -350,6 +350,18 @@ enum zsv_status zsv_args_to_opts(int argc, const char *argv[], int *argc_out, co
 
   *argc_out = new_argc;
   return m == zsv_arg_err || zsv_default_opts_env_err ? zsv_status_error : zsv_status_ok;
+}
+
+ZSV_EXPORT
+void zsv_opts_set_cmd_engine(struct zsv_opts *opts, const char *cmd) {
+  // keep in step with the compat fallbacks in select.c and echo.c, README.md, help_usage.h and configure
+  static const char *const raw_cell_cmds[] = {"select", "count", "check", "echo", "2tsv"};
+  for (size_t i = 0; i < sizeof(raw_cell_cmds) / sizeof(raw_cell_cmds[0]); i++)
+    if (!strcmp(cmd, raw_cell_cmds[i]))
+      return;
+  if (opts->scan_engine == ZSV_SCAN_ENGINE_FAST && opts->verbose)
+    fprintf(stderr, "Note: %s does not support --parser fast; using compat\n", cmd);
+  opts->scan_engine = ZSV_SCAN_ENGINE_COMPAT;
 }
 
 const char *zsv_next_arg(int arg_i, int argc, const char *argv[], int *err) {

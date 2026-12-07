@@ -122,7 +122,6 @@ for p in compat fast; do
 1,2
 3,4
 " "Warning: row 2 truncated
-Warning: row 2 truncated
 " "" --parser $p -r 1024 -B 4096 "$TMP/long-row.csv"
   check "$p long ignored row -R 1" 0 "a,b
 1,2
@@ -136,7 +135,6 @@ Warning: number of columns (11) exceeds row max (8)
   check "$p longer ignored row -R 1" 0 "a,b
 1,2
 " "Warning: row 0 truncated
-Warning: row 0 truncated
 " "" --parser $p -r 1024 -B 4096 -R 1 --overflow-error "$TMP/longer-first-row.csv"
   check "$p -0 inserted header too long, -R 1" 0 "h1
 a,b

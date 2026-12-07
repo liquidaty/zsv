@@ -7,7 +7,7 @@
  *   fails with the option on (the row end needs one more byte), and is cut with the
  *   option off without writing past the buffer (run under ASan to check the latter)
  * - push mode (zsv_parse_bytes) returns zsv_status_overflow for a wide row mid-input,
- *   delivers only the rows before it, and zsv_finish then returns zsv_status_cancelled;
+ *   delivers only the rows before it, and zsv_finish then returns zsv_status_overflow too;
  *   (ZSV_EXTRAS) the same holds when the wide row is also the max_rows row
  * - an unclosed quoted cell that fills the parse buffer, given to zsv_parse_bytes,
  *   makes zsv_finish return zsv_status_overflow, and (ZSV_EXTRAS) zsv_finish
@@ -108,9 +108,9 @@ static int push_case(const char *label, size_t max_rows) {
   enum zsv_status st = zsv_parse_bytes(parser, (const unsigned char *)data, sizeof(data) - 1);
   enum zsv_status st2 = zsv_finish(parser);
   zsv_delete(parser);
-  if (rows != 2 || st != zsv_status_overflow || st2 != zsv_status_cancelled) {
+  if (rows != 2 || st != zsv_status_overflow || st2 != zsv_status_overflow) {
     fprintf(stderr, "FAIL [%s]: rows=%zu parse=%d finish=%d, want rows=2 parse=%d finish=%d\n", label, rows, st, st2,
-            zsv_status_overflow, zsv_status_cancelled);
+            zsv_status_overflow, zsv_status_overflow);
     return 1;
   }
   return 0;

@@ -13,6 +13,7 @@
 #include "zsv_command.h"
 
 #include <zsv/utils/utf8.h>
+#include <zsv/utils/cell_unquote.h>
 
 enum zsv_2tsv_status {
   zsv_2tsv_status_ok = 0,
@@ -115,7 +116,9 @@ __attribute__((always_inline)) static inline void zsv_2tsv_cell(struct zsv_2tsv_
   }
 }
 
-static void zsv_2tsv_row(void *ctx) {
+// unquote: the parser may use the fast engine, which stores a quoted cell raw (quotes kept); unquoting in place
+// only shortens the cell, and each cell is read once
+__attribute__((always_inline)) static inline void zsv_2tsv_row_cells(void *ctx, const char unquote) {
   struct zsv_2tsv_data *data = ctx;
   unsigned int cols = zsv_cell_count(data->parser);
   if (cols) {
@@ -128,14 +131,26 @@ static void zsv_2tsv_row(void *ctx) {
       no_newline_or_slash = 1;
 
     const char convert_to_space = data->convert_to_space;
+    if (unquote && zsv_cell_is_raw_quoted(&cell))
+      zsv_cell_unquote_raw(&cell);
     zsv_2tsv_cell(ctx, cell.str, cell.len, no_newline_or_slash, convert_to_space);
     for (unsigned int i = 1; i < cols; i++) {
       zsv_2tsv_write(&data->out, (const unsigned char *)"\t", 1);
       cell = zsv_get_cell(data->parser, i);
+      if (unquote && zsv_cell_is_raw_quoted(&cell))
+        zsv_cell_unquote_raw(&cell);
       zsv_2tsv_cell(ctx, cell.str, cell.len, no_newline_or_slash, convert_to_space);
     }
   }
   zsv_2tsv_write(&data->out, (const unsigned char *)"\n", 1);
+}
+
+static void zsv_2tsv_row(void *ctx) {
+  zsv_2tsv_row_cells(ctx, 0);
+}
+
+static void zsv_2tsv_row_unquote(void *ctx) {
+  zsv_2tsv_row_cells(ctx, 1);
 }
 
 int zsv_2tsv_usage(int rc) {
@@ -207,7 +222,19 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   if (!data.out.stream)
     data.out.stream = stdout;
 
-  opts.row_handler = zsv_2tsv_row;
+  // with '"' as the malformed-UTF-8 replacement, replaced bytes in a raw cell would read as quoting
+  if (opts.malformed_utf8_replace == '"' && opts.scan_engine != ZSV_SCAN_ENGINE_COMPAT) {
+    if (opts.scan_engine == ZSV_SCAN_ENGINE_FAST && opts.verbose)
+      fprintf(stderr, "Note: 2tsv -u '\"' does not support --parser fast; using compat\n");
+    opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT;
+  }
+  // unquote only when the parser resolves to the fast engine, which stores a quoted cell raw
+#ifdef ZSV_DEFAULT_PARSER_FAST
+  const char fast_engine = opts.scan_engine != ZSV_SCAN_ENGINE_COMPAT;
+#else
+  const char fast_engine = opts.scan_engine == ZSV_SCAN_ENGINE_FAST;
+#endif
+  opts.row_handler = fast_engine ? zsv_2tsv_row_unquote : zsv_2tsv_row;
   opts.ctx = &data;
   if (zsv_new_with_properties(&opts, custom_prop_handler, input_path, &data.parser) == zsv_status_ok) {
     char output[ZSV_2TSV_BUFF_SIZE];
