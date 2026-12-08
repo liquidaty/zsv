@@ -3,7 +3,8 @@
  * on_row/on_delete hooks (edit.c, transformation.c), and from the parser's row handler
  * (sheet/index.c). Seeking to data row r leaves the stream where data row r + 1 begins,
  * including for a header-only file, a header that writes no bytes, a file past the first
- * stored offset, and a source with a BOM and CRLF row ends
+ * stored offset, a source with a BOM and CRLF row ends, and a source with a row longer than
+ * the parse buffer
  */
 #include <stdio.h>
 #include <string.h>
@@ -72,10 +73,20 @@ static void parser_on_row(void *p) {
     h->failed = 1;
 }
 
-// Index f (rewound afterwards) as sheet/index.c does
-static int parse_indexed(FILE *f, struct zsv_index *ix) {
+static int quiet_errprintf(void *ctx, const char *format, ...) {
+  (void)ctx;
+  (void)format;
+  return 0;
+}
+
+// Index f (rewound afterwards) as sheet/index.c does, with a parse buffer of buffsize bytes (0: the default)
+static int parse_indexed(FILE *f, struct zsv_index *ix, size_t buffsize) {
   struct parser_hooks h = {.ix = ix};
-  struct zsv_opts opts = {.stream = f, .ctx = &h, .row_handler = parser_on_row};
+  struct zsv_opts opts = {.stream = f, .ctx = &h, .row_handler = parser_on_row, .buffsize = buffsize};
+  if (buffsize) { // rows longer than the buffer are cut, without a warning
+    opts.max_row_size = (unsigned)(buffsize / 2);
+    opts.errprintf = quiet_errprintf;
+  }
   CHECK((h.parser = zsv_new(&opts)));
   enum zsv_status zst;
   while ((zst = zsv_parse_more(h.parser)) == zsv_status_ok)
@@ -155,11 +166,35 @@ static int long_file(FILE *f, struct zsv_index *ix) {
 static int parsed_bom_crlf(FILE *f, struct zsv_index *ix) {
   CHECK(fputs("\xef\xbb\xbfh\r\nx\r\ny\r\n", f) >= 0 && !fflush(f));
   rewind(f);
-  CHECK(!parse_indexed(f, ix));
+  CHECK(!parse_indexed(f, ix, 0));
   CHECK(ix->row_count == 2);
   CHECK(!check_seek(f, ix, 0, "x"));
   CHECK(!check_seek(f, ix, 1, "y"));
   return check_seek(f, ix, 2, NULL);
+}
+
+// a data row cut at the parse buffer size, then more rows than the index stores rows between: row
+// offsets after the cut row include its bytes
+static int parsed_long_row(FILE *f, struct zsv_index *ix) {
+  enum {
+    PARSE_BUFF = 4096,
+    LONG_ROW = 3 * PARSE_BUFF + 5 // cut more than once
+  };
+  CHECK(fputs("h\nL", f) >= 0);
+  for (size_t i = 1; i < LONG_ROW; i++)
+    CHECK(fputc('x', f) != EOF);
+  CHECK(fputc('\n', f) != EOF);
+  for (size_t r = 1; r <= TEST_INDEX_LONG_ROWS; r++)
+    CHECK(fprintf(f, "r%zu\n", r) > 0);
+  CHECK(!fflush(f));
+  rewind(f);
+  CHECK(!parse_indexed(f, ix, PARSE_BUFF));
+  CHECK(ix->row_count == TEST_INDEX_LONG_ROWS + 1);
+  char expect[16];
+  snprintf(expect, sizeof(expect), "r%d", ZSV_INDEX_ROW_N);
+  CHECK(!check_seek(f, ix, ZSV_INDEX_ROW_N, expect));
+  snprintf(expect, sizeof(expect), "r%d", TEST_INDEX_LONG_ROWS);
+  return check_seek(f, ix, TEST_INDEX_LONG_ROWS, expect);
 }
 
 int main(void) {
@@ -167,5 +202,6 @@ int main(void) {
   WITH_FILE(f, ix, empty_header(f, ix));
   WITH_FILE(f, ix, long_file(f, ix));
   WITH_FILE(f, ix, parsed_bom_crlf(f, ix));
+  WITH_FILE(f, ix, parsed_long_row(f, ix));
   return 0;
 }

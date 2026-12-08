@@ -88,6 +88,8 @@ ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, 
     }
   }
 
+  scanner->scanned_length = bytes_read; // as zsv_scan_delim(): scanner_pre_parse() counts input from it
+
   // save bytes_read-- we will need to shift any remaining partial row
   // before we read next from our input. however, we intentionally refrain
   // from doing this until the next parse_more() call, so that the entirety
