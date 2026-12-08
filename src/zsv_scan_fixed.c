@@ -1,17 +1,26 @@
 static inline char row_fx(struct zsv_scanner *scanner, unsigned char *buff, size_t row_start, size_t row_end) {
   size_t cell_start = row_start;
   size_t row_length = row_end - row_start;
-  for (unsigned i = 0; i < scanner->fixed.count; i++) {
+  // cells and count in locals: a store through cells could alias scanner->row.used, which would make the compiler
+  // reload them for every cell. size_t, as row.used is, avoids a widening per cell. A cell handler sees the cells
+  // stored so far
+  struct zsv_cell *cells = scanner->row.cells;
+  size_t count = scanner->fixed.count;
+  for (size_t i = 0; i < count; i++) {
     size_t cell_end = row_start + (scanner->fixed.offsets[i] > row_length ? row_length : scanner->fixed.offsets[i]);
     size_t cell_length = cell_end - cell_start;
     unsigned char *s = buff + cell_start;
-    if (UNLIKELY(scanner->opts.cell_handler != NULL))
+    if (UNLIKELY(scanner->opts.cell_handler != NULL)) {
+      scanner->row.used = i;
       scanner->opts.cell_handler(scanner->opts.ctx, s, cell_length);
+      cells = scanner->row.cells;
+    }
     struct zsv_cell c = {s, cell_length, 1, 0};
-    scanner->row.cells[scanner->row.used++] = c;
+    cells[i] = c;
 
     cell_start = cell_end;
   }
+  scanner->row.used = count;
   if (VERY_LIKELY(scanner->opts.row_handler != NULL))
     scanner->opts.row_handler(scanner->opts.ctx);
   scanner->row.used = 0;
@@ -19,7 +28,10 @@ static inline char row_fx(struct zsv_scanner *scanner, unsigned char *buff, size
   return scanner->abort;
 }
 
-static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
+// Not inlined: inside zsv_scan() its code changed the register allocation of the fast engine there, costing
+// --parser fast about 0.8% more instructions
+ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, unsigned char *buff,
+                                                   size_t bytes_read) {
   bytes_read += scanner->partial_row_length;
   unsigned char c;
   size_t bytes_chunk_end = bytes_read >= sizeof(zsv_uc_vector) ? bytes_read - sizeof(zsv_uc_vector) + 1 : 0;

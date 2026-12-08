@@ -94,33 +94,29 @@ struct zsv_scan_fixed_regs {
 #include <inttypes.h>
 #include <sqlite3.h>
 
-#define ZSV_OVERWRITE_NO_ROW SIZE_MAX
-
-struct zsv_overwrite_entry {
-  size_t col_ix;
-  size_t offset; // of the value in zsv_overwrite.row.values
-  size_t len;
-  char quoted;
-};
+struct zsv_overwrite_entry; // see zsv_overwrite.c
 
 struct zsv_overwrite {
   struct zsv_overwrite_data odata; // the source's first entry not yet loaded
   void *ctx;
   enum zsv_status (*next)(void *ctx, struct zsv_overwrite_data *odata);
   enum zsv_status (*close)(void *ctx);
-  // cache: the lowest row that may still have an overwrite: row.row_ix while row.count > 0, else odata.row_ix, or
-  // ZSV_OVERWRITE_NO_ROW when none are left. Set only by zsv_scanner_init() and zsv_overwrite_load()
+  // cache: the lowest row that may still have an overwrite: row_buf.row_ix while that row has entries, else
+  // odata.row_ix, or ZSV_OVERWRITE_NO_ROW when none are left. Set only by zsv_scanner_init() and zsv_overwrite_load()
   size_t next_row;
-  // the entries of one row, so that cells can be read in any order
+  // the loaded row's overwrites (the source's first entry for each column), so that cells can be read in any order
   struct {
     size_t row_ix;                       // ZSV_OVERWRITE_NO_ROW before the first load
-    struct zsv_overwrite_entry *entries; // sorted by col_ix; one per column (the source's first)
-    size_t count;
-    size_t allocated;
-    unsigned char *values; // NULL until a non-empty value is loaded
+    uint64_t mask;                       // bit c set: slot[c] holds column c's overwrite
+    struct zsv_cell slot[64];            // columns 0-63, by column: the cell to return
+    struct zsv_overwrite_entry *entries; // columns 64 and up, sorted by col_ix
+    size_t count;                        // of entries
+    size_t allocated;                    // of entries
+    // every loaded value, back to back; NULL until the first load. Growth moves it and rebases the slots
+    unsigned char *values;
     size_t values_len;
     size_t values_allocated;
-  } row;
+  } row_buf;
   unsigned char out_of_memory : 1; // set with abort; see zsv_cancelled_status()
 };
 #endif
@@ -235,6 +231,10 @@ struct zsv_scanner {
   struct zsv_overwrite overwrite;
 #endif
 };
+
+#ifdef ZSV_EXTRAS
+#include "zsv_overwrite.c"
+#endif
 
 void collate_header_destroy(struct collate_header **chp) {
   if (*chp) {
@@ -900,110 +900,24 @@ static void zsv_throwaway_row(void *ctx) {
 }
 
 #ifdef ZSV_EXTRAS
-
-// zsv_overwrite_load()'s growth path: room for one more entry and len more value bytes. Returns 0 if out of memory
-ZSV_NOINLINE ZSV_COLD static int zsv_overwrite_grow(struct zsv_overwrite *ow, size_t len) {
-  if (ow->row.count == ow->row.allocated) {
-    size_t n = ow->row.allocated ? ow->row.allocated * 2 : 8;
-    struct zsv_overwrite_entry *e = n > SIZE_MAX / sizeof(*e) ? NULL : realloc(ow->row.entries, n * sizeof(*e));
-    if (!e)
-      return 0;
-    ow->row.entries = e;
-    ow->row.allocated = n;
-  }
-  if (len > ow->row.values_allocated - ow->row.values_len) {
-    if (len > SIZE_MAX / 2 - ow->row.values_len)
-      return 0;
-    size_t n = (ow->row.values_len + len) * 2;
-    unsigned char *v = realloc(ow->row.values, n);
-    if (!v)
-      return 0;
-    ow->row.values = v;
-    ow->row.values_allocated = n;
-  }
-  return 1;
-}
-
-/*
- * Load row row_ix's overwrites from the source into ow->row, copying each value (the source's memory is only valid
- * until its next next() call). Of entries for one column, the first is kept. Out of memory: the entry is dropped and
- * the parse aborts with zsv_status_memory
- */
-ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
-  struct zsv_overwrite *ow = &parser->overwrite;
-  struct zsv_overwrite_data *od = &ow->odata;
-  ow->row.row_ix = row_ix;
-  ow->row.count = ow->row.values_len = 0;
-  while (od->have && od->row_ix < row_ix)
-    ow->next(ow->ctx, od);
-  for (; od->have && od->row_ix == row_ix; ow->next(ow->ctx, od)) {
-    size_t i = ow->row.count;
-    for (; i > 0 && ow->row.entries[i - 1].col_ix > od->col_ix; i--)
-      ;
-    if (i > 0 && ow->row.entries[i - 1].col_ix == od->col_ix)
-      continue; // a later entry for a loaded column
-    if ((ow->row.count == ow->row.allocated || od->val.len > ow->row.values_allocated - ow->row.values_len) &&
-        !zsv_overwrite_grow(ow, od->val.len)) {
-      if (!ow->out_of_memory) {
-        parser->errprintf(parser->errf, "Out of memory!\n");
-        ow->out_of_memory = 1;
-        zsv_abort(parser);
-      }
-      continue;
-    }
-    if (i < ow->row.count) // a column below one already loaded
-      memmove(ow->row.entries + i + 1, ow->row.entries + i, (ow->row.count - i) * sizeof(*ow->row.entries));
-    ow->row.count++;
-    struct zsv_overwrite_entry *e = &ow->row.entries[i];
-    e->col_ix = od->col_ix;
-    e->offset = ow->row.values_len;
-    e->len = od->val.len;
-    e->quoted = od->val.quoted;
-    if (e->len)
-      memcpy(ow->row.values + e->offset, od->val.str, e->len);
-    ow->row.values_len += e->len;
-  }
-  ow->next_row = ow->row.count ? row_ix : od->have ? od->row_ix : ZSV_OVERWRITE_NO_ROW;
-  if (ow->next_row == ZSV_OVERWRITE_NO_ROW)
-    parser->get_cell = zsv_get_cell_1;
-}
-
-// the loaded row's entry for col_ix, or NULL. Entries are sorted with distinct columns, so entry i has a column >= i:
-// col_ix can only be at an index <= col_ix, and is at col_ix itself when every lower column has an entry
-static inline const struct zsv_overwrite_entry *zsv_overwrite_find(const struct zsv_overwrite *ow, size_t col_ix) {
-  const struct zsv_overwrite_entry *e = ow->row.entries;
-  size_t lo = 0, hi = ow->row.count;
-  if (col_ix < hi) {
-    if (e[col_ix].col_ix == col_ix)
-      return e + col_ix;
-    hi = col_ix;
-  }
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (e[mid].col_ix < col_ix)
-      lo = mid + 1;
-    else
-      hi = mid;
-  }
-  return lo < ow->row.count && e[lo].col_ix == col_ix ? e + lo : NULL;
-}
-
 static struct zsv_cell zsv_get_cell_with_overwrite(zsv_parser parser, size_t col_ix) {
   if (VERY_LIKELY(col_ix < parser->row.used)) {
     size_t row_ix = parser->data_row_count;
     struct zsv_overwrite *ow = &parser->overwrite;
     if (VERY_LIKELY(ow->next_row > row_ix))
       return parser->row.cells[col_ix];
-    if (ow->row.row_ix != row_ix)
-      zsv_overwrite_load(parser, row_ix);
-    const struct zsv_overwrite_entry *e = zsv_overwrite_find(ow, col_ix);
-    if (!e)
+    if (UNLIKELY(ow->row_buf.row_ix != row_ix))
+      return zsv_get_cell_overwrite_load(parser, col_ix);
+    const struct zsv_overwrite_entry *e;
+    if (VERY_LIKELY(col_ix < 64)) {
+      if (!((ow->row_buf.mask >> col_ix) & 1))
+        return parser->row.cells[col_ix];
+      return ow->row_buf.slot[col_ix];
+    } else if (!(e = zsv_overwrite_find(ow, col_ix)))
       return parser->row.cells[col_ix];
-
-    static unsigned char empty[1];
-    // a value from the overwrite source: writers check whether to quote it
-    struct zsv_cell c = {ow->row.values ? ow->row.values + e->offset : empty, e->len,
-                         (char)(e->quoted | ZSV_PARSER_QUOTE_NEEDED), 1};
+    // a value from the overwrite source: e->quoted has ZSV_PARSER_QUOTE_NEEDED so that writers check whether to quote
+    // it
+    struct zsv_cell c = {ow->row_buf.values + e->offset, e->len, e->quoted, 1};
     return c;
   }
   struct zsv_cell c = {0, 0, 0, 0};
@@ -1098,7 +1012,7 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
 #ifdef ZSV_EXTRAS
     // initialize overwrites before set_callbacks(), which installs the data phase's get_cell when no header
     // phase applies (keep_empty_header_rows, fixed mode)
-    scanner->overwrite.next_row = scanner->overwrite.row.row_ix = ZSV_OVERWRITE_NO_ROW;
+    scanner->overwrite.next_row = scanner->overwrite.row_buf.row_ix = ZSV_OVERWRITE_NO_ROW;
     if (scanner->opts.overwrite.open && !scanner->opts.overwrite.cancel) {
       if (scanner->opts.overwrite.open(scanner->opts.overwrite.ctx) != zsv_status_ok)
         return 1;

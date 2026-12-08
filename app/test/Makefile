@@ -2217,6 +2217,13 @@ else
   SHEET_REGEX_TESTS=
 endif
 
+# overwrites (and zsv_overwrite) exist only with ZSV_EXTRAS
+ifneq ($(ZSV_EXTRAS),)
+  SHEET_OVERWRITE_TESTS=test-sheet-overwrite test-sheet-overwrite-filter-1 test-sheet-overwrite-filter-2
+else
+  SHEET_OVERWRITE_TESTS=
+endif
+
 # --only-crlf is compiled out by configure --disable-only-crlf
 ifneq ($(ZSV_NO_ONLY_CRLF),1)
   SHEET_ONLY_CRLF_TESTS=test-sheet-edit-only-crlf
@@ -2227,7 +2234,7 @@ endif
 test-sheet-all: \
 	test-sheet-1 test-sheet-2 test-sheet-3 test-sheet-4 test-sheet-5 test-sheet-6 test-sheet-7 test-sheet-8 test-sheet-9 \
 	test-sheet-10 test-sheet-11 test-sheet-12 test-sheet-13 test-sheet-14 test-sheet-15 test-sheet-16 test-sheet-17 \
-	test-sheet-18 test-sheet-19 test-sheet-20 test-sheet-overwrite \
+	test-sheet-18 test-sheet-19 test-sheet-20 ${SHEET_OVERWRITE_TESTS} \
 	test-sheet-hide-1 test-sheet-hide-2 test-sheet-hide-3 test-sheet-hide-4 test-sheet-hide-5 test-sheet-hide-6 \
 	test-sheet-hide-7 test-sheet-hide-8 test-sheet-hide-9 test-sheet-hide-10 test-sheet-hide-11 \
 	test-sheet-hide-12 test-sheet-hide-13 test-sheet-sortexpr-quoted test-sheet-status-persists \
@@ -2338,6 +2345,23 @@ test-sheet-overwrite: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${BUILD_DIR}/bin/zsv_over
 	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
 	tmux -L $@ new-session -x 60 -y 6 -d -s $@ "${PREFIX} $< -1 ${TMP_DIR}/$@/t.csv" && \
 	${EXPECT} $@ open && sleep 1 && tmux -L $@ send-keys -t $@ G && \
+	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
+
+# -1 with a whole-row filter: a row passes when any cell matches, also when the row has an overwritten cell.
+# filter-1 matches an overwritten value (X), filter-2 a raw value (r2) in a row with an overwrite elsewhere (B3=Y)
+test-sheet-overwrite-filter-1: SHEET_OW_FILTER=X
+test-sheet-overwrite-filter-2: SHEET_OW_FILTER=r2
+test-sheet-overwrite-filter-1 test-sheet-overwrite-filter-2: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${BUILD_DIR}/bin/zsv_overwrite${EXE}
+	@${TEST_INIT}
+	@mkdir -p ${TMP_DIR}/$@ && \
+	  printf 'a,b,c\np1,q1,r1\np2,q2,r2\np3,q3,r3\n' > ${TMP_DIR}/$@/t.csv && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv clear >/dev/null 2>&1; \
+	  for c in A2:X C2:Z B3:Y; do \
+	    ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv add $${c%%:*} $${c#*:} >/dev/null || exit 1; \
+	  done
+	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
+	tmux -L $@ new-session -x 60 -y 6 -d -s $@ "${PREFIX} $< -1 ${TMP_DIR}/$@/t.csv" && \
+	${EXPECT} $@ open && tmux -L $@ send-keys -t $@ "f" "${SHEET_OW_FILTER}" ENTER && \
 	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
 
 test-sheet-2: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}

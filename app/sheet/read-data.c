@@ -317,10 +317,14 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
         zst = zsv_index_status_memory;
       }
 #endif
-      if (zst == zsv_index_status_ok)
-        parser = zsv_new(&opts);
+      if (zst == zsv_index_status_ok && !(parser = zsv_new(&opts))) {
+        errno = ENOMEM; // zsv_new() returns NULL when out of memory or the overwrite source fails to open
+        zst = zsv_index_status_memory;
+      }
 #ifdef ZSV_EXTRAS
-      memset(&opts.overwrite, 0, sizeof(opts.overwrite)); // the parser owns it now
+      if (!parser && opts.overwrite.close) // only a parser that zsv_new() returned owns the source
+        opts.overwrite.close(opts.overwrite.ctx);
+      memset(&opts.overwrite, 0, sizeof(opts.overwrite));
 #endif
 
       remaining_header_to_skip = 0;

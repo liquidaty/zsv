@@ -420,9 +420,9 @@ enum zsv_row_overwrite zsv_row_overwrite_status(zsv_parser parser) {
     return ow->next_row == ZSV_OVERWRITE_NO_ROW ? zsv_row_overwrite_none_left : zsv_row_overwrite_none;
   if (parser->get_cell != zsv_get_cell_with_overwrite) // overwrites are not applied in this phase (header rows)
     return zsv_row_overwrite_none;
-  if (ow->row.row_ix != row_ix)
+  if (ow->row_buf.row_ix != row_ix)
     zsv_overwrite_load(parser, row_ix);
-  if (ow->row.count)
+  if (ow->row_buf.mask || ow->row_buf.count)
     return zsv_row_overwrite_this_row;
   return ow->next_row == ZSV_OVERWRITE_NO_ROW ? zsv_row_overwrite_none_left : zsv_row_overwrite_none;
 #else
@@ -695,8 +695,8 @@ enum zsv_status zsv_delete(zsv_parser parser) {
       parser->overwrite.close(parser->overwrite.ctx);
       parser->overwrite.ctx = NULL;
     }
-    free(parser->overwrite.row.entries);
-    free(parser->overwrite.row.values);
+    free(parser->overwrite.row_buf.entries);
+    free(parser->overwrite.row_buf.values);
 #endif
 
     if (parser->errclose)
