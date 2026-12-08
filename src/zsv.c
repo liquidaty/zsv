@@ -328,6 +328,14 @@ ZSV_NOINLINE static enum zsv_status zsv_next_row_more(zsv_parser parser) {
   return parser->pull.stat;
 }
 
+/*
+ * Fixed-width mode and the pull parser, which scans delimited input only, together: report and refuse
+ */
+static enum zsv_status zsv_fixed_pull_error(zsv_parser parser) {
+  parser->errprintf(parser->errf, "Fixed-width offsets cannot be used with the pull parser\n");
+  return zsv_status_invalid_option;
+}
+
 /**
  * For pull parsing, use zsv_next_row(). Not quite as fast as push parsing, but pretty close
  * @return zsv_status_row on success
@@ -337,6 +345,8 @@ enum zsv_status zsv_next_row(zsv_parser parser) {
   if (VERY_UNLIKELY(!parser->pull.regs)) {
     if (parser->started)
       return zsv_status_error; // error: already started a push parser
+    if (parser->mode == ZSV_MODE_FIXED)
+      return zsv_fixed_pull_error(parser);
     if (!(parser->pull.regs = calloc(1, sizeof(*parser->pull.regs))))
       return zsv_status_memory;
     parser->mode = ZSV_MODE_DELIM_PULL;
@@ -474,6 +484,8 @@ ZSV_EXPORT enum zsv_status zsv_set_fixed_offsets(zsv_parser parser, size_t count
     parser->errprintf(parser->errf, "Scanner mode cannot be changed after parsing has begun\n");
     return zsv_status_invalid_option;
   }
+  if (parser->pull.regs)
+    return zsv_fixed_pull_error(parser);
 
   free(parser->fixed.offsets);
   parser->fixed.offsets = calloc(count, sizeof(*parser->fixed.offsets));
@@ -530,20 +542,6 @@ zsv_parser zsv_new(struct zsv_opts *opts) {
     }
   }
   return scanner;
-}
-
-/*
- * Fixed-width mode at end of input: the row after the last row end, if any (it holds no CR or LF: the scan ended a
- * row at each). zsv_parse_bytes() leaves it at [row_start, old_bytes_read); scanner_pre_parse(), at a read that found
- * no more input, moved it to [0, partial_row_length)
- */
-static enum zsv_status zsv_finish_fixed(struct zsv_scanner *scanner) {
-  size_t row_end = scanner->old_bytes_read ? scanner->old_bytes_read : scanner->partial_row_length;
-  if (row_end > scanner->row_start && row_fx_counted(scanner, scanner->buff.buff, scanner->row_start, row_end)) {
-    enum zsv_status stat = zsv_fixed_stop_status(scanner);
-    return stat == zsv_status_cancelled ? zsv_cancelled_status(scanner) : stat;
-  }
-  return zsv_status_ok;
 }
 
 ZSV_EXPORT

@@ -28,39 +28,50 @@ static inline char row_fx(struct zsv_scanner *scanner, unsigned char *buff, size
   return scanner->abort;
 }
 
+#ifdef ZSV_EXTRAS
 /*
- * row_fx(), then the row count toward max_rows, as row_dl() counts: every row, header phases included
+ * row_fx(), then the row count toward max_rows, as row_dl() does: every row, header phases included
  */
 static char row_fx_counted(struct zsv_scanner *scanner, unsigned char *buff, size_t row_start, size_t row_end) {
   char abort = row_fx(scanner, buff, row_start, row_end);
-#ifdef ZSV_EXTRAS
   if (++scanner->progress.cum_row_count == scanner->progress.max_rows)
     scanner->abort = abort = 1;
-#endif
   return abort;
 }
 
 /*
  * The status of a parse that row_fx_counted() stopped: zsv_status_max_rows_read at the max_rows limit (also after an
- * abort in that row, as row_dl()), else zsv_status_cancelled
+ * abort in that row, as row_dl() does), else that of the abort
  */
 ZSV_NOINLINE ZSV_COLD static enum zsv_status zsv_fixed_stop_status(const struct zsv_scanner *scanner) {
-#ifdef ZSV_EXTRAS
   if (scanner->progress.max_rows && scanner->progress.cum_row_count == scanner->progress.max_rows)
     return zsv_status_max_rows_read;
-#else
-  (void)scanner;
+  return zsv_cancelled_status(scanner);
+}
+#else // no max_rows
+#define row_fx_counted row_fx
+#define zsv_fixed_stop_status zsv_cancelled_status
 #endif
-  return zsv_status_cancelled;
+
+/*
+ * A row end at buff[i]: the row handler gets the row from row_start. Returns zsv_status_ok, or the status that stops
+ * the parse. count_rows (a constant in each caller) selects row_fx_counted()
+ */
+static ZSV_ALWAYS_INLINE enum zsv_status fixed_row_end(struct zsv_scanner *scanner, unsigned char *buff, size_t i,
+                                                       const char count_rows) {
+  scanner->scanned_length = i;
+  if (VERY_UNLIKELY(count_rows ? row_fx_counted(scanner, buff, scanner->row_start, i)
+                               : row_fx(scanner, buff, scanner->row_start, i)))
+    return count_rows ? zsv_fixed_stop_status(scanner) : zsv_status_cancelled;
+  scanner->row_start = i + 1;
+  return zsv_status_ok;
 }
 
 /*
- * The fixed-width scan loop. count_rows (a constant in each caller) selects row_fx_counted(), so that without
- * max_rows a row costs only row_fx()
+ * The fixed-width scan loop. Without count_rows a row costs only row_fx()
  */
-__attribute__((always_inline)) static inline enum zsv_status zsv_scan_fixed_rows(struct zsv_scanner *scanner,
-                                                                                 unsigned char *buff, size_t bytes_read,
-                                                                                 const char count_rows) {
+static ZSV_ALWAYS_INLINE enum zsv_status zsv_scan_fixed_rows(struct zsv_scanner *scanner, unsigned char *buff,
+                                                             size_t bytes_read, const char count_rows) {
   bytes_read += scanner->partial_row_length;
   unsigned char c;
   size_t bytes_chunk_end = bytes_read >= sizeof(zsv_uc_vector) ? bytes_read - sizeof(zsv_uc_vector) + 1 : 0;
@@ -102,20 +113,15 @@ __attribute__((always_inline)) static inline enum zsv_status zsv_scan_fixed_rows
     if (LIKELY(c == '\n')) {
       if (scanner_last == '\r') { // ignore; we are outside a cell and last char was rowend
         scanner->row_start = i + 1;
-      } else {
-        // this is a row end
-        scanner->scanned_length = i;
-        if (VERY_UNLIKELY(count_rows ? row_fx_counted(scanner, buff, scanner->row_start, i)
-                                     : row_fx(scanner, buff, scanner->row_start, i)))
-          return count_rows ? zsv_fixed_stop_status(scanner) : zsv_status_cancelled;
-        scanner->row_start = i + 1;
+      } else { // this is a row end
+        enum zsv_status stat = fixed_row_end(scanner, buff, i, count_rows);
+        if (VERY_UNLIKELY(stat != zsv_status_ok))
+          return stat;
       }
     } else if (UNLIKELY(c == '\r')) {
-      scanner->scanned_length = i;
-      if (VERY_UNLIKELY(count_rows ? row_fx_counted(scanner, buff, scanner->row_start, i)
-                                   : row_fx(scanner, buff, scanner->row_start, i)))
-        return count_rows ? zsv_fixed_stop_status(scanner) : zsv_status_cancelled;
-      scanner->row_start = i + 1;
+      enum zsv_status stat = fixed_row_end(scanner, buff, i, count_rows);
+      if (VERY_UNLIKELY(stat != zsv_status_ok))
+        return stat;
     }
   }
 
@@ -130,6 +136,7 @@ __attribute__((always_inline)) static inline enum zsv_status zsv_scan_fixed_rows
 }
 
 #ifdef ZSV_EXTRAS
+// a separate copy of the loop, so that the one without max_rows makes no per-row count test
 ZSV_NOINLINE static enum zsv_status zsv_scan_fixed_counted(struct zsv_scanner *scanner, unsigned char *buff,
                                                            size_t bytes_read) {
   return zsv_scan_fixed_rows(scanner, buff, bytes_read, 1);
@@ -145,4 +152,18 @@ ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, 
     return zsv_scan_fixed_counted(scanner, buff, bytes_read);
 #endif
   return zsv_scan_fixed_rows(scanner, buff, bytes_read, 0);
+}
+
+/*
+ * zsv_finish() in fixed-width mode. The row after the last row end, if any. It holds no CR or LF, because the scan
+ * ends a row at each. zsv_parse_bytes() leaves it at [row_start, old_bytes_read); scanner_pre_parse(), at a read that
+ * found no more input, moved it to [0, partial_row_length). With buffer_exceeded it is the rest of a cut row, which
+ * ends here even when empty, as in zsv_finish()'s CSV path
+ */
+static enum zsv_status zsv_finish_fixed(struct zsv_scanner *scanner) {
+  size_t row_end = scanner->old_bytes_read ? scanner->old_bytes_read : scanner->partial_row_length;
+  if ((row_end > scanner->row_start || scanner->buffer_exceeded) &&
+      row_fx_counted(scanner, scanner->buff.buff, scanner->row_start, row_end))
+    return zsv_fixed_stop_status(scanner);
+  return zsv_status_ok;
 }

@@ -91,6 +91,43 @@ static void zsv_select_data_row_parallel_fast(void *ctx) {
   zsv_select_data_row_parallel_engine(ctx, 1);
 }
 
+/*
+ * A chunk parser's error output: fprintf to the main parser's errf (stderr if none), as the library prints when
+ * errprintf is not set (select does not set it). Silent while quiet is set
+ */
+struct zsv_select_chunk_err {
+  FILE *f;
+  char quiet;
+};
+
+static int zsv_select_chunk_errprintf(void *ctx, const char *fmt, ...) {
+  struct zsv_select_chunk_err *err = ctx;
+  if (err->quiet)
+    return 0;
+  va_list argv;
+  va_start(argv, fmt);
+  int n = vfprintf(err->f, fmt, argv);
+  va_end(argv);
+  return n;
+}
+
+/*
+ * Give a chunk parser the main parser's --fixed or --fixed-auto offsets, if any. The main parser has printed their
+ * warnings; on failure, print one error
+ */
+static enum zsv_status zsv_select_chunk_set_fixed(struct zsv_select_data *data, struct zsv_select_chunk_err *err,
+                                                  int chunk_id) {
+  if (!data->fixed.count)
+    return zsv_status_ok;
+  err->quiet = 1;
+  enum zsv_status stat = zsv_set_fixed_offsets(data->parser, data->fixed.count, data->fixed.offsets);
+  err->quiet = 0;
+  if (stat != zsv_status_ok)
+    zsv_select_chunk_errprintf(err, "Chunk %d: fixed-width offsets: %s\n", chunk_id,
+                               (const char *)zsv_parse_status_desc(stat));
+  return stat;
+}
+
 static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   if (cdata->start_offset >= cdata->end_offset) {
     cdata->skip = 1;
@@ -121,9 +158,9 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   opts.no_quotes = cdata->opts->no_quotes;
   opts.verbose = cdata->opts->verbose;
   opts.malformed_utf8_replace = cdata->opts->malformed_utf8_replace;
-  opts.errprintf = cdata->opts->errprintf;
-  opts.errf = cdata->opts->errf;
-  opts.errclose = cdata->opts->errclose;
+  struct zsv_select_chunk_err err = {cdata->opts->errf ? cdata->opts->errf : stderr, 0};
+  opts.errprintf = zsv_select_chunk_errprintf;
+  opts.errf = &err; // not closed: errf is the main parser's
   opts.progress = cdata->opts->progress;
   opts.scan_engine = cdata->opts->scan_engine;
 #ifndef ZSV_NO_ONLY_CRLF
@@ -169,10 +206,9 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   data.end_offset_limit = cdata->end_offset - cdata->start_offset; // set chunk boundary
   data.parser = zsv_new(&opts);
 
-  // process, with the main parser's --fixed or --fixed-auto offsets
-  enum zsv_status fixed_stat =
-    data.fixed.count ? zsv_set_fixed_offsets(data.parser, data.fixed.count, data.fixed.offsets) : zsv_status_ok;
-  enum zsv_status status = fixed_stat;
+  // process
+  enum zsv_status setup_stat = zsv_select_chunk_set_fixed(&data, &err, cdata->id);
+  enum zsv_status status = setup_stat;
   while (status == zsv_status_ok && !zsv_signal_interrupted && !data.cancelled)
     status = zsv_parse_more(data.parser);
 
@@ -199,7 +235,7 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
     wstat = zsv_writer_status_error;
 #endif
   cdata->actual_next_row_start = data.next_row_start + cdata->start_offset;
-  cdata->status = fixed_stat != zsv_status_ok     ? fixed_stat
+  cdata->status = setup_stat != zsv_status_ok     ? setup_stat
                   : data.out_of_memory            ? zsv_status_memory
                   : wstat == zsv_writer_status_ok ? zsv_status_ok
                                                   : zsv_status_error;

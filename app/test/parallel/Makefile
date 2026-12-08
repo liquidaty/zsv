@@ -65,9 +65,9 @@ endif
 help:
 	@echo "# targets:"
 	@echo "#    make test # run all tests"
-	@echo "#    make test-parallel-N # run one test, N = 1 to 10"
+	@echo "#    make test-parallel-N # run one test, N = 1 to 12"
 
-test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8 test-parallel-9 test-parallel-10
+test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8 test-parallel-9 test-parallel-10 test-parallel-11 test-parallel-12
 
 test-parallel-1: $(SELECT_EXE) ../worldcitiespop_mil.csv
 	@${TEST_INIT}
@@ -172,8 +172,7 @@ test-parallel-9: $(SELECT_EXE) $(COUNT_EXE) ../worldcitiespop_mil.csv
 	@rm -f ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
 
 # select --fixed / --fixed-auto -j N gives the serial output: every chunk parses fixed-width. LF and CRLF row
-# ends, with blank rows. With -B, each chunk's buffer is the main parser's: rows over the default buffer size are
-# not cut, and a --fixed offset past it is accepted
+# ends, with blank rows
 test-parallel-10: $(SELECT_EXE)
 	@${TEST_INIT}
 	@awk 'BEGIN { print "name val"; for (i = 0; i < 400000; i++) { printf "%-5s%-4d\n", "n" (i % 1000), i % 10000; \
@@ -184,14 +183,29 @@ test-parallel-10: $(SELECT_EXE)
 	  ${SELECT_EXE} $$o -j 3 $$f > ${TMP_DIR}/$@.parallel || exit 1; \
 	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel || exit 1; \
 	done; done) && ${TEST_PASS} || ${TEST_FAIL}
+	@rm -f ${TMP_DIR}/$@.txt ${TMP_DIR}/$@.crlf.txt ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
+
+# select -B ... -j N gives the serial output: each chunk's buffer is the main parser's, so rows over the default
+# buffer size are not cut, and a --fixed offset past it is accepted
+test-parallel-11: $(SELECT_EXE)
+	@${TEST_INIT}
 	@awk 'BEGIN { for (i = 0; i < 400; i++) { printf "%d,", i; \
-	  if (i % 20 == 0) for (k = 0; k < 20000; k++) printf "abcdefghij"; print "" } }' > ${TMP_DIR}/$@.long.txt
+	  if (i % 20 == 0) for (k = 0; k < 20000; k++) printf "abcdefghij"; print "" } }' > ${TMP_DIR}/$@.txt
 	@(for o in "" "--fixed 5,150000"; do \
-	  ${SELECT_EXE} -B 1048576 $$o ${TMP_DIR}/$@.long.txt > ${TMP_DIR}/$@.serial || exit 1; \
-	  ${SELECT_EXE} -B 1048576 $$o -j 2 ${TMP_DIR}/$@.long.txt > ${TMP_DIR}/$@.parallel || exit 1; \
+	  ${SELECT_EXE} -B 1048576 $$o ${TMP_DIR}/$@.txt > ${TMP_DIR}/$@.serial || exit 1; \
+	  ${SELECT_EXE} -B 1048576 $$o -j 2 ${TMP_DIR}/$@.txt > ${TMP_DIR}/$@.parallel || exit 1; \
 	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
-	@rm -f ${TMP_DIR}/$@.txt ${TMP_DIR}/$@.crlf.txt ${TMP_DIR}/$@.long.txt ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
+	@rm -f ${TMP_DIR}/$@.txt ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
+
+# select --fixed -j N prints a warning about the offsets once, as a serial select does
+test-parallel-12: $(SELECT_EXE)
+	@${TEST_INIT}
+	@awk 'BEGIN { print "name val"; for (i = 0; i < 400000; i++) printf "%-5s%-4d\n", "n" (i % 1000), i % 10000 }' \
+	  > ${TMP_DIR}/$@.txt
+	@${SELECT_EXE} --fixed 5,5,9 -j 4 ${TMP_DIR}/$@.txt 2>${TMP_DIR}/$@.err >/dev/null && \
+	  [ `grep -c 'offset 5 repeated' ${TMP_DIR}/$@.err` = 1 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@rm -f ${TMP_DIR}/$@.txt ${TMP_DIR}/$@.err
 
 clean:
 	rm -rf ${TMP_DIR}

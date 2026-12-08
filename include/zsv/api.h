@@ -222,7 +222,8 @@ ZSV_EXPORT enum zsv_status zsv_set_scan_filter(zsv_parser parser,
 
 /**
  * Set parsing mode to fixed-width. Once set to fixed mode, a parser may not be
- *   set back to CSV mode
+ *   set back to CSV mode. Fixed-width mode does not support pull parsing: this call after zsv_next_row(), or
+ *   zsv_next_row() after it, returns zsv_status_invalid_option
  * @return status code
  * @param parser parser handle
  * @param count number of elements in offsets

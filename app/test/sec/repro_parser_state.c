@@ -34,7 +34,9 @@
  *   collate-cut: header_span counts a cut header row, and keeps a later header row's extra cells
  *   fixed-finish: fixed-width zsv_finish() after zsv_parse_bytes() gives the rows zsv_parse_more() gives, an
  *             unterminated last row included; a second zsv_finish() gives none
- *   fixed-limit: fixed-width max_rows stops at the row and with the status CSV input does
+ *   fixed-limit: fixed-width max_rows stops at the row and with the status CSV input does, a cut row that ends
+ *             the input included
+ *   fixed-pull: the pull parser refuses fixed-width offsets, set before or after it starts
  */
 
 #include <limits.h> // UINT_MAX
@@ -1823,7 +1825,8 @@ static int offs_check(const char *input, size_t len, unsigned char engine, enum 
 
 // each given row's start and end, and the final offset, are input positions: after rows cut at the buffer size
 // (once or more; a returned pulled cut row too), with an unterminated last row, and with an unclosed quote at
-// the end of input (the parser closes it); in each engine and parse mode, in header phases and fixed mode
+// the end of input (the parser closes it); in each engine and parse mode, in header phases, and in fixed mode
+// (push parsing only)
 static int test_offsets(void) {
   static char input[4 * BUFF_SIZE + 64];
   static const size_t long_lens[] = {BUFF_SIZE, BUFF_SIZE + 1, 3 * BUFF_SIZE + 5};
@@ -1839,8 +1842,8 @@ static int test_offsets(void) {
           if (offs_check(input, len, parse_engines[e], m, 0, 0, 0) ||
               offs_check(input, len, parse_engines[e], m, 0, 1, 0) || // the cut row ignored when it is first
               offs_check(input, len, parse_engines[e], m, 0, 0, 2) ||
-              // fixed mode (one engine); zsv_finish() after zsv_parse_bytes() drops its unterminated last row
-              (e == 0 && m != PARSE_BYTES && offs_check(input, len, parse_engines[e], m, 1, 0, 0))) {
+              // fixed mode (one engine), which the pull parser refuses
+              (e == 0 && m != PARSE_PULL && offs_check(input, len, parse_engines[e], m, 1, 0, 0))) {
             fprintf(stderr, "  engine %u, mode %d, long row %zu, shape %d\n", parse_engines[e], m, long_lens[li],
                     shape);
             return 1;
@@ -2011,7 +2014,11 @@ static int test_caller_buff(void) {
   return rc;
 }
 
-/* ---- fixed-width mode: zsv_finish() and max_rows ---- */
+/* ---- fixed-width mode: zsv_finish(), max_rows and the pull parser ---- */
+
+#define FX_PIECE_WHOLE SIZE_MAX // fx_run(): zsv_parse_bytes() takes all of the input in one call
+
+static size_t fx_offsets[] = {2, 4}; // the cell ends the inputs below are built for
 
 struct fx_ctx {
   zsv_parser p;
@@ -2021,23 +2028,20 @@ struct fx_ctx {
   size_t completed;  // completed callback calls
 };
 
-static struct fx_ctx fx;
-
 static void fx_row(void *ctx) {
-  (void)ctx;
-  size_t n = zsv_cell_count(fx.p);
-  fx.rows++;
-  fx.sum = fx.sum * 31 + n + 1;
+  struct fx_ctx *fx = ctx;
+  size_t n = zsv_cell_count(fx->p);
+  fx->rows++;
+  fx->sum = fx->sum * 31 + n + 1;
   for (size_t i = 0; i < n; i++)
-    fx.sum = sum_cell(fx.sum, zsv_get_cell(fx.p, i));
-  fx.last_start = zsv_cum_scanned_length(fx.p) - zsv_row_length_raw_bytes(fx.p);
+    fx->sum = sum_cell(fx->sum, zsv_get_cell(fx->p, i));
+  fx->last_start = zsv_cum_scanned_length(fx->p) - zsv_row_length_raw_bytes(fx->p);
 }
 
 #ifdef ZSV_EXTRAS
 static void fx_completed(void *ctx, int code) {
-  (void)ctx;
   (void)code;
-  fx.completed++;
+  ((struct fx_ctx *)ctx)->completed++;
 }
 #endif
 
@@ -2051,24 +2055,27 @@ struct fx_result {
   size_t completed;
 };
 
-// parse input fixed-width (offsets 2, 4) if fixed, else as CSV; piece 0: zsv_parse_more(), else zsv_parse_bytes()
-// piece bytes at a time; then zsv_finish() twice
+// parse input fixed-width with fx_offsets if fixed, else as CSV. piece 0: zsv_parse_more(), else zsv_parse_bytes()
+// piece bytes at a time. Then zsv_finish() twice
 static int fx_run(struct zsv_opts opts, int fixed, size_t piece, const char *input, size_t len, struct fx_result *out) {
   struct mem_input in = {(const unsigned char *)input, len, 0};
-  static size_t offsets[] = {2, 4};
-  memset(&fx, 0, sizeof(fx));
+  struct fx_ctx fx = {0};
   opts.buffsize = BUFF_SIZE;
   opts.max_row_size = BUFF_SIZE / 2;
   opts.errprintf = quiet_errprintf;
   opts.row_handler = fx_row;
+  opts.ctx = &fx;
   opts.read = mem_read;
   opts.stream = &in;
 #ifdef ZSV_EXTRAS
   opts.completed.callback = fx_completed;
+  opts.completed.ctx = &fx;
 #endif
   if (!(fx.p = zsv_new(&opts)))
     return fail("fixed: zsv_new");
-  enum zsv_status stat = fixed ? zsv_set_fixed_offsets(fx.p, 2, offsets) : zsv_status_ok;
+  enum zsv_status stat = fixed ? zsv_set_fixed_offsets(fx.p, 2, fx_offsets) : zsv_status_ok;
+  if (piece == FX_PIECE_WHOLE)
+    piece = len ? len : 1;
   if (!piece)
     while (stat == zsv_status_ok)
       stat = zsv_parse_more(fx.p);
@@ -2110,7 +2117,7 @@ static int test_fixed_finish(void) {
     {"ab12\n\ncd", 3},
     {NULL, FX_LONG_ROWS + 1}, // FX_LONG_ROWS rows, then "zz9"
   };
-  static const size_t pieces[] = {0, SIZE_MAX, 1, 3, 7, 1000};
+  static const size_t pieces[] = {0, FX_PIECE_WHOLE, 1, 3, 7, 1000};
   char *long_input = malloc(FX_LONG_ROWS * 5 + 4);
   if (!long_input)
     return fail("fixed-finish: malloc");
@@ -2131,7 +2138,7 @@ static int test_fixed_finish(void) {
       struct zsv_opts opts;
       struct fx_result r;
       memset(&opts, 0, sizeof(opts));
-      if (fx_run(opts, 1, pieces[k] == SIZE_MAX ? len + !len : pieces[k], s, len, &r))
+      if (fx_run(opts, 1, pieces[k], s, len, &r))
         return 1;
       if (k == 0)
         more_sum = r.sum;
@@ -2156,65 +2163,105 @@ static int test_fixed_finish(void) {
 }
 
 #ifdef ZSV_EXTRAS
-#define FX_LIMIT_ROWS 8
+enum {
+  FX_LIMIT_ROWS = 8,
+  FX_LIMIT_ROW_LEN = 6,         // the longest short row, "a7,07\n" as CSV; the fixed-width row is a byte shorter
+  FX_CUT_LEN = BUFF_SIZE + 904, // a row longer than the buffer, row end included
+  FX_LIMIT_SHAPES = 4           // see test_fixed_limit()
+};
+
+// fixed-width and CSV input holding the same rows give the same row count and parse status under these options
+static int fx_limit_case(const char *fixed_in, size_t fn, const char *csv_in, size_t cn, int shape, size_t max_rows,
+                         size_t ignore, size_t span, size_t piece) {
+  struct zsv_opts opts;
+  struct fx_result f, d;
+  memset(&opts, 0, sizeof(opts));
+  opts.max_rows = max_rows;
+  opts.rows_to_ignore = ignore;
+  opts.header_span = span;
+  opts.keep_empty_header_rows = 1;
+  if (fx_run(opts, 1, piece, fixed_in, fn, &f) || fx_run(opts, 0, piece, csv_in, cn, &d))
+    return 1;
+  if (f.rows == d.rows && f.stat == d.stat && (ignore || span || max_rows > FX_LIMIT_ROWS || f.rows == max_rows))
+    return 0;
+  fprintf(stderr,
+          "  shape %d, max_rows %zu, rows_to_ignore %zu, header_span %zu, %s: fixed %zu rows status %d, CSV %zu "
+          "rows status %d\n",
+          shape, max_rows, ignore, span, piece ? "parse_bytes" : "parse_more", f.rows, (int)f.stat, d.rows,
+          (int)d.stat);
+  return fail("fixed-limit: max_rows differs from CSV");
+}
 
 // fixed-width max_rows: the same row count and parse status as CSV with the same rows, with rows_to_ignore,
-// header_span, a row cut at the buffer size, an unterminated last row, zsv_parse_more() and zsv_parse_bytes()
+// header_span, zsv_parse_more() and zsv_parse_bytes(). Shapes: 0 plain; 1 row 3 cut at the buffer size; 2 no
+// final row end; 3 the last row fills the buffer and ends the input
 static int test_fixed_limit(void) {
-  enum {
-    CUT_LEN = BUFF_SIZE + 904 // a row longer than the buffer
-  };
-  char *fixed_in = malloc(FX_LIMIT_ROWS * 6 + CUT_LEN);
-  char *csv_in = malloc(FX_LIMIT_ROWS * 6 + CUT_LEN);
+  char *fixed_in = malloc(FX_LIMIT_ROWS * FX_LIMIT_ROW_LEN + FX_CUT_LEN + 1);
+  char *csv_in = malloc(FX_LIMIT_ROWS * FX_LIMIT_ROW_LEN + FX_CUT_LEN + 1);
   if (!fixed_in || !csv_in) {
     free(fixed_in);
     free(csv_in);
     return fail("fixed-limit: malloc");
   }
   int rc = 0;
-  for (int shape = 0; shape < 3 && !rc; shape++) { // 0: plain; 1: row 3 cut; 2: no final row end
+  for (int shape = 0; shape < FX_LIMIT_SHAPES && !rc; shape++) {
     size_t fn = 0, cn = 0;
     for (int r = 0; r < FX_LIMIT_ROWS; r++) {
-      if (shape == 1 && r == 3) {
-        memset(fixed_in + fn, 'x', CUT_LEN - 1);
-        memset(csv_in + cn, 'x', CUT_LEN - 1);
-        fn += CUT_LEN - 1, cn += CUT_LEN - 1;
+      size_t long_len = shape == 1 && r == 3 ? FX_CUT_LEN - 1 : shape == 3 && r == FX_LIMIT_ROWS - 1 ? BUFF_SIZE : 0;
+      if (long_len) {
+        memset(fixed_in + fn, 'x', long_len);
+        memset(csv_in + cn, 'x', long_len);
+        fn += long_len, cn += long_len;
       } else {
-        fn += (size_t)snprintf(fixed_in + fn, 6, "a%d%02d", r, r);
-        cn += (size_t)snprintf(csv_in + cn, 7, "a%d,%02d", r, r);
+        fn += (size_t)snprintf(fixed_in + fn, FX_LIMIT_ROW_LEN, "a%d%02d", r, r);
+        cn += (size_t)snprintf(csv_in + cn, FX_LIMIT_ROW_LEN + 1, "a%d,%02d", r, r);
       }
-      if (shape != 2 || r < FX_LIMIT_ROWS - 1)
+      if (r < FX_LIMIT_ROWS - 1 || shape < 2)
         fixed_in[fn++] = csv_in[cn++] = '\n';
     }
     for (size_t max_rows = 1; max_rows <= FX_LIMIT_ROWS + 1 && !rc; max_rows++)
       for (size_t ignore = 0; ignore <= 2 && !rc; ignore += 2)
         for (size_t span = 0; span <= 2 && !rc; span += 2)
-          for (size_t piece = 0; piece <= 1 && !rc; piece++) {
-            struct zsv_opts opts;
-            struct fx_result f, d;
-            memset(&opts, 0, sizeof(opts));
-            opts.max_rows = max_rows;
-            opts.rows_to_ignore = ignore;
-            opts.header_span = span;
-            opts.keep_empty_header_rows = 1;
-            if (fx_run(opts, 1, piece ? fn : 0, fixed_in, fn, &f) || fx_run(opts, 0, piece ? cn : 0, csv_in, cn, &d))
-              rc = 1;
-            else if (f.rows != d.rows || f.stat != d.stat ||
-                     (!ignore && !span && f.rows != max_rows && max_rows <= FX_LIMIT_ROWS)) {
-              fprintf(stderr,
-                      "  shape %d, max_rows %zu, rows_to_ignore %zu, header_span %zu, %s: fixed %zu rows status %d, "
-                      "CSV %zu rows status %d\n",
-                      shape, max_rows, ignore, span, piece ? "parse_bytes" : "parse_more", f.rows, (int)f.stat, d.rows,
-                      (int)d.stat);
-              rc = fail("fixed-limit: max_rows differs from CSV");
-            }
-          }
+          for (int bytes = 0; bytes <= 1 && !rc; bytes++)
+            rc = fx_limit_case(fixed_in, fn, csv_in, cn, shape, max_rows, ignore, span, bytes ? FX_PIECE_WHOLE : 0);
   }
   free(fixed_in);
   free(csv_in);
   return rc;
 }
 #endif
+
+// fixed-width offsets and the pull parser: zsv_next_row() after zsv_set_fixed_offsets(), and the reverse, return
+// zsv_status_invalid_option; no fixed-width row is given
+static int test_fixed_pull(void) {
+  static const char input[] = "ab12\ncd34\n";
+  for (int set_first = 0; set_first <= 1; set_first++) {
+    struct mem_input in = {(const unsigned char *)input, sizeof(input) - 1, 0};
+    struct zsv_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.errprintf = quiet_errprintf;
+    opts.read = mem_read;
+    opts.stream = &in;
+    zsv_parser p = zsv_new(&opts);
+    if (!p)
+      return fail("fixed-pull: zsv_new");
+    int rc = 0;
+    if (set_first) {
+      if (zsv_set_fixed_offsets(p, 2, fx_offsets) != zsv_status_ok)
+        rc = fail("fixed-pull: zsv_set_fixed_offsets() failed");
+      else if (zsv_next_row(p) != zsv_status_invalid_option || zsv_next_row(p) != zsv_status_invalid_option)
+        rc = fail("fixed-pull: zsv_next_row() after zsv_set_fixed_offsets() not refused");
+    } else if (zsv_next_row(p) != zsv_status_row)
+      rc = fail("fixed-pull: zsv_next_row()");
+    else if (zsv_set_fixed_offsets(p, 2, fx_offsets) != zsv_status_invalid_option ||
+             zsv_cell_count(p) != 1) // still the CSV row
+      rc = fail("fixed-pull: zsv_set_fixed_offsets() after zsv_next_row() not refused");
+    zsv_delete(p);
+    if (rc)
+      return rc;
+  }
+  return 0;
+}
 
 static int test_overflow_compat(void) {
   return test_overflow_remainder(ZSV_MODE_COMPAT);
@@ -2265,6 +2312,7 @@ int main(int argc, char *argv[]) {
 #ifdef ZSV_EXTRAS
     {"fixed-limit", test_fixed_limit},
 #endif
+    {"fixed-pull", test_fixed_pull},
   };
   int failed = 0, ran = 0;
   for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

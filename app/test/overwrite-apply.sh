@@ -3,7 +3,7 @@
 # - cells read in any order or more than once get their overwrite: select with reordered or repeated columns,
 #   select -s / --regex-search (which read each row twice), under both engines and the pull parser
 # - fixed-width input (--fixed): each row gets its own overwrites, a cut row's warning names its row; -L counts
-#   the rows CSV input would (the header, a skipped -R row, a cut row once)
+#   the rows CSV input would (the header, a skipped -R row, merged -d rows, a cut row once)
 # - row 0 is the header row after -R (also with --keep-blank-headers or --fixed), skipped blank rows and merged
 #   header rows (-d)
 # - a CSV overwrite source: blank rows and rows with an invalid row or column are skipped; columns within a row may
@@ -133,6 +133,10 @@ add merged.csv B1 H B2 Q
 check_err "merged header" 'a c,H
 1,Q
 ' '' select -1 -d 2 merged.csv
+printf 'name\nunit\nal  \nbo  \n' > mf.txt
+check_err "merged header fixed limit" 'name unit
+al
+' '' select --fixed 4 -d 2 -L 3 mf.txt
 
 # CSV overwrite source: a blank row, an empty key, a non-numeric key, columns out of order within a row
 printf 'a,b,c\n1,2,3\n4,5,6\n' > d.csv

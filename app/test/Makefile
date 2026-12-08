@@ -491,7 +491,7 @@ ${TMP_DIR}/sec_repro_fast_nonstandard_oob: sec/repro_fast_nonstandard_OOB.c ${TH
 
 ${TMP_DIR}/sec_repro_parser_state: sec/repro_parser_state.c $(wildcard ${THIS_LIB_BASE}/src/*.c ${THIS_LIB_BASE}/src/*.h)
 	@mkdir -p ${TMP_DIR}
-	@${SAN_CC} ${SAN_BUILD_FLAGS} sec/repro_parser_state.c -o $@
+	@${SAN_CC} ${SAN_BUILD_FLAGS} -DZSV_EXTRAS sec/repro_parser_state.c -o $@
 
 test-vuln-asan-repro: ${TMP_DIR}/sec_repro
 	@${TEST_INIT}
