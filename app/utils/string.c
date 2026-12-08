@@ -306,6 +306,11 @@ const unsigned char *zsv_strtrim(const char unsigned *restrict s, size_t *lenp) 
 }
 
 size_t zsv_strnext(const unsigned char *s, size_t len, int32_t *codepoint) {
+  // ASCII, as utf8proc_iterate() decodes it, without the call: zsv_strtrim() reads a cell's first and last characters
+  if (LIKELY(len && *s < 0x80)) {
+    *codepoint = *s;
+    return 1;
+  }
   utf8proc_ssize_t bytes_read = utf8proc_iterate(s, len, (utf8proc_int32_t *)codepoint);
   if (bytes_read < 1)
     return 0;

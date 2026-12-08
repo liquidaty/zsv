@@ -1,4 +1,5 @@
-// Unit test for zsv_strfold() / zsv_strcasestr_folded(): case-insensitive UTF-8 substring search.
+// Unit test for zsv_strfold() / zsv_strcasestr_folded() (case-insensitive UTF-8 substring search), and for
+// zsv_strnext() / zsv_strlast() / zsv_strtrim().
 // Exit status is the number of failed checks.
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,6 +145,30 @@ int main(void) {
       CHECK(large < 4 * small + 0.01, "1 MB scan %.4fs vs 16 x 64 KB scans %.4fs: no longer linear", large, small);
       free(hay);
     }
+  }
+
+  // zsv_strnext(): the ASCII shortcut decodes as utf8proc does and reads nothing when len is 0
+  {
+    int32_t cp = -1;
+    unsigned char *none = malloc(1); // ASan reports a read past it if the len guard is lost
+    CHECK(none != NULL, "malloc");
+    if (none) {
+      none[0] = 'a';
+      CHECK(zsv_strnext(none + 1, 0, &cp) == 0 && cp == -1, "len 0: returned a character");
+      free(none);
+    }
+    for (unsigned c = 0; c < 0x80; c++) {
+      unsigned char b = (unsigned char)c;
+      cp = -1;
+      CHECK(zsv_strnext(&b, 1, &cp) == 1 && cp == (int32_t)c, "ASCII 0x%02x: got codepoint %d", c, cp);
+    }
+    CHECK(zsv_strnext((const unsigned char *)"\xC3\xA9", 2, &cp) == 2 && cp == 0xE9, "U+00E9 decodes to 2 bytes");
+    CHECK(zsv_strnext((const unsigned char *)"\xC3", 1, &cp) == 0, "truncated sequence gives 0");
+    CHECK(zsv_strlast((const unsigned char *)"ab\xC3\xA9", 4, &cp) == 2 && cp == 0xE9, "last char U+00E9");
+    CHECK(zsv_strlast((const unsigned char *)"\xC3\xA9z", 3, &cp) == 1 && cp == 'z', "last char z");
+    size_t len = 9;
+    const unsigned char *t = zsv_strtrim((const unsigned char *)" \t\xC2\xA0x y\t ", &len);
+    CHECK(len == 3 && !memcmp(t, "x y", 3), "trim ASCII and U+00A0 whitespace: got %zu bytes", len);
   }
 
   if (failures)
