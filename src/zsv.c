@@ -664,8 +664,17 @@ finish:
     if (!scanner->abort) {
       // at cell_start: an empty last cell after a delimiter (a stored cell), or nothing after a row end
       if (scanner->scanned_length > scanner->cell_start ||
-          (scanner->scanned_length == scanner->cell_start && scanner->row.used))
-        cell_dl(scanner, scanner->buff.buff + scanner->cell_start, scanner->scanned_length - scanner->cell_start);
+          (scanner->scanned_length == scanner->cell_start && scanner->row.used)) {
+#ifdef ZSV_FAST_PARSER_AVAILABLE
+        // a cell the fast engine scanned has no quote flags: store it raw, as its loop stores cells, so that
+        // cell_dl() does not flag a comma in it for quoting (zsv_cell_is_raw_quoted() needs quoted 0)
+        if (scanner->mode == ZSV_MODE_DELIM_FAST && !scanner->quoted && !scanner->buffer_exceeded)
+          fast_store_cell_slow(scanner, scanner->buff.buff + scanner->cell_start,
+                               scanner->scanned_length - scanner->cell_start);
+        else
+#endif
+          cell_dl(scanner, scanner->buff.buff + scanner->cell_start, scanner->scanned_length - scanner->cell_start);
+      }
       // the fast engine's SIMD path leaves have_cell set after a block that ends a row: also require a
       // stored cell. buffer_exceeded: a cut row whose rest ended at a buffer end, where it was cut again:
       // its row end

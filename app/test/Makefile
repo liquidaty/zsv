@@ -423,13 +423,14 @@ ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}: test_eof_quote_chunk.c ${BUILD_DIR}/
 # rows and cells compat gives (stray quotes, CRLF, unclosed quotes at the end of input)
 FAST_CHUNK_PARITY_FILES=$(addprefix ${TEST_DATA_DIR}/test/,count_stray_quote_tail.csv quote_mid_cell.csv \
   quote_mid_cell_buffer.csv quote_mid_cell_short.csv quoted_nonstandard.csv crlf_quoted_cells.csv)
+# under emcc the test runs in node, whose in-memory filesystem does not hold the data files
 test-fast-chunk-parity: ${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}
 	@${TEST_INIT}
-	@$< -r 300 1 ${FAST_CHUNK_PARITY_FILES} && ${TEST_PASS} || ${TEST_FAIL}
+	@$< -r 300 1 $(if $(filter emcc,${CCBN}),,${FAST_CHUNK_PARITY_FILES}) && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}: test_fast_chunk_parity.c ${BUILD_DIR}/lib/libzsv.a
+${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}: test_fast_chunk_parity.c ../utils/rng.c ${BUILD_DIR}/lib/libzsv.a
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_fast_chunk_parity.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include test_fast_chunk_parity.c ../utils/rng.c -L${BUILD_DIR}/lib -lzsv -o $@
 
 # -----------------------------------------------------------------------------
 # Sanitizer-driven reproduction of the integer-underflow investigation.

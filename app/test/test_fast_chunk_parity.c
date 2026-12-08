@@ -2,11 +2,22 @@
 // Each input is fed to the fast engine in chunks of every size from 1 to MAX_CHUNK; its rows,
 // cells and final status must equal those compat gives for the whole input in one call.
 // Modes: plain cells, cells with a cell_handler (the fast engine's per-cell path), and skip-cells
-// (row count only). The fast engine stores quoted cells raw: the test unquotes a copy with
-// zsv_cell_unquote_raw(), so it compares values and does not compare the cells' quoted flags.
+// (row count only), each with ',', '\t' and ';' as the delimiter. The fast engine stores quoted
+// cells raw: the test unquotes a copy with zsv_cell_unquote_raw(), so it compares values. Of the
+// quoted flags it checks one: with a delimiter other than ',', compat must flag a cell holding a
+// comma (writers that skip the quoting check depend on it).
+//
+// A row longer than the buffer is checked too: its rest, which overflow_row_handler sees, must match.
+//
+// On a build without a SIMD fast engine (no ZSV_FAST_PARSER_AVAILABLE) the fast engine is compat,
+// so the test compares compat with compat.
+//
+// Known difference, not covered: with malformed_utf8_replace, compat removes a cell's quotes before
+// it checks UTF-8 and the fast engine checks the raw cell, so "\xc3"\x82 is one valid character
+// under compat and two replacement characters under the fast engine.
 //
 // Usage: test_fast_chunk_parity [-v] [-r <iterations> <seed>] [file...]
-//   Checks the built-in cases, then <iterations> random inputs, then each file.
+//   Checks the built-in cases and the long row, then <iterations> random inputs, then each file.
 //   -v prints both outputs and the input of each mismatch.
 // Exit status: 0 if every run matches, 1 on a mismatch, 2 on a setup error.
 #include <stdio.h>
@@ -14,10 +25,12 @@
 #include <string.h>
 #include <zsv.h>
 #include <zsv/utils/cell_unquote.h>
+#include <zsv/utils/rng.h>
 
 #define MAX_CHUNK 300
 #define RANDOM_MAX_LEN 400 // longer than several 64-byte blocks, so rows cross blocks and chunks
-#define MAX_REPORTED 20    // stop the random run after this many mismatched runs
+#define CUT_ROW_LEN (2 * ZSV_MIN_SCANNER_BUFFSIZE + 1000) // cut twice by the smallest buffer
+#define MAX_REPORTED 20                                   // stop the random run after this many mismatched runs
 #define EXIT_MISMATCH 1
 #define EXIT_SETUP 2
 
@@ -28,6 +41,7 @@ enum mode {
   MODE_COUNT
 };
 static const char *mode_name[MODE_COUNT] = {"cells", "cell_handler", "skip"};
+static const char delimiters[] = {',', '\t', ';'};
 
 struct out {
   char *s;
@@ -54,17 +68,29 @@ static void out_add(struct out *o, const void *p, size_t n) {
 struct run {
   zsv_parser parser;
   enum mode mode;
+  char delimiter;
+  unsigned char engine;
+  char cut; // smallest buffer, with malformed-UTF-8 repair: rows cut at the buffer reach overflow_row_handler
   struct out out;
 };
+
+static struct run *overflow_run; // overflow_row_handler is passed the parser, not ctx
 
 static void cell_handler(void *ctx, unsigned char *s, size_t n) {
   (void)ctx, (void)s, (void)n;
 }
 
+/* the parser's warnings (e.g. skipped empty header rows) are the same for both engines */
+static int quiet_errprintf(void *ctx, const char *format, ...) {
+  (void)ctx, (void)format;
+  return 0;
+}
+
 /* appends the row as [value#len|value#len...] */
-static void row_handler(void *ctx) {
-  struct run *r = ctx;
-  out_add(&r->out, "[", 1);
+/* overflow: the rest of a cut row, which both engines store raw */
+static void append_row(struct run *r, char overflow) {
+  const char *start = overflow ? "overflow[" : "[";
+  out_add(&r->out, start, strlen(start));
   size_t n = r->mode == MODE_SKIP ? 0 : zsv_cell_count(r->parser);
   for (size_t i = 0; i < n; i++) {
     struct zsv_cell c = zsv_get_cell(r->parser, i);
@@ -79,19 +105,43 @@ static void row_handler(void *ctx) {
     }
     char len_str[32];
     out_add(&r->out, len_str, (size_t)snprintf(len_str, sizeof(len_str), "#%zu", c.len));
+    // compat flags a cell holding a comma for quoting when the delimiter is not a comma (writers that
+    // skip the quoting check rely on it): mark a missing flag, which the fast engine's output lacks
+    if (r->engine == ZSV_SCAN_ENGINE_COMPAT && !overflow && r->delimiter != ',' && !c.quoted &&
+        memchr(c.str, ',', c.len))
+      out_add(&r->out, "!unflagged", strlen("!unflagged"));
   }
   out_add(&r->out, "]\n", 2);
+}
+
+static void row_handler(void *ctx) {
+  append_row(ctx, 0);
+}
+
+static void overflow_row_handler(void *parser) {
+  (void)parser;
+  append_row(overflow_run, 1);
 }
 
 static enum zsv_status parse(struct run *r, unsigned char engine, const unsigned char *in, size_t len, size_t chunk) {
   struct zsv_opts opts;
   memset(&opts, 0, sizeof opts);
-  opts.scan_engine = engine;
-  opts.keep_empty_header_rows = 1; // the empty-header-row check sees no cells in skip mode (api.h)
+  opts.scan_engine = r->engine = engine;
+  opts.delimiter = r->delimiter;
+  if (r->mode == MODE_SKIP) // the empty-header-row check sees no cells in skip mode (api.h)
+    opts.keep_empty_header_rows = 1;
   opts.row_handler = row_handler;
+  opts.errprintf = quiet_errprintf;
   opts.ctx = r;
   if (r->mode == MODE_CELL_HANDLER)
     opts.cell_handler = cell_handler;
+  if (r->cut) {
+    opts.buffsize = ZSV_MIN_SCANNER_BUFFSIZE;
+    opts.max_row_size = ZSV_MIN_SCANNER_BUFFSIZE / 2; // a larger max_row_size enlarges the buffer
+    opts.malformed_utf8_replace = '?';
+    opts.overflow_row_handler = overflow_row_handler;
+    overflow_run = r;
+  }
   r->out.len = 0;
   if (!(r->parser = zsv_new(&opts))) {
     fprintf(stderr, "Unable to create parser\n");
@@ -111,33 +161,50 @@ static enum zsv_status parse(struct run *r, unsigned char engine, const unsigned
 
 static int verbose;
 
-static void print_escaped(const unsigned char *s, size_t len) {
-  for (size_t i = 0; i < len; i++)
-    printf(s[i] == '\n' ? "\\n" : s[i] == '\r' ? "\\r" : s[i] == '\\' ? "\\\\" : "%c", s[i]);
+/* prints s with \n, \r, \\ and bytes outside printable ASCII escaped */
+static void print_escaped(const void *p, size_t len) {
+  const unsigned char *s = p;
+  for (size_t i = 0; i < len; i++) {
+    if (s[i] == '\n')
+      printf("\\n");
+    else if (s[i] == '\r')
+      printf("\\r");
+    else if (s[i] == '\\')
+      printf("\\\\");
+    else if (s[i] < ' ' || s[i] > '~')
+      printf("\\x%02x", s[i]);
+    else
+      putchar(s[i]);
+  }
   printf("\n");
 }
 
 /* returns the number of mismatched runs */
-static int check_input(const char *label, const unsigned char *in, size_t len) {
+static int check_input(const char *label, const unsigned char *in, size_t len, char cut) {
   int bad = 0;
-  for (enum mode m = 0; m < MODE_COUNT; m++) {
-    struct run want = {.mode = m}, got = {.mode = m};
-    enum zsv_status want_stat = parse(&want, ZSV_SCAN_ENGINE_COMPAT, in, len, len ? len : 1);
-    size_t max_chunk = len < MAX_CHUNK ? len : MAX_CHUNK;
-    for (size_t chunk = 1; chunk <= max_chunk; chunk++) {
-      enum zsv_status got_stat = parse(&got, ZSV_SCAN_ENGINE_FAST, in, len, chunk);
-      if (got_stat != want_stat || got.out.len != want.out.len ||
-          (want.out.len && memcmp(got.out.s, want.out.s, want.out.len))) {
-        bad++;
-        printf("MISMATCH %s mode=%s chunk=%zu status compat=%d fast=%d\n", label, mode_name[m], chunk, (int)want_stat,
-               (int)got_stat);
-        if (verbose)
-          printf("--- compat\n%s--- fast\n%s", want.out.s ? want.out.s : "", got.out.s ? got.out.s : "");
+  for (size_t d = 0; d < sizeof(delimiters); d++)
+    for (enum mode m = 0; m < MODE_COUNT; m++) {
+      struct run want = {.mode = m, .delimiter = delimiters[d], .cut = cut}, got = want;
+      enum zsv_status want_stat = parse(&want, ZSV_SCAN_ENGINE_COMPAT, in, len, len ? len : 1);
+      size_t max_chunk = len < MAX_CHUNK ? len : MAX_CHUNK;
+      for (size_t chunk = 1; chunk <= max_chunk; chunk++) {
+        enum zsv_status got_stat = parse(&got, ZSV_SCAN_ENGINE_FAST, in, len, chunk);
+        if (got_stat != want_stat || got.out.len != want.out.len ||
+            (want.out.len && memcmp(got.out.s, want.out.s, want.out.len))) {
+          bad++;
+          printf("MISMATCH %s delimiter=%d mode=%s chunk=%zu status compat=%d fast=%d\n", label, delimiters[d],
+                 mode_name[m], chunk, (int)want_stat, (int)got_stat);
+          if (verbose) {
+            printf("--- compat\n");
+            print_escaped(want.out.s, want.out.len);
+            printf("--- fast\n");
+            print_escaped(got.out.s, got.out.len);
+          }
+        }
       }
+      free(want.out.s);
+      free(got.out.s);
     }
-    free(want.out.s);
-    free(got.out.s);
-  }
   if (bad && verbose) {
     printf("INPUT %s: ", label);
     print_escaped(in, len);
@@ -159,24 +226,30 @@ static const char *cases[] = {
   "h\nx\"\"\"y\n\"z\"\n",                    /* run of quotes mid-cell */
   "h,i\n\"a,b\",c\"d\r\n\"e\r\nf\",g\r\n",   /* stray quote, then a quoted CRLF */
   "\r \n\"\"\"b,\n\n,\r",                    /* unclosed quoted cell holding "" at the end of input */
+  "\"a,b\"",                                 /* quoted last cell holding a comma, no row end */
+  "x\t\"a,b\"",                              /* the same after a tab */
+  "h\n\"a,b\"",                              /* the same in the second row */
+  "x;\"a;b\",\"c,d\"",                       /* quoted cells holding ';' and ',', no row end */
 };
 
 /* returns the number of mismatched runs, up to about MAX_REPORTED */
 static int check_random(unsigned long iterations, unsigned seed) {
-  // dense quotes; sparse quotes with long cells; CRLF
-  static const char *alphabets[] = {"ab,,\"\"\n\r ", "abcdefghijklmnopqrstuvwxyz,,\n\"", "abcdefgh,\"\r\n\r\n"};
+  // dense quotes; sparse quotes with long cells; CRLF. Each holds every delimiter the test uses
+  static const char *alphabets[] = {"ab,,\t;\"\"\n\r ", "abcdefghijklmnopqrstuvwxyz,,\t;\n\"",
+                                    "abcdefgh,\t;\"\r\n\r\n"};
   int bad = 0;
-  srand(seed);
+  struct zsv_rng rng;
+  zsv_rng_seed(&rng, seed);
   for (unsigned long it = 0; it < iterations && bad < MAX_REPORTED; it++) {
     unsigned char in[RANDOM_MAX_LEN];
-    const char *alphabet = alphabets[rand() % (int)(sizeof(alphabets) / sizeof(alphabets[0]))];
-    int alphabet_len = (int)strlen(alphabet);
-    size_t len = (size_t)(rand() % RANDOM_MAX_LEN) + 1;
+    const char *alphabet = alphabets[zsv_rng_below(&rng, sizeof(alphabets) / sizeof(alphabets[0]))];
+    size_t alphabet_len = strlen(alphabet);
+    size_t len = (size_t)zsv_rng_below(&rng, RANDOM_MAX_LEN) + 1;
     for (size_t k = 0; k < len; k++)
-      in[k] = (unsigned char)alphabet[rand() % alphabet_len];
+      in[k] = (unsigned char)alphabet[zsv_rng_below(&rng, alphabet_len)];
     char label[48];
     snprintf(label, sizeof(label), "random-%u-%lu", seed, it);
-    bad += check_input(label, in, len);
+    bad += check_input(label, in, len, 0);
   }
   return bad;
 }
@@ -218,7 +291,16 @@ int main(int argc, char *argv[]) {
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     char label[32];
     snprintf(label, sizeof(label), "case-%zu", i);
-    bad += check_input(label, (const unsigned char *)cases[i], strlen(cases[i]));
+    bad += check_input(label, (const unsigned char *)cases[i], strlen(cases[i]), 0);
+  }
+  { // a row cut twice at the buffer, ending without a row end in a cell with a malformed UTF-8 byte
+    static unsigned char in[CUT_ROW_LEN + 16];
+    size_t len = (size_t)snprintf((char *)in, sizeof(in), "h1,h2\n1,");
+    for (; len < CUT_ROW_LEN; len++)
+      in[len] = (unsigned char)('a' + len % 26);
+    static const char tail[] = ",x\xffy";
+    memcpy(in + len, tail, sizeof(tail) - 1);
+    bad += check_input("cut-row", in, len + sizeof(tail) - 1, 1);
   }
   if (argi < argc && !strcmp(argv[argi], "-r")) {
     if (argi + 2 >= argc) {
@@ -235,7 +317,7 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "Unable to read %s\n", argv[argi]);
       return EXIT_SETUP;
     }
-    bad += check_input(argv[argi], buf, len);
+    bad += check_input(argv[argi], buf, len, 0);
     free(buf);
   }
   if (bad)
