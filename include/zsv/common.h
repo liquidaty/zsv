@@ -133,6 +133,8 @@ struct zsv_overwrite_data {
 struct zsv_opt_overwrite {
   void *ctx;
   enum zsv_status (*open)(void *ctx);
+  /* next(): the next entry, in ascending row order (any column order within a row); odata->val need only stay valid
+   * until the following call */
   enum zsv_status (*next)(void *ctx, struct zsv_overwrite_data *odata);
   enum zsv_status (*close)(void *ctx);
   char cancel; // explicitly cancel application of overwrites

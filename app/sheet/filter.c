@@ -24,8 +24,10 @@ static int zsvsheet_nullify_row_buff(zsv_parser z) {
   int have_overwrite = 0;
   for (unsigned int i = 0; i < j; i++) {
     struct zsv_cell cell = zsv_get_cell(z, i);
-    if (cell.overwritten)
+    if (cell.overwritten) { // outside the parse buffer: the caller's per-cell pass matches it
       have_overwrite = 1;
+      continue;
+    }
     if (end) {
       while (end < cell.str) {
         *end = '\0';
@@ -56,20 +58,22 @@ static void zsvsheet_save_filtered_file_row_handler(zsvsheet_transformation trn)
         col_count++, start_ix++;
     }
     int have_overwrite = single_row_ix_plus_1 ? 0 : zsvsheet_nullify_row_buff(parser);
-    if (have_overwrite || single_row_ix_plus_1) {
-      // Cell by cell. For a single-column filter the range is exactly one cell, and
-      // that cell must match even if blank (a blank cell should fail e.g. /[a-zA-Z]/).
-      // For the have_overwrite case (whole-row scan with an overwritten cell), blank
-      // cells are exempted so an unrelated blank column doesn't reject the row; every
-      // non-empty cell in range must still match.
-      for (unsigned int i = start_ix; i < col_count; i++) {
+    if (single_row_ix_plus_1) {
+      // a single-column filter: the one cell must match, even if blank (a blank cell should fail e.g. /[a-zA-Z]/)
+      struct zsv_cell cell = zsv_get_cell(parser, start_ix);
+      if (!zsvsheet_pattern_match(&ctx->pattern, cell.str, cell.len))
+        return; // no match: don't save this row
+    } else if (have_overwrite) {
+      // a whole-row filter on a row with an overwritten cell, which is outside the parse buffer: match cell by cell.
+      // As in the span match below, the row passes when any cell matches
+      unsigned int i = 0;
+      for (; i < col_count; i++) {
         struct zsv_cell cell = zsv_get_cell(parser, i);
-        if (single_row_ix_plus_1) {
-          if (!zsvsheet_pattern_match(&ctx->pattern, cell.str, cell.len))
-            return; // no match (including a blank cell): don't save this row
-        } else if (cell.len && !zsvsheet_pattern_match(&ctx->pattern, cell.str, cell.len))
-          return; // no match: don't save this row
+        if (zsvsheet_pattern_match(&ctx->pattern, cell.str, cell.len))
+          break;
       }
+      if (i == col_count)
+        return; // no cell matches: don't save this row
     } else {
       // The cells were NUL-separated by zsvsheet_nullify_row_buff() above, and the
       // regex was compiled with '\0' as the newline, so ^ and $ still anchor per cell

@@ -120,9 +120,7 @@ size_t zsv_cell_count(zsv_parser parser);
 struct zsv_cell zsv_get_cell(zsv_parser parser, size_t index);
 
 /**
- * In a row handler: whether the parser's overwrite source (opts.overwrite) has an entry for the current row. Call it
- * before any zsv_get_cell() for the row: the overwrite cursor only moves forward, so after a cell has been read the
- * result can be zsv_row_overwrite_none for a row that has overwrites.
+ * In a row handler: whether the parser's overwrite source (opts.overwrite) has an entry for the current row
  *
  * @return see enum zsv_row_overwrite (zsv/common.h)
  */
@@ -224,7 +222,8 @@ ZSV_EXPORT enum zsv_status zsv_set_scan_filter(zsv_parser parser,
 
 /**
  * Set parsing mode to fixed-width. Once set to fixed mode, a parser may not be
- *   set back to CSV mode
+ *   set back to CSV mode. Fixed-width mode does not support pull parsing: this call after zsv_next_row(), or
+ *   zsv_next_row() after it, returns zsv_status_invalid_option
  * @return status code
  * @param parser parser handle
  * @param count number of elements in offsets
@@ -306,10 +305,14 @@ void zsv_abort(zsv_parser);
 ZSV_EXPORT size_t zsv_scanned_length(zsv_parser);
 
 /**
- * @return cumulative number of input bytes scanned across all requests by this parser. A row inserted
- * by opts.insert_header_row is not input: its bytes are not counted, and the value inside its row
- * handler (or, for zsv_next_row() and for a parse that reads no input, until the next input is read)
- * is not an input position
+ * @return cumulative number of input bytes scanned across all requests by this parser. The count includes
+ * the bytes of a row cut for exceeding the buffer, and after zsv_finish() it is the total input length.
+ *
+ * A row inserted by opts.insert_header_row is not input: its bytes are not counted, and the value inside its
+ * row handler (or, for zsv_next_row() and for a parse that reads no input, until the next input is read) is
+ * not an input position.
+ *
+ * Where size_t is 32 bits (e.g. wasm32), the value wraps past 4 GiB of input.
  */
 ZSV_EXPORT size_t zsv_cum_scanned_length(zsv_parser parser);
 

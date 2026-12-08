@@ -112,11 +112,11 @@ ifneq ($(ZSV_NO_PARALLEL),1)
 endif
 TESTS+=test-check test-overflow-error test-cell-regressions
 ifneq ($(ZSV_EXTRAS),)
-  TESTS+=test-limit-rows-pull
+  TESTS+=test-limit-rows-pull test-overwrite-apply
 endif
 TESTS+=test-rename-select
 TESTS+=test-quoted-nonstandard
-TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit
+TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit test-header-span-cut
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
@@ -158,9 +158,13 @@ ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-vuln-cve-underflow
   TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-cut-row-cells-api # host-compiled check of cut-row cells via the library API
+  ifneq ($(ZSV_EXTRAS),)
+    TESTS+=test-overwrite-api # host-compiled check of overwrites via the library API
+  endif
   TESTS+=test-rng # host-compiled reference-vector check of zsv/utils/rng
   TESTS+=test-strcasestr # host-compiled unit test of the caseless UTF-8 search in zsv/utils/string
   TESTS+=test-eof-quote-chunk # host-compiled check of parse_bytes chunk boundaries inside a quoted cell
+  TESTS+=test-fast-chunk-parity # host-compiled check: fast engine equals compat at every parse_bytes chunk size
   TESTS+=test-sheet-edits # host-compiled unit test of the sheet cell-edit container
   TESTS+=test-sheet-lexer # host-compiled unit test of the sheet command lexer
   TESTS+=test-sheet-hidden-columns # host-compiled unit test of the sheet hidden-column set and name matcher
@@ -406,6 +410,19 @@ ifneq ($(ZSV_EXTRAS),)
   ${TMP_DIR}/test_limit_rows_pull${HOST_EXE}: test_limit_rows_pull.c ${BUILD_DIR}/lib/libzsv.a
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_limit_rows_pull.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+  test-overwrite-api: ${TMP_DIR}/test_overwrite_api${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+  ${TMP_DIR}/test_overwrite_api${HOST_EXE}: test_overwrite_api.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} -I../../include test_overwrite_api.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+  # overwrites applied in any cell read order, in fixed-width mode, and from a CSV source
+  test-overwrite-apply: $(foreach c,select select-pull 2tsv echo overwrite,${BUILD_DIR}/bin/zsv_$c${EXE})
+	@${TEST_INIT}
+	@sh overwrite-apply.sh "${BUILD_DIR}/bin" "${TMP_DIR}" "${EXE}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
 endif
 
 # zsv_parse_bytes() chunk boundary immediately after a quoted cell's opening
@@ -417,6 +434,19 @@ test-eof-quote-chunk: ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}
 ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}: test_eof_quote_chunk.c ${BUILD_DIR}/lib/libzsv.a
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_eof_quote_chunk.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+# The fast engine, fed through zsv_parse_bytes() in chunks of every size up to 300 bytes, gives the
+# rows and cells compat gives (stray quotes, CRLF, unclosed quotes at the end of input)
+FAST_CHUNK_PARITY_FILES=$(addprefix ${TEST_DATA_DIR}/test/,count_stray_quote_tail.csv quote_mid_cell.csv \
+  quote_mid_cell_buffer.csv quote_mid_cell_short.csv quoted_nonstandard.csv crlf_quoted_cells.csv)
+# under emcc the test runs in node, whose in-memory filesystem does not hold the data files
+test-fast-chunk-parity: ${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}
+	@${TEST_INIT}
+	@$< -r 300 1 $(if $(filter emcc,${CCBN}),,${FAST_CHUNK_PARITY_FILES}) && ${TEST_PASS} || ${TEST_FAIL}
+
+${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}: test_fast_chunk_parity.c ../utils/rng.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include test_fast_chunk_parity.c ../utils/rng.c -L${BUILD_DIR}/lib -lzsv -o $@
 
 # -----------------------------------------------------------------------------
 # Sanitizer-driven reproduction of the integer-underflow investigation.
@@ -461,7 +491,7 @@ ${TMP_DIR}/sec_repro_fast_nonstandard_oob: sec/repro_fast_nonstandard_OOB.c ${TH
 
 ${TMP_DIR}/sec_repro_parser_state: sec/repro_parser_state.c $(wildcard ${THIS_LIB_BASE}/src/*.c ${THIS_LIB_BASE}/src/*.h)
 	@mkdir -p ${TMP_DIR}
-	@${SAN_CC} ${SAN_BUILD_FLAGS} sec/repro_parser_state.c -o $@
+	@${SAN_CC} ${SAN_BUILD_FLAGS} -DZSV_EXTRAS sec/repro_parser_state.c -o $@
 
 test-vuln-asan-repro: ${TMP_DIR}/sec_repro
 	@${TEST_INIT}
@@ -916,6 +946,21 @@ test-cut-row-numbers: ${BUILD_DIR}/bin/zsv_select${EXE}
 	  ${PREFIX} $< ${TEST_DATA_DIR}/test/cut_rows.csv --parser $$p -r 1024 -B 4096 2>${TMP_DIR}/$@.$$p >/dev/null && \
 	  ${CMP} ${TMP_DIR}/$@.$$p expected/$@.out || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# --header-row-span counts a header row cut at the buffer size (its head joins the header, its rest is dropped)
+# and keeps the cells of a header row longer than the first; select and select-pull, both parsers
+test-header-span-cut: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_select-pull${EXE}
+	@${TEST_INIT}
+	@(printf 'a,b\n'; awk 'BEGIN { while (n++ < 5000) printf "x"; print ",y" }'; printf 'e,f\n1,2\n3,4\n') > ${TMP_DIR}/$@.csv
+	@printf 'a\nc,d\ne,f\n1,2\n' > ${TMP_DIR}/$@.grow.csv
+	@(printf 'a '; awk 'BEGIN { while (n++ < 4096) printf "x"; print " e,b f" }'; printf '1,2\n3,4\na c e,d f\n1,2\n') \
+	  > ${TMP_DIR}/$@.expected
+	@(for c in select select-pull; do for p in fast compat; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} --parser $$p -d 3 -r 1024 -B 4096 ${TMP_DIR}/$@.csv 2>/dev/null \
+	    > ${TMP_DIR}/$@.out && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} --parser $$p -d 3 ${TMP_DIR}/$@.grow.csv >> ${TMP_DIR}/$@.out && \
+	  ${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected || exit 1; \
+	done; done) && ${TEST_PASS} || ${TEST_FAIL}
 
 # The standalone select help lists only options select accepts (-C and -L,--max-row-size are not)
 test-select-help-options: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_select-pull${EXE}
@@ -2201,6 +2246,13 @@ else
   SHEET_REGEX_TESTS=
 endif
 
+# overwrites (and zsv_overwrite) exist only with ZSV_EXTRAS
+ifneq ($(ZSV_EXTRAS),)
+  SHEET_OVERWRITE_TESTS=test-sheet-overwrite test-sheet-overwrite-filter-1 test-sheet-overwrite-filter-2
+else
+  SHEET_OVERWRITE_TESTS=
+endif
+
 # --only-crlf is compiled out by configure --disable-only-crlf
 ifneq ($(ZSV_NO_ONLY_CRLF),1)
   SHEET_ONLY_CRLF_TESTS=test-sheet-edit-only-crlf
@@ -2211,7 +2263,7 @@ endif
 test-sheet-all: \
 	test-sheet-1 test-sheet-2 test-sheet-3 test-sheet-4 test-sheet-5 test-sheet-6 test-sheet-7 test-sheet-8 test-sheet-9 \
 	test-sheet-10 test-sheet-11 test-sheet-12 test-sheet-13 test-sheet-14 test-sheet-15 test-sheet-16 test-sheet-17 \
-	test-sheet-18 test-sheet-19 test-sheet-20 \
+	test-sheet-18 test-sheet-19 test-sheet-20 ${SHEET_OVERWRITE_TESTS} \
 	test-sheet-hide-1 test-sheet-hide-2 test-sheet-hide-3 test-sheet-hide-4 test-sheet-hide-5 test-sheet-hide-6 \
 	test-sheet-hide-7 test-sheet-hide-8 test-sheet-hide-9 test-sheet-hide-10 test-sheet-hide-11 \
 	test-sheet-hide-12 test-sheet-hide-13 test-sheet-sortexpr-quoted test-sheet-status-persists \
@@ -2307,6 +2359,38 @@ test-sheet-1: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	tmux -L $@ -v new-session -x 80 -y 5 -d -s $@ "${PREFIX} $< worldcitiespop_mil.csv" && \
 	${EXPECT} $@ indexed && \
 	tmux -L $@ send-keys -t $@ Down Up && \
+	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
+
+# -1 (apply overwrites): the screen shows the overwritten values, also after a jump past the first screen buffer,
+# which (once the index is ready) a mid-file parser with its own overwrite source reads
+test-sheet-overwrite: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${BUILD_DIR}/bin/zsv_overwrite${EXE}
+	@${TEST_INIT}
+	@mkdir -p ${TMP_DIR}/$@ && \
+	  awk 'BEGIN { print "a,b,c"; for (i = 1; i <= 3000; i++) print i "," i * 2 "," i * 3 }' > ${TMP_DIR}/$@/t.csv && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv clear >/dev/null 2>&1; \
+	  for c in A2:X C2:Z B3:Y A3000:OWA B3001:OWB; do \
+	    ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv add $${c%%:*} $${c#*:} >/dev/null || exit 1; \
+	  done
+	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
+	tmux -L $@ new-session -x 60 -y 6 -d -s $@ "${PREFIX} $< -1 ${TMP_DIR}/$@/t.csv" && \
+	${EXPECT} $@ open && sleep 1 && tmux -L $@ send-keys -t $@ G && \
+	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
+
+# -1 with a whole-row filter: a row passes when any cell matches, also when the row has an overwritten cell.
+# filter-1 matches an overwritten value (X), filter-2 a raw value (r2) in a row with an overwrite elsewhere (B3=Y)
+test-sheet-overwrite-filter-1: SHEET_OW_FILTER=X
+test-sheet-overwrite-filter-2: SHEET_OW_FILTER=r2
+test-sheet-overwrite-filter-1 test-sheet-overwrite-filter-2: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${BUILD_DIR}/bin/zsv_overwrite${EXE}
+	@${TEST_INIT}
+	@mkdir -p ${TMP_DIR}/$@ && \
+	  printf 'a,b,c\np1,q1,r1\np2,q2,r2\np3,q3,r3\n' > ${TMP_DIR}/$@/t.csv && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv clear >/dev/null 2>&1; \
+	  for c in A2:X C2:Z B3:Y; do \
+	    ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv add $${c%%:*} $${c#*:} >/dev/null || exit 1; \
+	  done
+	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
+	tmux -L $@ new-session -x 60 -y 6 -d -s $@ "${PREFIX} $< -1 ${TMP_DIR}/$@/t.csv" && \
+	${EXPECT} $@ open && tmux -L $@ send-keys -t $@ "f" "${SHEET_OW_FILTER}" ENTER && \
 	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
 
 test-sheet-2: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
