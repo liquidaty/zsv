@@ -37,6 +37,8 @@ enum zsv_status zsv_overwrite_context_delete(void *h) {
       fclose(ctx->csv.f);
     if (ctx->csv.parser)
       zsv_delete(ctx->csv.parser);
+    sqlite3_finalize(ctx->csv.sorted.stmt);
+    sqlite3_close(ctx->csv.sorted.db);
     free(ctx->src);
     free(ctx);
   }
@@ -93,28 +95,46 @@ static enum zsv_status zsv_next_overwrite_csv(void *h, struct zsv_overwrite_data
   return zsv_status_ok;
 }
 
+// read stmt's next row (row, column, value, timestamp, author) into odata, or clear odata after the last. Returns
+// sqlite3_step()'s code
+static int zsv_overwrite_step(sqlite3_stmt *stmt, struct zsv_overwrite_data *odata) {
+  int rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW) {
+    odata->row_ix = sqlite3_column_int64(stmt, 0);
+    odata->col_ix = sqlite3_column_int64(stmt, 1);
+    odata->val.str = (unsigned char *)sqlite3_column_text(stmt, 2);
+    odata->val.len = sqlite3_column_bytes(stmt, 2);
+    odata->timestamp = sqlite3_column_int64(stmt, 3);
+    odata->author.str = (unsigned char *)sqlite3_column_text(stmt, 4);
+    odata->author.len = sqlite3_column_bytes(stmt, 4);
+  } else {
+    odata->row_ix = 0;
+    odata->col_ix = 0;
+    odata->val.len = 0;
+    odata->timestamp = 0;
+    odata->author.len = 0;
+    odata->have = 0;
+  }
+  return rc;
+}
+
 static enum zsv_status zsv_next_overwrite_sqlite3(void *h, struct zsv_overwrite_data *odata) {
   struct zsv_overwrite_ctx *ctx = h;
+  if (odata->have && ctx->sqlite3.stmt)
+    zsv_overwrite_step(ctx->sqlite3.stmt, odata);
+  return zsv_status_ok;
+}
+
+// the next entry of a CSV source copied by zsv_overwrite_csv_sort()
+static enum zsv_status zsv_next_overwrite_csv_sorted(void *h, struct zsv_overwrite_data *odata) {
+  struct zsv_overwrite_ctx *ctx = h;
   if (odata->have) {
-    sqlite3_stmt *stmt = ctx->sqlite3.stmt;
-    if (stmt) {
-      if (sqlite3_step(stmt) == SQLITE_ROW) {
-        // row, column, value
-        odata->row_ix = sqlite3_column_int64(stmt, 0);
-        odata->col_ix = sqlite3_column_int64(stmt, 1);
-        odata->val.str = (unsigned char *)sqlite3_column_text(stmt, 2);
-        odata->val.len = sqlite3_column_bytes(stmt, 2);
-        odata->timestamp = sqlite3_column_int64(stmt, 3);
-        odata->author.str = (unsigned char *)sqlite3_column_text(stmt, 4);
-        odata->author.len = sqlite3_column_bytes(stmt, 4);
-      } else {
-        odata->row_ix = 0;
-        odata->col_ix = 0;
-        odata->val.len = 0;
-        odata->timestamp = 0;
-        odata->author.len = 0;
-        odata->have = 0;
-      }
+    int rc = zsv_overwrite_step(ctx->csv.sorted.stmt, odata);
+    odata->old_value.str = rc == SQLITE_ROW ? (unsigned char *)sqlite3_column_text(ctx->csv.sorted.stmt, 5) : NULL;
+    odata->old_value.len = rc == SQLITE_ROW ? (size_t)sqlite3_column_bytes(ctx->csv.sorted.stmt, 5) : 0;
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+      fprintf(stderr, "Overwrite source %s: %s\n", ctx->src, sqlite3_errmsg(ctx->csv.sorted.db));
+      return zsv_status_error;
     }
   }
   return zsv_status_ok;
@@ -181,6 +201,86 @@ static enum zsv_status zsv_overwrite_init_sqlite3(struct zsv_overwrite_ctx *ctx,
   return zsv_status_error;
 }
 
+// a parser for a CSV overwrite source, at the stream's current position
+static zsv_parser zsv_overwrite_csv_parser_new(FILE *f) {
+  struct zsv_opts opts = {0};
+  opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT; // reads cell values, which the fast engine stores raw
+  opts.stream = f;
+  return zsv_new(&opts);
+}
+
+/*
+ * Set *ascending to whether the source's entries with a valid row and column come in ascending row order, then
+ * return to the start of the file. Prints nothing
+ */
+static enum zsv_status zsv_overwrite_csv_check_order(struct zsv_overwrite_ctx *ctx, char *ascending) {
+  zsv_parser parser = zsv_overwrite_csv_parser_new(ctx->csv.f);
+  if (!parser)
+    return zsv_status_memory;
+  *ascending = 1;
+  size_t prev = 0;
+  if (zsv_next_row(parser) == zsv_status_row) // the header
+    while (*ascending && zsv_next_row(parser) == zsv_status_row) {
+      size_t row_ix, col_ix;
+      if (zsv_overwrite_parse_index(zsv_get_cell(parser, 0), &row_ix) &&
+          zsv_overwrite_parse_index(zsv_get_cell(parser, 1), &col_ix)) {
+        *ascending = row_ix >= prev;
+        prev = row_ix;
+      }
+    }
+  zsv_delete(parser);
+  if (fseek(ctx->csv.f, 0, SEEK_SET)) {
+    perror(ctx->src);
+    return zsv_status_error;
+  }
+  return zsv_status_ok;
+}
+
+// a row or column index as sqlite stores it. An index above INT64_MAX matches no input row or column either way
+static sqlite3_int64 zsv_overwrite_sqlite3_index(size_t ix) {
+  return ix > INT64_MAX ? INT64_MAX : (sqlite3_int64)ix;
+}
+
+/*
+ * Copy the source's remaining entries into a private temporary database and select them by row, column and file
+ * order, so that the first entry for a cell still wins. sqlite spills the table and the sort to disk, so memory
+ * stays bounded for any source size
+ */
+static enum zsv_status zsv_overwrite_csv_sort(struct zsv_overwrite_ctx *ctx) {
+  sqlite3_stmt *insert = NULL;
+  int rc = sqlite3_open_v2("", &ctx->csv.sorted.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+  sqlite3 *db = ctx->csv.sorted.db;
+  if (rc == SQLITE_OK)
+    rc = sqlite3_exec(db,
+                      "CREATE TABLE e(row INTEGER, col INTEGER, value TEXT, timestamp INTEGER, author TEXT, "
+                      "old_value TEXT); BEGIN",
+                      NULL, NULL, NULL);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_prepare_v2(db, "INSERT INTO e VALUES(?, ?, ?, ?, ?, ?)", -1, &insert, NULL);
+  struct zsv_overwrite_data od = {.have = 1};
+  while (rc == SQLITE_OK && zsv_next_overwrite_csv(ctx, &od) == zsv_status_ok && od.have) {
+    sqlite3_bind_int64(insert, 1, zsv_overwrite_sqlite3_index(od.row_ix));
+    sqlite3_bind_int64(insert, 2, zsv_overwrite_sqlite3_index(od.col_ix));
+    sqlite3_bind_text64(insert, 3, (const char *)od.val.str, od.val.len, SQLITE_STATIC, SQLITE_UTF8);
+    sqlite3_bind_int64(insert, 4, (sqlite3_int64)od.timestamp);
+    sqlite3_bind_text64(insert, 5, (const char *)od.author.str, od.author.len, SQLITE_STATIC, SQLITE_UTF8);
+    sqlite3_bind_text64(insert, 6, (const char *)od.old_value.str, od.old_value.len, SQLITE_STATIC, SQLITE_UTF8);
+    if ((rc = sqlite3_step(insert)) == SQLITE_DONE)
+      rc = sqlite3_reset(insert);
+  }
+  sqlite3_finalize(insert);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_prepare_v2(db, "SELECT row, col, value, timestamp, author, old_value FROM e ORDER BY row, col, rowid",
+                            -1, &ctx->csv.sorted.stmt, NULL);
+  if (rc != SQLITE_OK) {
+    fprintf(stderr, "Could not sort overwrite source %s: %s\n", ctx->src, sqlite3_errmsg(db));
+    return zsv_status_error;
+  }
+  return zsv_status_ok;
+}
+
 enum zsv_status zsv_overwrite_open(void *h) {
   struct zsv_overwrite_ctx *ctx = h;
   if (!ctx->src)
@@ -195,14 +295,19 @@ enum zsv_status zsv_overwrite_open(void *h) {
       ok = 1;
     }
   } else { // csv
-    struct zsv_opts opts = {0};
-    opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT; // reads cell values, which the fast engine stores raw
-    ctx->csv.f = opts.stream = zsv_fopen(ctx->src, "rb");
+    ctx->csv.f = zsv_fopen(ctx->src, "rb");
     if (!ctx->csv.f) {
       perror(ctx->src);
       return zsv_status_error;
     }
-    if (!(ctx->csv.parser = zsv_new(&opts)))
+    // the parser consumes entries in ascending row order: stream a file already in that order, else sort it. A
+    // stream that cannot be reread (a pipe) is sorted without the check
+    char ascending = 0;
+    enum zsv_status stat =
+      fseek(ctx->csv.f, 0, SEEK_SET) ? zsv_status_ok : zsv_overwrite_csv_check_order(ctx, &ascending);
+    if (stat != zsv_status_ok)
+      return stat;
+    if (!(ctx->csv.parser = zsv_overwrite_csv_parser_new(ctx->csv.f)))
       return zsv_status_memory;
 
     if (zsv_next_row(ctx->csv.parser) != zsv_status_row) {
@@ -227,7 +332,9 @@ enum zsv_status zsv_overwrite_open(void *h) {
         }
       }
     }
-    ctx->next = zsv_next_overwrite_csv;
+    if (!ascending && (stat = zsv_overwrite_csv_sort(ctx)) != zsv_status_ok)
+      return stat;
+    ctx->next = ascending ? zsv_next_overwrite_csv : zsv_next_overwrite_csv_sorted;
     ok = 1;
   }
   return ok ? zsv_status_ok : zsv_status_error;

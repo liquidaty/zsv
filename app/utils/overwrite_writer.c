@@ -156,15 +156,11 @@ enum zsv_status zsv_overwrite_writer_add(struct zsv_overwrite *data) {
 
     if (sqlite3_step(query) != SQLITE_DONE) {
       err = zsv_status_error;
-      if (data->mode == zsvsheet_mode_bulk)
-        sqlite3_exec(data->ctx->sqlite3.db, "ROLLBACK", NULL, NULL, NULL);
       fprintf(stderr, "Value already exists at row %zu and column %zu, use --force to force insert\n",
               data->overwrite->row_ix, data->overwrite->col_ix);
     }
   } else {
     err = zsv_status_error;
-    if (data->mode == zsvsheet_mode_bulk)
-      sqlite3_exec(data->ctx->sqlite3.db, "ROLLBACK", NULL, NULL, NULL);
     fprintf(stderr, "Failed to prepare2: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
   }
 
@@ -200,8 +196,6 @@ enum zsv_status zsv_overwrite_writer_remove(struct zsv_overwrite *data) {
   sqlite3_stmt *query = NULL;
   if (sqlite3_prepare_v2(data->ctx->sqlite3.db, data->ctx->sqlite3.sql, -1, &query, NULL) != SQLITE_OK) {
     err = zsv_status_error;
-    if (data->mode == zsvsheet_mode_bulk)
-      sqlite3_exec(data->ctx->sqlite3.db, "ROLLBACK", NULL, NULL, NULL);
     fprintf(stderr, "Could not prepare: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
     return err;
   }
@@ -213,8 +207,6 @@ enum zsv_status zsv_overwrite_writer_remove(struct zsv_overwrite *data) {
 
   if (sqlite3_step(query) != SQLITE_DONE) {
     err = zsv_status_error;
-    if (data->mode == zsvsheet_mode_bulk)
-      sqlite3_exec(data->ctx->sqlite3.db, "ROLLBACK", NULL, NULL, NULL);
     fprintf(stderr, "Could not step: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
   }
   sqlite3_finalize(query);
@@ -235,16 +227,26 @@ enum zsv_status zsv_overwrite_writer_bulk(struct zsv_overwrite *data) {
   }
   data->overwrite->have = 1;
   data->ctx->row_ix = 1;
-  if (sqlite3_exec(data->ctx->sqlite3.db, "BEGIN TRANSACTION", NULL, NULL, NULL) == SQLITE_OK) {
-    while (data->ctx->next(data->ctx, data->overwrite) == zsv_status_ok && data->overwrite->have) {
-      data->next(data);
-      data->overwrite->timestamp = 0;
-    }
-    if (sqlite3_exec(data->ctx->sqlite3.db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
-      fprintf(stderr, "Could not commit changes: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
-  } else
-    fprintf(stderr, "Could not begin transaction: %s\n", sqlite3_errmsg(data->ctx->sqlite3.db));
-  return zsv_status_ok;
+  // all entries or none: the first failure ends the transaction with a rollback
+  sqlite3 *db = data->ctx->sqlite3.db;
+  if (sqlite3_exec(db, "BEGIN TRANSACTION", NULL, NULL, NULL) != SQLITE_OK) {
+    fprintf(stderr, "Could not begin transaction: %s\n", sqlite3_errmsg(db));
+    return zsv_status_error;
+  }
+  enum zsv_status err;
+  while ((err = data->ctx->next(data->ctx, data->overwrite)) == zsv_status_ok && data->overwrite->have &&
+         (err = data->next(data)) == zsv_status_ok)
+    data->overwrite->timestamp = 0;
+  if (err == zsv_status_ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+    fprintf(stderr, "Could not commit changes: %s\n", sqlite3_errmsg(db));
+    err = zsv_status_error;
+  }
+  if (err != zsv_status_ok) {
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    fprintf(stderr, "Saved no entries from %s: a bulk operation saves all of its entries or none\n",
+            (const char *)data->bulk_file);
+  }
+  return err;
 }
 
 enum zsv_status zsv_overwrite_writer_clear(struct zsv_overwrite *data) {

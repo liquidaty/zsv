@@ -149,7 +149,7 @@ const char *zsv_echo_usage_msg[] = {
   "  e.g. sqlite3://overwrites.db?sql=select row, column, value from overwrites order by row, column",
   "",
   "- /path/to/file.csv",
-  "  path to CSV file with columns row,col,val (in that order) and rows pre-sorted by row and column",
+  "  path to CSV file with columns row,col,val (in that order) and rows in any order",
 #endif
   NULL,
 };

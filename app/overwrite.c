@@ -72,7 +72,8 @@ const char *zsv_overwrite_usage_msg[] = {
   "  writes\"  table  of  `/path/to/.zsv/data/my-data.csv/overwrite.sqlite3`.",
   "",
   "  For bulk operations, the data file must be a CSV with \"row\", \"col\" and \"value\" columns",
-  "  and may optionally include \"old value\", \"timestamp\" and/or \"author\"",
+  "  and may optionally include \"old value\", \"timestamp\" and/or \"author\". A bulk",
+  "  operation saves all of its entries, or none of them if any entry fails",
   NULL};
 
 static int zsv_overwrite_usage(void) {

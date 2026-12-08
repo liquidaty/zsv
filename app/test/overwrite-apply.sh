@@ -7,7 +7,8 @@
 # - row 0 is the header row after -R (also with --keep-blank-headers or --fixed), skipped blank rows and merged
 #   header rows (-d)
 # - a CSV overwrite source: blank rows and rows with an invalid row or column are skipped; columns within a row may
-#   come in any order; bulk-add stores no entry for them
+#   come in any order; bulk-add stores no entry for them; rows may come in any order, also from a pipe
+# - bulk-add saves all of its entries or none
 # - an empty or NULL overwrite value is a value
 #
 # Usage: overwrite-apply.sh <bin_dir> <tmp_dir> <exe suffix> [runner] (see lib-regress.sh)
@@ -153,6 +154,62 @@ check_err "bulk-add skips blank rows" '' '' overwrite bulk.csv bulk-add bulk-src
 check_err "bulk-add list" 'row,column,value,timestamp,author
 1,1,X,,
 ' '' overwrite bulk.csv list
+
+# a bulk operation saves all of its entries or none: a conflict in the middle fails the command and saves nothing
+printf 'a,b,c\n1,2,3\n4,5,6\n7,8,9\n' > atomic.csv
+add atomic.csv B3 existing
+printf 'row,col,value\n1,0,first\n2,1,conflict\n3,2,third\n' > atomic-src.csv
+n=$((n + 1))
+# shellcheck disable=SC2086
+$RUN "$BIN/zsv_overwrite$EXE" atomic.csv bulk-add atomic-src.csv > out 2> err
+code=$?
+if [ "$code" = 0 ] || [ "$code" -ge 128 ] || ! grep -q '^Saved no entries from atomic-src.csv' err; then
+  echo "  FAIL [bulk-add all or none]: exit $code, stderr: $(cat err)"
+  rc=1
+fi
+check_err "bulk-add all or none: list" 'row,column,value,timestamp,author
+2,1,existing,,
+' '' overwrite atomic.csv list
+
+# a CSV source in any row order gives the result of the same entries sorted: rows out of order, a cell given twice
+# (the first entry wins), an invalid row (warned about once)
+printf 'a,b,c\n1,2,3\n4,5,6\n7,8,9\n' > u.csv
+printf 'row,col,value,author\n3,2,R3,ann\n2,1,first,bo\nx,1,N\n1,0,R1,cy\n2,1,second,di\n0,1,H\n' > u-src.csv
+printf 'row,col,value,author\n0,1,H\n1,0,R1,cy\n2,1,first,bo\n3,2,R3,ann\n' > u-sorted.csv
+U_WANT='a,H,c
+R1,2,3
+4,first,6
+7,8,R3
+'
+check_err "unsorted csv source" "$U_WANT" "Warning: overwrite source row skipped: invalid row or column 'x,1'
+" echo --overwrite u-src.csv u.csv
+check_err "sorted csv source" "$U_WANT" '' echo --overwrite u-sorted.csv u.csv
+# a quoted index is an index: its entry out of row order is sorted too
+printf 'row,col,value,author\n3,2,R3\n"2","1",first\n"1",0,R1\n0,"1",H\n' > u-quoted.csv
+check_err "unsorted csv source, quoted index" "$U_WANT" '' echo --overwrite u-quoted.csv u.csv
+if [ -z "$RUN" ] && mkfifo u-fifo 2> /dev/null; then # a stream that cannot be reread, sorted or not
+  for f in u-src.csv u-sorted.csv; do
+    cat "$f" > u-fifo &
+    writer=$!
+    check "csv source from a pipe: $f" "$U_WANT" echo --overwrite u-fifo u.csv
+    kill "$writer" 2> /dev/null # a run that failed before opening the fifo leaves the writer blocked
+    wait "$writer"
+  done
+fi
+# bulk-add from a file out of row order stores every entry; the sqlite source then applies them the same way
+printf 'row,col,value,author\n3,2,R3,ann\n2,1,first,bo\n1,0,R1,cy\n0,1,H\n' > u-bulk.csv
+check_err "bulk-add unsorted" '' '' overwrite u.csv bulk-add u-bulk.csv
+check_err "bulk-add unsorted: apply" "$U_WANT" '' echo --apply-overwrites u.csv
+# and keeps each entry's old value: an old value that no saved value matches adds nothing
+printf 'row,col,value,old value\n3,0,Z,no-such-value\n1,2,Y,\n' > u-old.csv
+check_err "bulk-add unsorted old value" '' '' overwrite u.csv bulk-add u-old.csv
+check_err "bulk-add unsorted old value: list" 'row,column,value,timestamp,author
+0,1,H,,
+1,0,R1,,cy
+1,2,Y,,
+2,1,first,,bo
+3,2,R3,,ann
+' '' overwrite u.csv list
 
 # columns 63 (the last direct slot), 64 and 70 (the sorted entries above it) of an 80-column file. In row 1 a long
 # value grows the value buffer after other values are loaded, and a CSV source repeats a slot and an entry column

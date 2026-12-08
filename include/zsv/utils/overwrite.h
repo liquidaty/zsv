@@ -13,6 +13,10 @@ struct zsv_overwrite_ctx {
   struct {
     FILE *f;
     zsv_parser parser;
+    struct { // entries of a source not in row order, sorted; apart from sqlite3, which bulk-add uses to write
+      sqlite3 *db;
+      sqlite3_stmt *stmt;
+    } sorted;
   } csv;
   struct {
     char *filename;
@@ -58,7 +62,7 @@ struct zsv_overwrite_opts {
    * 2. CSV file source
    *   /path/to/file.csv",
    * where the CSV columns are row,col,val (in that order, with a header row),
-   * and rows already-sorted by row and column",
+   * and rows in any order (zsv_overwrite_open() sorts them if needed)",
    */
   const char *src;
 };
