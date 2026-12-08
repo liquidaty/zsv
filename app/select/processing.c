@@ -44,7 +44,128 @@ __attribute__((always_inline)) static inline
   return utf8_value;
 }
 
-static inline char zsv_select_row_search_hit(struct zsv_select_data *data) {
+// zsv_select_overwrites_on(): an overwrite source is set (-1, or opts->overwrite)
+static char zsv_select_overwrites_on(const struct zsv_opts *opts) {
+#ifdef ZSV_EXTRAS
+  struct zsv_opt_overwrite none = {0};
+  return opts->overwrite_auto || memcmp(&opts->overwrite, &none, sizeof(none)) != 0;
+#else
+  (void)opts;
+  return 0;
+#endif
+}
+
+// zsv_select_cleaned_delete(): free data->cleaned (max_columns entries) and each entry's buffer
+static void zsv_select_cleaned_delete(struct zsv_select_cleaned *cleaned, unsigned max) {
+  if (cleaned)
+    for (unsigned i = 0; i < max; i++)
+      free(cleaned[i].buf);
+  free(cleaned);
+}
+
+// zsv_select_strip_nul_ends(): cell without the NUL bytes at its ends, for zsv_select_cell_clean_once().
+// zsv_select_output_cell() strips them inline: a call there, out of line, cost 3% more instructions per row
+static inline struct zsv_cell zsv_select_strip_nul_ends(struct zsv_cell cell) {
+  while (cell.len && *cell.str == '\0')
+    cell.str++, cell.len--;
+  while (cell.len && cell.str[cell.len - 1] == '\0')
+    cell.len--;
+  return cell;
+}
+
+/*
+ * zsv_select_cell_clean_entry(): fill cache entry c for the data row numbered row with cell, as the input cell (or
+ * overwrite value) zsv_get_cell() returns. The search value is cleaned in place. The output value of a cell with a NUL
+ * byte at an end (possible with -W, which keeps the bytes trimming would remove) differs, so it is cleaned from a copy
+ * in the entry's own buffer
+ */
+static void zsv_select_cell_clean_entry(struct zsv_select_data *data, struct zsv_select_cleaned *c, size_t row,
+                                        struct zsv_cell cell) {
+  c->row = row;
+  struct zsv_cell out = cell;
+  char copied = 0;
+  if (cell.len && (!cell.str[0] || !cell.str[cell.len - 1])) {
+    if (c->buf_size < cell.len) {
+      unsigned char *b = realloc(c->buf, cell.len);
+      if (!b) {
+        if (!data->out_of_memory)
+          zsv_printerr(1, "Out of memory!");
+        data->out_of_memory = data->cancelled = 1;
+        c->cell = c->out = cell; // uncleaned; select stops with an error
+        return;
+      }
+      c->buf = b;
+      c->buf_size = cell.len;
+    }
+    out.str = memcpy(c->buf, cell.str, cell.len);
+    out = zsv_select_strip_nul_ends(out);
+    out.str = zsv_select_cell_clean(data, out.str, &out.quoted, &out.len);
+    copied = 1;
+  }
+  cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
+  c->cell = cell;
+  c->out = copied ? out : cell;
+}
+
+/*
+ * zsv_select_cell_clean_once(): input cell ix of the current data row, cleaned once however often the row reads it
+ * (data->cleaned is set). Returns the value each reader saw before the cache existed:
+ * - output (output = 1): NUL bytes stripped from the ends, then cleaned
+ * - a search and --merge (output = 0): cleaned as it is, so a search can match a NUL byte at a cell's end
+ * Keep in step with zsv_select_cell_clean_once() in select-pull.c, which has no NUL handling: its output reads a cell
+ * as its search does, and its search matches each cleaned cell on its own
+ */
+ZSV_NOINLINE ZSV_COLD static struct zsv_cell zsv_select_cell_clean_once(struct zsv_select_data *data, unsigned ix,
+                                                                        struct zsv_cell cell, const char output) {
+  struct zsv_select_cleaned *c = ix < data->opts->max_columns ? data->cleaned + ix : NULL;
+  if (!c) { // past the cache: clean on each read, as without it
+    if (output)
+      cell = zsv_select_strip_nul_ends(cell);
+    cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
+    return cell;
+  }
+  if (c->row != data->data_row_count)
+    zsv_select_cell_clean_entry(data, c, data->data_row_count, cell);
+  return output ? c->out : c->cell;
+}
+
+/*
+ * zsv_select_row_search_overwritten(): zsv_select_row_search_hit() for a row with an overwrite. Matches each cell on
+ * its own, cleaned as output reads it. The first pass of zsv_select_row_search_hit() cleaned each other cell (into the
+ * cache with clean_once) and set the bytes between the cleaned values to NUL; without the cache, this pass strips
+ * those NUL bytes and cleans again, which trimming permits. Each overwritten cell is cleaned here: an overwrite value
+ * is the parser's copy for this row, so cleaning it in place is safe
+ */
+ZSV_NOINLINE ZSV_COLD static char zsv_select_row_search_overwritten(struct zsv_select_data *data,
+                                                                    const char clean_once) {
+  unsigned int j = zsv_cell_count(data->parser);
+  for (unsigned int i = 0; i < j; i++) {
+    struct zsv_cell cell = zsv_get_cell(data->parser, i);
+    if (clean_once)
+      cell = zsv_select_cell_clean_once(data, i, cell, 0);
+    else if (data->any_clean) {
+      if (!cell.overwritten)
+        cell = zsv_select_strip_nul_ends(cell);
+      cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
+    }
+    if (!cell.len)
+      continue;
+    for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
+      if (ss->value && *ss->value && memmem(cell.str, cell.len, ss->value, ss->len))
+        return 1;
+#ifdef HAVE_PCRE2_8
+    for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
+      if (rs->regex && zsv_pcre2_8_match(rs->regex, cell.str, cell.len))
+        return 1;
+#endif
+  }
+  return 0;
+}
+
+// zsv_select_row_search_hit(): whether the current data row matches a -s or --regex-search (1 without either).
+// clean_once (data->cleaned is set) is a constant: each caller is instantiated once per value. Plain static inline:
+// GCC inlines it into each row handler anyway, and always_inline changed those handlers' code
+static inline char zsv_select_row_search_hit(struct zsv_select_data *data, const char clean_once) {
   if (!data->search_strings
 #ifdef HAVE_PCRE2_8
       && !data->search_regexs
@@ -65,7 +186,9 @@ static inline char zsv_select_row_search_hit(struct zsv_select_data *data) {
     }
     if (i == 0)
       start = cell.str;
-    if (UNLIKELY(data->any_clean != 0))
+    if (clean_once)
+      cell = zsv_select_cell_clean_once(data, i, cell, 0);
+    else if (UNLIKELY(data->any_clean != 0))
       cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
     if (end) {
       while (end < cell.str) {
@@ -76,34 +199,18 @@ static inline char zsv_select_row_search_hit(struct zsv_select_data *data) {
     end = cell.str + cell.len;
   }
 
-  if (have_overwrite) {
-    for (unsigned int i = 0; i < j; i++) {
-      struct zsv_cell cell = zsv_get_cell(data->parser, i);
-      if (cell.len) {
-        start = cell.str;
-        end = cell.str + cell.len;
-        for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
-          if (ss->value && *ss->value && end > start && memmem(start, end - start, ss->value, ss->len))
-            return 1;
-#ifdef HAVE_PCRE2_8
-        for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
-          if (rs->regex && zsv_pcre2_8_match(rs->regex, start, end - start))
-            return 1;
-#endif
-      }
-    }
-  } else {
-    if (end > start) {
-      for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
-        if (ss->value && *ss->value && end > start && memmem(start, end - start, ss->value, ss->len))
-          return 1;
+  if (UNLIKELY(have_overwrite))
+    return zsv_select_row_search_overwritten(data, clean_once);
+  if (end > start) {
+    for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
+      if (ss->value && *ss->value && end > start && memmem(start, end - start, ss->value, ss->len))
+        return 1;
 
 #ifdef HAVE_PCRE2_8
-      for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
-        if (rs->regex && zsv_pcre2_8_match(rs->regex, start, end - start))
-          return 1;
+    for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
+      if (rs->regex && zsv_pcre2_8_match(rs->regex, start, end - start))
+        return 1;
 #endif
-    }
   }
   return 0;
 }
@@ -179,12 +286,16 @@ static char zsv_select_raw_quoted_value(struct zsv_select_data *data, struct zsv
 // zsv_select_output_cell(): the i-th output cell after cleaning and --merge fallback.
 // The returned bytes live in the parser's row buffer or in data->raw_cell and stay valid
 // only until the next cell is cleaned, so callers that retain them must copy before advancing.
-// fast_engine: data->fast_engine, a constant where the caller is instantiated for each engine
+// fast_engine (data->fast_engine) and clean_once (data->cleaned is set) are constants: each caller is instantiated
+// once per value, so always_inline
 __attribute__((always_inline)) static inline struct zsv_cell zsv_select_output_cell(struct zsv_select_data *data,
                                                                                     unsigned int i,
-                                                                                    const char fast_engine) {
+                                                                                    const char fast_engine,
+                                                                                    const char clean_once) {
   struct zsv_cell cell = zsv_get_cell(data->parser, data->out2in[i].ix);
-  if (UNLIKELY(data->any_clean != 0)) {
+  if (clean_once)
+    cell = zsv_select_cell_clean_once(data, data->out2in[i].ix, cell, 1);
+  else if (UNLIKELY(data->any_clean != 0)) {
     // fast engine: trimming is the only cleaning (select falls back to compat for the others), and a cell whose
     // first and last bytes are ASCII non-white (0x21..0x7F) and that is not raw quoted needs none
     if (fast_engine && cell.len &&
@@ -204,7 +315,9 @@ __attribute__((always_inline)) static inline struct zsv_cell zsv_select_output_c
     for (struct zsv_select_uint_list *ix = data->out2in[i].merge.indexes; ix; ix = ix->next) {
       cell = zsv_get_cell(data->parser, ix->value);
       if (cell.len) {
-        if (UNLIKELY(data->any_clean != 0))
+        if (clean_once)
+          cell = zsv_select_cell_clean_once(data, ix->value, cell, 0);
+        else if (UNLIKELY(data->any_clean != 0))
           cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
         if (cell.len)
           break;
@@ -217,18 +330,21 @@ __attribute__((always_inline)) static inline struct zsv_cell zsv_select_output_c
 // zsv_select_row_in_population(): advance per-row state (row count, -D countdown) and
 // report whether this data row is in the population select operates on, i.e. it survived
 // -D and matched -s/--regex-search. Shared by the plain, sampling and counting row
-// handlers so they cannot enumerate different row sets
-static inline char zsv_select_row_in_population(struct zsv_select_data *data) {
+// handlers so they cannot enumerate different row sets. clean_once and inlining: as for zsv_select_row_search_hit().
+// The count pass of --sample-size passes 0 and the output pass passes data->cleaned != NULL: both search the same
+// cleaned bytes
+static inline char zsv_select_row_in_population(struct zsv_select_data *data, const char clean_once) {
   data->data_row_count++;
   if (UNLIKELY(data->skip_data_rows)) {
     data->skip_data_rows--;
     return 0;
   }
-  return zsv_select_row_search_hit(data);
+  return zsv_select_row_search_hit(data, clean_once);
 }
 
-// zsv_select_row_limit(): apply -H after each data row, whether or not it was output
-static inline void zsv_select_row_limit(struct zsv_select_data *data) {
+// zsv_select_row_limit(): apply -H after each data row, whether or not it was output. always_inline: an out-of-line
+// copy in __text moved the row handlers after it and cost cycles with no change in instructions
+__attribute__((always_inline)) static inline void zsv_select_row_limit(struct zsv_select_data *data) {
   if (UNLIKELY(data->data_rows_limit > 0) && data->data_row_count + 1 >= data->data_rows_limit)
     data->cancelled = 1;
   if (UNLIKELY(data->verbose) && data->data_row_count % 25000 == 0)

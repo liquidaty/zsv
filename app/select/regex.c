@@ -18,21 +18,26 @@ static void zsv_select_regexs_delete(struct zsv_select_regex *rs) {
   }
 }
 
-static void zsv_select_add_regex(struct zsv_select_data *data, const char *pattern) {
+// zsv_select_add_regex(): returns nonzero if out of memory
+static int zsv_select_add_regex(struct zsv_select_data *data, const char *pattern) {
   if (pattern && *pattern) {
     struct zsv_select_regex *sr = calloc(1, sizeof(*sr));
+    if (!sr)
+      return 1;
     sr->pattern = pattern;
     sr->regex = zsv_pcre2_8_new(pattern);
     if (sr->regex) {
       sr->next = data->search_regexs;
       data->search_regexs = sr;
     } else
-      free(sr->regex);
+      free(sr);
   }
+  return 0;
 }
 
 /**
  * @brief create a full, independent duplicate of the regex list
+ * @return the duplicate, or NULL if out of memory
  */
 static struct zsv_select_regex *zsv_select_regexs_dup(struct zsv_select_regex *src) {
   struct zsv_select_regex *head = NULL;
@@ -53,6 +58,10 @@ static struct zsv_select_regex *zsv_select_regexs_dup(struct zsv_select_regex *s
     new_node->regex = zsv_pcre2_8_new(src->pattern);
 
     *tail = new_node;
+    if (!new_node->regex) { // the pattern compiled once already, so this is out of memory
+      zsv_select_regexs_delete(head);
+      return NULL;
+    }
     tail = &new_node->next;
     src = src->next;
   }

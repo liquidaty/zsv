@@ -20,3 +20,6 @@ data/test/select-merge.csv -text
 data/test/crlf.txt -text
 data/test/crlf-2.csv -text
 data/test/crlf_quoted_cells.csv -text
+
+# expected outputs that hold CR bytes
+app/test/expected/test-select-clean-once.out -text

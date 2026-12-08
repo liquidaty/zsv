@@ -2,6 +2,7 @@
 # Regression tests for applying overwrites (-1, echo --overwrite) and for bulk operations:
 # - cells read in any order or more than once get their overwrite: select with reordered or repeated columns,
 #   select -s / --regex-search (which read each row twice), under both engines and the pull parser
+# - a search of a row with an overwrite matches each cell as cleaned (-w, trimming), in select as in select-pull
 # - fixed-width input (--fixed): each row gets its own overwrites, a cut row's warning names its row; -L counts
 #   the rows CSV input would (the header, a skipped -R row, merged -d rows, a cut row once)
 # - row 0 is the header row after -R (also with --keep-blank-headers or --fixed), skipped blank rows and merged
@@ -67,6 +68,9 @@ cd "$TMP" || exit 1
 # A2=X and C2=Z on the first data row, B3=Y on the second
 printf 'a,b,c\n1,2,3\n4,5,6\n' > t.csv
 add t.csv A2 X C2 Z B3 Y
+# --unescape rewrites the overwrite value A2 and the input value B2 once, however often they are output
+printf 'a,b\n1,x\\ty\n' > un.csv
+add un.csv A2 'p\tq'
 for p in compat fast; do
   check_err "select $p" 'a,b,c
 X,2,Z
@@ -80,6 +84,9 @@ Z,2,X
 X,Z,X,2
 4,6,4,Y
 ' '' select --parser $p -1 t.csv -- a c a b
+  check_err "select $p repeated unescaped" 'a,a,b,b
+p	q,p	q,x	y,x	y
+' '' select --parser $p -1 --unescape un.csv -- a a b b
   check_err "select $p search input value" 'a,b,c
 X,2,Z
 ' '' select --parser $p -1 -s 2 t.csv
@@ -98,6 +105,24 @@ check_err "select-pull reordered" 'c,b,a
 Z,2,X
 6,Y,4
 ' '' select-pull -1 t.csv -- c b a
+# a search of a row with an overwrite reads each cell cleaned (-w, trimming), the overwrite value included, as
+# select-pull's search does: C2 cleans to "k m", the overwrite B3 to "p q"
+printf 'a,b,c\n1,2,"  k  m "\n4,5,6\n' > w.csv
+add w.csv A2 X B3 '  p  q '
+for c in select select-pull; do
+  check_err "$c search cleaned input value" 'a,b,c
+' '' $c -1 -w -s mm w.csv
+  check_err "$c search cleaned overwrite value" 'a,b,c
+4,p q,6
+' '' $c -1 -w -s 'p q' w.csv
+  check_err "$c search trimmed overwrite value" 'a,b,c
+' '' $c -1 -s ' p' w.csv
+done
+check_err "select regex search cleaned" 'a,b,c
+X,2,k m
+' '' select -1 -w --regex-search 'k m' w.csv
+check_err "select regex search cleaned no match" 'a,b,c
+' '' select -1 -w --regex-search 'k mm' w.csv
 check_err "2tsv" 'a	b	c
 X	2	Z
 4	Y	6
