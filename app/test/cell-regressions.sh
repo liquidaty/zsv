@@ -7,6 +7,8 @@
 # - stack -d 2 (merged header rows), and a header-only file with no final newline
 # - select --parser fast trims quoted cells, giving the values compat gives, also for repeated output columns
 # - select --parser fast -j: the same output as a serial run
+# - check --display-row shows a row as CSV built from its values under both engines, with any delimiter; check
+#   finds a character split by a "" pair after a closing quote
 # - overwrites (-1): values are quoted as needed, -S applies them, 2tsv and check read them, overwrite list quotes them
 # Every parser case runs under both engines.
 #
@@ -17,6 +19,22 @@ set -u
 REGRESS_NAME=cell-regressions
 # shellcheck source-path=SCRIPTDIR source=lib-regress.sh
 . "$(dirname "$0")/lib-regress.sh"
+
+# check_err <label> <want> <args>: zsv_check exits 1 and prints <want> (printf %b escapes) on stdout and stderr
+check_err() {
+  label=$1 want_out=$2
+  shift 2
+  n=$((n + 1))
+  # shellcheck disable=SC2086
+  $RUN "$BIN/zsv_check$EXE" "$@" > "$TMP/out" 2>&1
+  code=$?
+  printf '%b' "$want_out" > "$TMP/want-out"
+  if [ "$code" != 1 ] || ! cmp -s "$TMP/out" "$TMP/want-out"; then
+    echo "  FAIL [$label]: exit $code"
+    echo "    output: $(head -c 300 "$TMP/out")"
+    rc=1
+  fi
+}
 
 # repeat <n> <char>: the char n times
 repeat() {
@@ -128,6 +146,60 @@ check "stack -d 2" 'a 1,b 2
 check "stack header no newline" 'a,b
 ' stack "$TMP/header-no-newline.csv"
 
+# check --display-row shows a row as CSV built from its cell values, the same under both engines: quotes only where
+# needed, a quoted first or last cell, "" pairs, text after a closing quote, CRLF, and a last row with no newline
+printf 'a,b\n1,"x,y","q"\n"x",2,"a""b"\r\n"q"  ,"r" s,t\n"p",q,"\303\251"' > "$TMP/display-row.csv"
+# a valid value with a "" pair before text after its closing quote
+printf 'a,b\n"a""b"\303\251,x\n' > "$TMP/display-row-utf8.csv"
+printf 'a,b\n"\377",x,y\n' > "$TMP/display-row-bad-utf8.csv"
+# a split character after a "" pair and a closing quote: collapsing the pair must not make the row's bytes valid
+printf 'h1,h2\n""""\342\202,x\n' > "$TMP/split-utf8-3.csv"
+printf 'h1,h2\n""""\360\237\230,x\n' > "$TMP/split-utf8-4.csv"
+# other delimiters: a value holding the delimiter is quoted, a comma is not
+printf 'a;b\n"x;y";"p,q";z\n' > "$TMP/display-row-semi.csv"
+printf 'a\tb\n"x\ty"\tq\tz\n' > "$TMP/display-row-tab.tsv"
+for p in compat fast; do
+  check_err "$p check --display-row" 'Row 1 column count (3) differs from header (2): 1,"x,y",q
+Row 2 column count (3) differs from header (2): x,2,"a""b"
+Row 3 column count (3) differs from header (2): q  ,r s,t
+Row 4 column count (3) differs from header (2): p,q,\0303\0251
+' --parser $p --display-row "$TMP/display-row.csv"
+  check "$p check quoted valid utf8" '' check --parser $p "$TMP/display-row-utf8.csv"
+  check_err "$p check --display-row invalid utf8" 'Row 1 column count (3) differs from header (2): \0377,x,y
+Row 1 invalid utf8: \0377,x,y
+' --parser $p --display-row "$TMP/display-row-bad-utf8.csv"
+  check_err "$p check split 3-byte character" 'Row 1 invalid utf8\n' --parser $p "$TMP/split-utf8-3.csv"
+  check_err "$p check split 4-byte character" 'Row 1 invalid utf8\n' --parser $p "$TMP/split-utf8-4.csv"
+  check_err "$p check -O ; --display-row" 'Row 1 column count (3) differs from header (2): "x;y";p,q;z\n' --parser $p \
+    -O ';' --display-row "$TMP/display-row-semi.csv"
+  check_err "$p check -t --display-row" 'Row 1 column count (3) differs from header (2): "x\ty"\tq\tz\n' --parser $p \
+    -t --display-row "$TMP/display-row-tab.tsv"
+done
+
+# a failed write to -o is an error: a file size limit of 0 makes each write to a file fail (EFBIG once SIGXFSZ is
+# ignored). The limit covers every file the subshell writes, so stderr and the exit code leave through pipes.
+# Native builds only: a runner would write under the same limit
+if [ -z "$RUN" ]; then
+  for out in -o stdout; do
+    n=$((n + 1))
+    code=$({ (
+      trap '' XFSZ
+      ulimit -f 0 || exit 2
+      if [ $out = -o ]; then
+        "$BIN/zsv_check$EXE" -o "$TMP/write-error.out" "$TMP/split-utf8-3.csv" 2>&1 > /dev/null
+      else
+        "$BIN/zsv_check$EXE" "$TMP/split-utf8-3.csv" 2>&1 > "$TMP/write-error.out"
+      fi
+      echo $? >&3
+    ) | cat > "$TMP/err"; } 3>&1)
+    if [ "$code" = 0 ] || ! grep -q "Error writing output" "$TMP/err"; then
+      echo "  FAIL [check write error, $out]: exit $code"
+      echo "    stderr: $(head -c 300 "$TMP/err")"
+      rc=1
+    fi
+  done
+fi
+
 # overwrites: needs a build with overwrite support and the sqlite3 command (-f: wasm outputs are not executable)
 if ! [ -f "$BIN/zsv_overwrite$EXE" ]; then
   echo "  cell-regressions: overwrite checks skipped (no zsv_overwrite)"
@@ -158,32 +230,16 @@ tab\\there${TAB}3
     check "echo -S -1" "$WANT" echo -S -1 ow.csv
     # check validates each cell when overwrites are applied (it read one span from the row's first cell to its last)
     check "check -1" '' check -1 ow.csv
-    # check_err <label> <want> <args>: check exits 1 and prints <want> (one line per element)
-    check_err() {
-      label=$1 want_out=$2
-      shift 2
-      # shellcheck disable=SC2086
-      $RUN "$BIN/zsv_check$EXE" "$@" > "$TMP/out" 2>&1
-      code=$?
-      printf '%b' "$want_out" > "$TMP/want-out"
-      if [ "$code" != 1 ] || ! cmp -s "$TMP/out" "$TMP/want-out"; then
-        echo "  FAIL [$label]: exit $code"
-        echo "    output: $(head -c 300 "$TMP/out")"
-        rc=1
-      fi
-    }
-    # --display-row: a row with no overwritten cell shows its bytes as base did, up to the end of its last value (row
-    # 3's overwrite is past its last cell); a row with one shows its cells as CSV, a raw cell of the fast engine as is
+    # --display-row with overwrites: rows with and without one (row 3's overwrite is past its last cell) show their
+    # cell values as CSV
     printf 'a,b\n1,"x,y","q"\n2,"3,x",4\n3,"4",5\n' > ow2.csv
     mkdir -p .zsv/data/ow2.csv
     sqlite3 .zsv/data/ow2.csv/overwrite.sqlite3 "create table overwrites(row integer, column integer, value string, timestamp varchar(25), author varchar(25)); insert into overwrites values(2, 0, 'O,W', null, null), (3, 7, 'n', null, null);"
     for p in compat fast; do
-      q='"q'
-      [ $p = fast ] && q='"q"'
-      check_err "$p check -1 --display-row" "Row 1 column count (3) differs from header (2): 1,\"x,y\",$q
-Row 2 column count (3) differs from header (2): \"O,W\",\"3,x\",4
-Row 3 column count (3) differs from header (2): 3,\"4\",5
-" --parser $p -1 --display-row ow2.csv
+      check_err "$p check -1 --display-row" 'Row 1 column count (3) differs from header (2): 1,"x,y",q
+Row 2 column count (3) differs from header (2): "O,W","3,x",4
+Row 3 column count (3) differs from header (2): 3,4,5
+' --parser $p -1 --display-row ow2.csv
     done
     # invalid utf8 in a row with an overwrite: in an input cell (row 1) and in an overwrite value (row 2)
     printf 'a,b\nk,\377x\nm,n\n' > ow3.csv
