@@ -123,7 +123,8 @@ struct zsv_select_data {
   // a cache of the current data row's cleaned cells, by input index (below max_columns): -w and -e rewrite a cell's
   // bytes in place, so a cell read twice in a row (a repeated input column, or a search) is cleaned once. An entry is
   // valid while its row equals data_row_count. NULL unless such a cleaner is on and a cell can be read twice; then
-  // zsv_select_data_rows_clean_once() processes the data rows
+  // zsv_select_data_row_loop_clean_once() processes the data rows. Keep in step with select's copy in
+  // select/internal.h, which also keeps a second, output value per cell (see its zsv_select_cell_clean_once())
   struct zsv_select_cleaned {
     size_t row;
     struct zsv_cell cell;
@@ -286,12 +287,16 @@ static int zsv_select_set_output_columns(struct zsv_select_data *data) {
   return err;
 }
 
-static void zsv_select_add_search(struct zsv_select_data *data, const char *value) {
+// zsv_select_add_search(): returns nonzero if out of memory
+static int zsv_select_add_search(struct zsv_select_data *data, const char *value) {
   struct zsv_select_search_str *ss = calloc(1, sizeof(*ss));
+  if (!ss)
+    return 1;
   ss->value = value;
   ss->len = value ? strlen(value) : 0;
   ss->next = data->search_strings;
   data->search_strings = ss;
+  return 0;
 }
 
 #ifndef NDEBUG
@@ -332,7 +337,12 @@ __attribute__((always_inline)) static inline
   return utf8_value;
 }
 
-// zsv_select_cell_clean_once(): input cell ix of the current data row, cleaned, from or into data->cleaned
+// zsv_select_cell_clean_once(): input cell ix of the current data row, cleaned, from or into data->cleaned. Keep in
+// step with zsv_select_cell_clean_once() in select/processing.c. That copy also keeps an output value with NUL bytes
+// stripped from the cell's ends, and NUL-fills the rest of each cell of a searched row with an overwrite: select's
+// search writes NUL between a row's cells and matches the whole row at once (also with --regex-search, which
+// select-pull lacks), or reads each cell raw for a row with an overwrite, while select-pull's search matches each
+// cleaned cell on its own and writes nothing
 ZSV_NOINLINE ZSV_COLD static struct zsv_cell zsv_select_cell_clean_once(struct zsv_select_data *data, unsigned ix,
                                                                         struct zsv_cell cell) {
   struct zsv_select_cleaned *c = ix < data->opts->max_columns ? data->cleaned + ix : NULL;
@@ -346,7 +356,7 @@ ZSV_NOINLINE ZSV_COLD static struct zsv_cell zsv_select_cell_clean_once(struct z
   return cell;
 }
 
-// clean_once: nonzero when data->cleaned is set. Each caller passes a constant, so its copy keeps one branch
+// clean_once is a constant: each caller is instantiated once per value
 static inline char zsv_select_row_search_hit(struct zsv_select_data *data, zsv_parser p, const char clean_once) {
   if (!data->search_strings)
     return 1;
@@ -469,7 +479,7 @@ static void zsv_select_output_data_row(struct zsv_select_data *data, zsv_parser 
   }
 }
 
-static void zsv_select_data_row_engine(struct zsv_select_data *data, zsv_parser p, const char clean_once) {
+static void zsv_select_data_row_impl(struct zsv_select_data *data, zsv_parser p, const char clean_once) {
   data->data_row_count++;
 
   if (UNLIKELY(zsv_cell_count(p) == 0 || data->cancelled))
@@ -506,15 +516,16 @@ static void zsv_select_data_row_engine(struct zsv_select_data *data, zsv_parser 
 }
 
 static void zsv_select_data_row(struct zsv_select_data *data, zsv_parser p) {
-  zsv_select_data_row_engine(data, p, 0);
+  zsv_select_data_row_impl(data, p, 0);
 }
 
-// zsv_select_data_rows_clean_once(): process the remaining rows when data->cleaned is set
-__attribute__((flatten)) ZSV_NOINLINE ZSV_COLD static enum zsv_status zsv_select_data_rows_clean_once(
+// zsv_select_data_row_loop_clean_once(): the data row loop when data->cleaned is set. flatten instantiates the row
+// code here with clean_once = 1, which leaves the hot copy in main() as it is without data->cleaned
+__attribute__((flatten)) ZSV_NOINLINE ZSV_COLD static enum zsv_status zsv_select_data_row_loop_clean_once(
   struct zsv_select_data *data, zsv_parser p) {
   enum zsv_status status;
   while ((status = zsv_next_row(p)) == zsv_status_row)
-    zsv_select_data_row_engine(data, p, 1);
+    zsv_select_data_row_impl(data, p, 1);
   return status;
 }
 
@@ -534,7 +545,8 @@ static void zsv_select_print_header_row(struct zsv_select_data *data) {
 /*
  * zsv_select_cleaned_new(): with -w or -e, which rewrite a cell in place, allocate data->cleaned if a data row can
  * read a non-empty cell twice: a search, or an input column output more than once (--merge reads a source column only
- * for an empty output cell, and never outputs it). Returns nonzero if out of memory
+ * for an empty output cell, and never outputs it). Returns nonzero if out of memory.
+ * Keep in step with zsv_select_cleaned_new() in select.c, which also allocates it for a search of overwritten rows
  */
 ZSV_COLD static int zsv_select_cleaned_new(struct zsv_select_data *data) {
   const unsigned max = data->opts->max_columns;
@@ -542,7 +554,8 @@ ZSV_COLD static int zsv_select_cleaned_new(struct zsv_select_data *data) {
     return 1;
   if (data->search_strings)
     return 0;
-  // mark each output column's entry; an entry marked twice is a repeated column
+  // count each output column's input index in the entry's row stamp, still 0 after calloc(): a second count is a
+  // repeated column. The memset below restores the stamps
   char repeated = 0;
   for (unsigned i = 0; i < data->output_cols_count && !repeated; i++) {
     unsigned ix = data->out2in[i].ix;
@@ -748,9 +761,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.use_header_indexes = 1;
     else if (!strcmp(argv[arg_i], "-s") || !strcmp(argv[arg_i], "--search")) {
       arg_i++;
-      if (arg_i < argc && strlen(argv[arg_i]))
-        zsv_select_add_search(&data, argv[arg_i]);
-      else
+      if (arg_i < argc && strlen(argv[arg_i])) {
+        if (zsv_select_add_search(&data, argv[arg_i])) {
+          zsv_printerr(1, "Out of memory!");
+          stat = zsv_status_memory;
+        }
+      } else
         stat = zsv_printerr(1, "%s option requires a value", argv[arg_i - 1]);
     } else if (!strcmp(argv[arg_i], "-v") || !strcmp(argv[arg_i], "--verbose")) {
       data.verbose = 1;
@@ -873,7 +889,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         if (status == zsv_status_row)
           zsv_select_header_row(&data, parser);
         if (data.cleaned) // set by the header row
-          status = zsv_select_data_rows_clean_once(&data, parser);
+          status = zsv_select_data_row_loop_clean_once(&data, parser);
         else
           while ((status = zsv_next_row(parser)) == zsv_status_row)
             zsv_select_data_row(&data, parser);

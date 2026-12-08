@@ -92,8 +92,9 @@ static void zsv_select_data_row_parallel_fast(void *ctx) {
   zsv_select_data_row_parallel_engine(ctx, 1, 0);
 }
 
-// data->cleaned is set only with a cleaner that falls back to compat
+// data->cleaned is set only with a cleaner or a search, each of which falls back to compat
 ZSV_COLD static void zsv_select_data_row_parallel_clean_once(void *ctx) {
+  zsv_select_row_clean_overwrites(ctx);
   zsv_select_data_row_parallel_engine(ctx, 0, 1);
 }
 
@@ -140,8 +141,15 @@ static enum zsv_status zsv_select_chunk_set_fixed(struct zsv_select_data *data, 
   return stat;
 }
 
+/*
+ * ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc): an allocation in a -j chunk, a fault-injection point for tests.
+ * - release builds: expands to (alloc)
+ * - test builds, compiled with -DZSV_SELECT_TEST_CHUNK_ALLOC (app/test/Makefile's test-select-chunk-alloc only):
+ *   if the environment variable ZSV_SELECT_TEST_FAIL is <site><chunk id>, e.g. p2, the allocation at that site in
+ *   that chunk yields NULL without allocating
+ * Sites: 'w' (writer), 'p' (parser), 'c' (cleaned-cell cache), 'r' (search regexs)
+ */
 #ifdef ZSV_SELECT_TEST_CHUNK_ALLOC
-// test build: environment variable ZSV_SELECT_TEST_FAIL=<site><chunk id>, e.g. p1, makes that chunk allocation fail
 static char zsv_select_test_chunk_alloc_fails(char site, int chunk_id) {
   const char *s = getenv("ZSV_SELECT_TEST_FAIL");
   return s && *s == site && atoi(s + 1) == chunk_id;
@@ -149,7 +157,6 @@ static char zsv_select_test_chunk_alloc_fails(char site, int chunk_id) {
 #define ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc)                                                                  \
   (zsv_select_test_chunk_alloc_fails(site, chunk_id) ? NULL : (alloc))
 #else
-// a chunk allocation: site is 'w' (writer), 'p' (parser), 'c' (cleaned-cell cache) or 'r' (search regexs)
 #define ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc) (alloc)
 #endif
 
@@ -161,8 +168,8 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
 
   struct zsv_select_data data = {0}; // local, non-shared zsv_select_data instance
 
-  // Copy necessary setup data from the global context
-  memcpy(&data, cdata->opts->ctx, sizeof(data));
+  // the main data as it was before any data row: the main thread changes its own copy while workers run
+  memcpy(&data, cdata->setup, sizeof(data));
   data.parallel_data = NULL; // clear parallel data pointer in local copy
   data.raw_cell = NULL;      // the copy's own scratch, freed below
   data.out_of_memory = 0;
@@ -257,7 +264,7 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   // clean up
   zsv_delete(data.parser);
   free(data.raw_cell);
-  free(data.cleaned);
+  zsv_select_cleaned_delete(data.cleaned, data.opts->max_columns);
 #ifdef HAVE_PCRE2_8
   zsv_select_regexs_delete(data.search_regexs);
 #endif
@@ -362,8 +369,9 @@ static void zsv_select_data_row_fast(void *ctx) {
   zsv_select_data_row_engine(ctx, 1, 0);
 }
 
-// data->cleaned is set only with a cleaner that falls back to compat
+// data->cleaned is set only with a cleaner or a search, each of which falls back to compat
 ZSV_COLD static void zsv_select_data_row_clean_once(void *ctx) {
+  zsv_select_row_clean_overwrites(ctx);
   zsv_select_data_row_engine(ctx, 0, 1);
 }
 
@@ -397,7 +405,10 @@ static int zsv_setup_parallel_chunks(struct zsv_select_data *data, const char *p
   if (!offsets)
     return -1; // fall back to serial
 
-  if (!(data->parallel_data = zsv_parallel_data_new(data->num_chunks))) {
+  if (!(data->parallel_data = zsv_parallel_data_new(data->num_chunks)) ||
+      !(data->parallel_data->setup = malloc(sizeof(*data)))) {
+    zsv_parallel_data_delete(data->parallel_data);
+    data->parallel_data = NULL;
     zsv_free_chunks(offsets);
     fprintf(stderr, "Insufficient memory to parallelize!\n");
     return zsv_status_memory;
@@ -419,9 +430,12 @@ static int zsv_setup_parallel_chunks(struct zsv_select_data *data, const char *p
 #endif // ZSV_NO_PARALLEL
 
 /*
- * zsv_select_cleaned_new(): with --unescape, -w or -e, which rewrite a cell in place, allocate data->cleaned if a
- * data row can read a non-empty cell twice: a search, or an input column output more than once (--merge reads a
- * source column only for an empty output cell, and never outputs it). Returns nonzero if out of memory
+ * zsv_select_cleaned_new(): allocate data->cleaned if a data row can read a non-empty cell twice with a cleaner that
+ * rewrites it in place (--unescape, -w, -e): a search, or an input column output more than once (--merge reads a
+ * source column only for an empty output cell, and never outputs it); or if overwrites, a search and any cleaning
+ * are all on (see struct zsv_select_cleaned). Returns nonzero if out of memory.
+ * Keep in step with zsv_select_cleaned_new() in select-pull.c. The repeated-column scan is not shared: the two
+ * commands' out2in entries are different types
  */
 ZSV_COLD static int zsv_select_cleaned_new(struct zsv_select_data *data) {
   const unsigned max = data->opts->max_columns;
@@ -433,7 +447,8 @@ ZSV_COLD static int zsv_select_cleaned_new(struct zsv_select_data *data) {
 #endif
   )
     return 0;
-  // mark each output column's entry; an entry marked twice is a repeated column
+  // count each output column's input index in the entry's row stamp, still 0 after calloc(): a second count is a
+  // repeated column. The memset below restores the stamps
   char repeated = 0;
   for (unsigned i = 0; i < data->output_cols_count && !repeated; i++) {
     unsigned ix = data->out2in[i].ix;
@@ -464,7 +479,14 @@ static void zsv_select_header_finish(struct zsv_select_data *data) {
     return;
   }
 
-  if ((data->unescape || data->clean_white || data->embedded_lineend) && zsv_select_cleaned_new(data)) {
+  if ((data->unescape || data->clean_white || data->embedded_lineend ||
+       (data->any_clean && zsv_select_overwrites_on(data->opts) &&
+        (data->search_strings
+#ifdef HAVE_PCRE2_8
+         || data->search_regexs
+#endif
+         ))) &&
+      zsv_select_cleaned_new(data)) {
     zsv_printerr(1, "Out of memory!");
     data->header_failed = 1;
     data->cancelled = 1;
@@ -518,10 +540,12 @@ static void zsv_select_header_finish(struct zsv_select_data *data) {
     zsv_select_print_header_row(data);
 
     // start worker threads
+    memcpy(pdata->setup, data, sizeof(*data));
     for (unsigned int i = 1; i < data->num_chunks; i++) {
       struct zsv_chunk_data *cdata = &pdata->chunk_data[i];
       cdata->id = i;
       cdata->opts = data->opts;
+      cdata->setup = pdata->setup;
 
       int create_status = pthread_create(&pdata->threads[i - 1], NULL, zsv_select_process_chunk, cdata);
       if (create_status != 0) {
@@ -613,7 +637,7 @@ static enum zsv_status zsv_select_cleanup(struct zsv_select_data *data) {
 
   free(data->fixed.offsets);
   free(data->raw_cell);
-  free(data->cleaned);
+  zsv_select_cleaned_delete(data->cleaned, data->opts->max_columns);
 
 #ifndef ZSV_NO_PARALLEL
   if (data->run_in_parallel)
@@ -781,13 +805,19 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     else if (!strcmp(arg, "-s") || !strcmp(arg, "--search")) {
       const char *v;
       ARG_require_val(v, (const char *));
-      zsv_select_add_search(&data, v);
+      if (zsv_select_add_search(&data, v)) {
+        zsv_printerr(1, "Out of memory!");
+        stat = zsv_status_memory;
+      }
     }
 #ifdef HAVE_PCRE2_8
     else if (!strcmp(arg, "--regex-search")) {
       const char *v;
       ARG_require_val(v, (const char *));
-      zsv_select_add_regex(&data, v);
+      if (zsv_select_add_regex(&data, v)) {
+        zsv_printerr(1, "Out of memory!");
+        stat = zsv_status_memory;
+      }
     }
 #endif
     else if (!strcmp(arg, "-v") || !strcmp(arg, "--verbose"))
@@ -887,6 +917,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   data.fast_engine = zsv_opts_engine_is_fast(data.opts);
 
 #ifndef ZSV_NO_PARALLEL
+  // -N, -D, -H, --sample-every and --sample-pct count or draw for each row in input order, which a chunk cannot
+  // know: they run single-threaded
+  if (data.num_chunks > 1 && (data.prepend_line_number || data.skip_data_rows || data.data_rows_limit ||
+                              data.sample_every_n || data.sample_pct != 0)) {
+    if (data.opts->verbose)
+      fprintf(stderr, "Note: select -N, -D, -H, --sample-every and --sample-pct run single-threaded\n");
+    data.num_chunks = 1;
+  }
   if (data.num_chunks > 1) {
     enum zsv_chunk_status chstat = zsv_chunkable(data.input_path, data.opts);
     if (chstat != zsv_chunk_status_ok) {

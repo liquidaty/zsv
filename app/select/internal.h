@@ -133,13 +133,18 @@ struct zsv_select_data {
   unsigned char fast_engine : 1;     // the parser stores quoted cells raw (zsv_opts_engine_is_fast())
   unsigned char out_of_memory : 1;   // an allocation while processing rows failed; select stops with an error
 
-  // a cache of the current data row's cleaned cells, by input index (below max_columns): --unescape, -w and -e
+  // a cache of the current data row's cleaned cells, by input index (below max_columns). --unescape, -w and -e
   // rewrite a cell's bytes in place, so a cell read twice in a row (a repeated input column, or a search) is cleaned
-  // once. An entry is valid while its row equals data_row_count. NULL unless such a cleaner is on and a cell can be
-  // read twice; then select installs the clean_once row handlers. One per thread
+  // once; a search of a row with an overwrite reads each cell cleaned, as select-pull's search does. An entry is valid
+  // while its row equals data_row_count. NULL unless a cell can be read twice with such a cleaner on, or overwrites, a
+  // search and any cleaning (trimming included) are all on; then select installs the clean_once row handlers. One per
+  // thread. Keep in step with select-pull.c's copy
   struct zsv_select_cleaned {
     size_t row;
-    struct zsv_cell cell;
+    struct zsv_cell cell; // as a search and --merge read it: cleaned
+    struct zsv_cell out;  // as output reads it: NUL bytes stripped from the ends, then cleaned
+    unsigned char *buf;   // the copy cleaned for out, when the input cell has a NUL byte at an end
+    size_t buf_size;      // (see zsv_select_cell_clean_entry())
   } *cleaned;
 };
 

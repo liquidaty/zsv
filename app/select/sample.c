@@ -73,15 +73,15 @@ static enum zsv_status zsv_select_sample_init(struct zsv_select_data *data) {
 #ifdef ZSV_EXTRAS
   // ... whose rows are not patched by an overwrite source: its iterator is forward-only and
   // shared with the main parser
-  struct zsv_opt_overwrite no_overwrite = {0};
-  if (data->opts->overwrite_auto || memcmp(&data->opts->overwrite, &no_overwrite, sizeof(no_overwrite)) != 0)
+  if (zsv_select_overwrites_on(data->opts))
     s->reservoir = 1;
 #endif
   return zsv_status_ok;
 }
 
 // zsv_select_sample_slot_new(): the next unused reservoir slot, growing the array on demand
-// (doubling, capped at size) so a --sample-size far beyond the input costs nothing
+// (doubling, capped at size) so a --sample-size far beyond the input costs nothing. always_inline: as for
+// zsv_select_row_limit()
 __attribute__((always_inline)) static inline struct zsv_select_sample_slot *zsv_select_sample_slot_new(
   struct zsv_select_sample *s) {
   if (s->filled == s->slots_cap) {
@@ -203,7 +203,8 @@ done:
 
 // copy this row's projected cells into `slot`. On allocation failure the row is dropped
 // (slot->len == 0) and the parse is cancelled with sample.failed set
-// clean_once: data->cleaned is set, a constant where the caller is instantiated for each
+// clean_once (data->cleaned is set) is a constant: each caller is instantiated once per value. always_inline for that,
+// and as for zsv_select_row_limit()
 __attribute__((always_inline)) static inline void zsv_select_sample_store(struct zsv_select_data *data,
                                                                           struct zsv_select_sample_slot *slot,
                                                                           const char clean_once) {
@@ -286,8 +287,8 @@ static void zsv_select_sample_free(struct zsv_select_sample *s) {
 
 /* ---- row handler ---- */
 
-// zsv_select_data_row_sample(): --sample-size replacement for zsv_select_data_row(); clean_once: data->cleaned is
-// set, a constant where the caller is instantiated for each
+// zsv_select_data_row_sample(): --sample-size replacement for zsv_select_data_row(). clean_once (data->cleaned is
+// set) is a constant: each caller is instantiated once per value, so always_inline
 __attribute__((always_inline)) static inline void zsv_select_data_row_sample_engine(void *ctx, const char clean_once) {
   struct zsv_select_data *data = ctx;
   if (UNLIKELY(zsv_cell_count(data->parser) == 0 || data->cancelled))
@@ -329,5 +330,6 @@ static void zsv_select_data_row_sample(void *ctx) {
 }
 
 ZSV_COLD static void zsv_select_data_row_sample_clean_once(void *ctx) {
+  zsv_select_row_clean_overwrites(ctx);
   zsv_select_data_row_sample_engine(ctx, 1);
 }

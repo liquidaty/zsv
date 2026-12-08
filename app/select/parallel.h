@@ -18,6 +18,8 @@ struct zsv_chunk_data {
   off_t end_offset; // Stop processing when current offset exceeds this
   off_t actual_next_row_start;
   struct zsv_opts *opts; // Configuration options (read-only)
+  // the main select data as it was before any data row (read-only): the chunk's starting state
+  const struct zsv_select_data *setup;
   enum zsv_status status;
   int id;
   unsigned char skip : 1;
@@ -29,6 +31,8 @@ struct zsv_chunk_data {
  */
 struct zsv_parallel_data {
   struct zsv_select_data *main_data;
+  // a copy of *main_data taken before the main thread parses a data row, so the workers read nothing it changes
+  struct zsv_select_data *setup;
   unsigned num_chunks;
   pthread_t *threads;                // array of N (num_chunks) pointers
   struct zsv_chunk_data *chunk_data; // array of N chunk datas

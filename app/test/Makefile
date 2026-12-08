@@ -110,7 +110,7 @@ endif
 ifneq ($(ZSV_NO_PARALLEL),1)
   TESTS+=test-parallel
   ifneq ($(CCBN),emcc)
-    TESTS+=test-select-chunk-alloc
+    TESTS+=test-select-chunk-alloc test-select-jobs-serial
   endif
 endif
 TESTS+=test-check test-overflow-error test-cell-regressions
@@ -123,7 +123,9 @@ TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
-TESTS+=test-tab-auto-recognize test-select-clean-once test-select-pull-clean-once
+TESTS+=test-tab-auto-recognize
+# select and select-pull cell cleaning; test-select-chunk-alloc and test-select-jobs-serial are with the parallel tests
+TESTS+=test-select-clean-once test-select-pull-clean-once test-select-search-nul
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
 # minimal built-in ENV), and that multi-binary orchestration is not set up in the emcc/wasm
@@ -832,7 +834,8 @@ ifneq ($(ZSV_EXTRAS),)
 	${TEST_PASS} || ${TEST_FAIL}
 endif
 
-# a file over select's 2 MB parallel minimum whose cells -w, -e and --unescape change
+# a file over select's 2 MB parallel minimum whose cells -w, -e and --unescape change. Shared by
+# test-select-clean-once, test-select-pull-clean-once, test-select-chunk-alloc and test-select-jobs-serial
 ${TMP_DIR}/select-clean-once.csv:
 	@mkdir -p ${TMP_DIR}
 	@awk 'BEGIN{print "id,v,w"; for(i=0;i<120000;i++) printf "%d,x%st%d%sny,\"  p \r\n  q  %d\"\n", i, "\\", i, "\\", i}' > $@
@@ -859,7 +862,7 @@ test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clea
 	  ${CMP} ${TMP_DIR}/$@.j1 ${TMP_DIR}/$@.j4 || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
 
 # select-pull with -w or -e, which rewrite a cell in place, cleans a cell once per row: a repeated column, a search
-# and --merge read the cleaned value. On the large file, select gives the expected output
+# and --merge read the cleaned value. On the large file, select (the second prerequisite) gives the expected output
 SELECT_PULL_CLEAN_ONCE_ARGS="-w -- b b" "-w -s q" "-e @ -- b a b" "-e @ -s q" "-w -e @ --merge" "-w -e @ --merge -s q"
 test-select-pull-clean-once: ${BUILD_DIR}/bin/zsv_select-pull${EXE} ${BUILD_DIR}/bin/zsv_select${EXE} \
   ${TMP_DIR}/select-clean-once.csv
@@ -871,7 +874,7 @@ test-select-pull-clean-once: ${BUILD_DIR}/bin/zsv_select-pull${EXE} ${BUILD_DIR}
 	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 	@(for a in "-w" "-e @"; do \
 	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -n -- 3 2 3 > ${TMP_DIR}/$@.pull && \
-	  ${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clean-once.csv $$a -n -- 3 2 3 > ${TMP_DIR}/$@.select && \
+	  ${PREFIX} $(word 2,$^) ${TMP_DIR}/select-clean-once.csv $$a -n -- 3 2 3 > ${TMP_DIR}/$@.select && \
 	  ${CMP} ${TMP_DIR}/$@.pull ${TMP_DIR}/$@.select || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} $< ${TMP_DIR}/$@.csv -w -s q -- b b ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
@@ -884,6 +887,14 @@ ${SELECT_CHUNK_ALLOC_EXE}: ${BUILD_DIR}/bin/zsv_select${EXE}
 	  DEBUG=${DEBUG} STANDALONE_PFX=${SELECT_CHUNK_ALLOC_DIR}/zsv_ \
 	  CFLAGS_O="$(if $(filter 1,${DEBUG}),-O0,-O3) -DZSV_SELECT_TEST_CHUNK_ALLOC"
 
+# SELECT_CHUNK_ALLOC_LEAKCHK(site and chunk, args): leak-check one failing chunk allocation. A recipe line of its own
+# for each, because REDIRECT1 under LEAKS=1 ends the line
+define SELECT_CHUNK_ALLOC_LEAKCHK
+	@(ZSV_SELECT_TEST_FAIL=$1 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $2 2>/dev/null \
+	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+endef
+
 # A parallel chunk whose writer (w), parser (p), cleaned-cell cache (c) or search regex (r) allocation fails: select
 # prints an error and exits nonzero
 test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.csv
@@ -894,20 +905,43 @@ test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.
 	  ${EXIT_GRACEFUL_FAIL} && ${STRIP_CR} ${TMP_DIR}/$@.err | grep -qx "Chunk `echo $$f | cut -c2-`: out of memory" \
 	    || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
-	@(ZSV_SELECT_TEST_FAIL=w1 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
-	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
-	@(ZSV_SELECT_TEST_FAIL=p2 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
-	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
-	@(ZSV_SELECT_TEST_FAIL=c3 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
-	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+	$(foreach f,w1 p2 c3,$(call SELECT_CHUNK_ALLOC_LEAKCHK,$f,--unescape -j 4 -n -- 2 2))
 ifeq ($(HAVE_PCRE2_8),1)
 	@(ZSV_SELECT_TEST_FAIL=r2 ${RC_PREFIX} $< ${TMP_DIR}/select-clean-once.csv --regex-search 'q +1' -j 4 \
 	    > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
 	  ${EXIT_GRACEFUL_FAIL} && ${STRIP_CR} ${TMP_DIR}/$@.err | grep -qx "Chunk 2: out of memory") \
 	  && ${TEST_PASS} || ${TEST_FAIL}
-	@(ZSV_SELECT_TEST_FAIL=r2 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --regex-search 'q +1' -j 4 2>/dev/null \
-	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+	$(call SELECT_CHUNK_ALLOC_LEAKCHK,r2,--regex-search 'q +1' -j 4)
 endif
+endif
+
+ifneq ($(ZSV_NO_PARALLEL),1)
+# -N, -D, -H, --sample-every and --sample-pct with -j: the same output on every run, the serial output
+SELECT_JOBS_SERIAL_ARGS="-N" "-D 5" "-H 1000" "--sample-every 7" "--sample-pct 10 --seed 3"
+test-select-jobs-serial: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clean-once.csv
+	@${TEST_INIT}
+	@(for a in ${SELECT_JOBS_SERIAL_ARGS}; do \
+	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a > ${TMP_DIR}/$@.serial || exit 1; \
+	  for k in 1 2 3; do ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -j 4 > ${TMP_DIR}/$@.j4 && \
+	    ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.j4 || exit 1; done; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+endif
+
+# A NUL byte at a cell's end (-W keeps it): a search matches it, as without a cell cache, and the --sample-size
+# count and output passes select the same rows. The leak check outputs column a, which holds no NUL byte: leaks.txt
+# must stay text for grep
+test-select-search-nul: ${BUILD_DIR}/bin/zsv_select${EXE}
+	@${TEST_INIT}
+ifeq ($(HAVE_PCRE2_8),1)
+	@printf 'a,b\nx,y\000\np,q\nr\000,s\n\000\000t ,u\000 \n' > ${TMP_DIR}/$@.csv
+	@${PREFIX} $< ${TMP_DIR}/$@.csv -W -w --regex-search '\x00$$' > ${TMP_DIR}/$@.out && \
+	  ${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@.csv -W -w --regex-search '\x00$$' --sample-size 10 --seed 1 \
+	  > ${TMP_DIR}/$@.sample 2> ${TMP_DIR}/$@.err && [ ! -s ${TMP_DIR}/$@.err ] && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.sample expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv -W -w --regex-search '\x00$$' -- a ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+else
+	@echo "  regex not available in this build"
 endif
 
 # A quoted header cell: select --parser fast writes and matches it unquoted, as compat does, also
