@@ -17,9 +17,11 @@ __attribute__((always_inline)) static inline bool utf8_is_valid(const uint8_t *s
   while (i < len) {
     uint8_t c = s[i];
 
-    // ASCII fast path
+    // ASCII fast path: an inner loop over the run, so that each ASCII byte costs one taken branch
     if (c < 0x80) {
-      i++;
+      do
+        i++;
+      while (i < len && s[i] < 0x80);
       continue;
     }
 

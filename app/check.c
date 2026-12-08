@@ -50,43 +50,8 @@ struct zsv_check_data {
 #define UTF8VALIDATOR utf8_is_valid
 #endif
 
-static void zsv_check_row(void *ctx) {
-  struct zsv_check_data *data = ctx;
-  size_t column_count = zsv_cell_count(data->parser);
-  unsigned const char *row_start = NULL;
-  size_t row_len;
-  if (column_count != data->column_count) {
-    fprintf(data->out, "Row %zu column count (%zu) differs from header (%zu)", data->row_ix, column_count,
-            data->column_count);
-    data->err = 1;
-    if (data->display_row && column_count > 0) {
-      row_start = zsv_get_cell(data->parser, 0).str;
-      struct zsv_cell last_cell = zsv_get_cell(data->parser, column_count - 1);
-      row_len = (last_cell.str + last_cell.len - row_start);
-      fprintf(data->out, ": %.*s", (int)row_len, row_start);
-    }
-    fprintf(data->out, "\n");
-  }
-  if (data->check_utf8) {
-    if (!row_start) {
-      row_start = zsv_get_cell(data->parser, 0).str;
-      struct zsv_cell last_cell = zsv_get_cell(data->parser, column_count - 1);
-      row_len = (last_cell.str + last_cell.len - row_start);
-    }
-    if (row_len > 0 && !UTF8VALIDATOR(row_start, row_len)) {
-      data->err = 1;
-      fprintf(data->out, "Row %zu invalid utf8", data->row_ix);
-      if (data->display_row)
-        fprintf(data->out, ": %.*s", (int)row_len, row_start);
-      fprintf(data->out, "\n");
-    }
-  }
-  data->row_ix++;
-}
-
-// append a cell to data->row_text, CSV-quoted if needed; returns 0 if out of memory
-// (zsv_csv_quote() quotes only on commas and allocates per cell; check accepts other delimiters).
-// A cell the fast engine stored raw is already in CSV form and is copied as is
+// append a cell's value to data->row_text, CSV-quoted if needed; returns 0 if out of memory
+// (zsv_csv_quote() quotes only on commas and allocates per cell; check accepts other delimiters)
 static char zsv_check_row_text_add(struct zsv_check_data *data, struct zsv_cell c, char first) {
   size_t need = data->row_text_len + 3 + c.len * 2; // delimiter, two quotes, each byte possibly doubled
   if (need > data->row_text_cap) {
@@ -101,9 +66,8 @@ static char zsv_check_row_text_add(struct zsv_check_data *data, struct zsv_cell 
   if (!first)
     *o++ = data->delimiter;
   char quote = 0;
-  if (!zsv_cell_is_raw_quoted(&c))
-    for (size_t i = 0; i < c.len && !quote; i++)
-      quote = c.str[i] == '"' || c.str[i] == '\n' || c.str[i] == '\r' || c.str[i] == data->delimiter;
+  for (size_t i = 0; i < c.len && !quote; i++)
+    quote = c.str[i] == '"' || c.str[i] == '\n' || c.str[i] == '\r' || c.str[i] == data->delimiter;
   if (quote)
     *o++ = '"';
   for (size_t i = 0; i < c.len; i++) {
@@ -117,32 +81,32 @@ static char zsv_check_row_text_add(struct zsv_check_data *data, struct zsv_cell 
   return 1;
 }
 
-// zsv_check_row_overwrite() for a row with an overwrite: an overwritten cell's value lies outside the parse buffer
-// and the overwrite cursor only moves forward, so each cell is read once: checked by itself and, with --display-row,
-// written as CSV into row_text
-ZSV_NOINLINE static void zsv_check_row_overwritten(void *ctx) {
+/*
+ * Check a row cell by cell and report each issue; with --display-row, show the row as CSV built from its cell
+ * values (the compat engine unquotes in place, so the input bytes of a quoted row are gone). Reads each cell once,
+ * so it also serves rows with overwrites. Runs for rows that fail zsv_check_row(), rows with an overwrite, and
+ * every row of a header with no cells
+ */
+ZSV_NOINLINE ZSV_COLD static void zsv_check_row_cells(void *ctx) {
   struct zsv_check_data *data = ctx;
   size_t column_count = zsv_cell_count(data->parser);
-  char overwritten = 0, invalid_utf8 = 0, row_text_ok = data->display_row;
+  char invalid_utf8 = 0, row_text_ok = data->display_row;
   data->row_text_len = 0;
   for (size_t i = 0; i < column_count; i++) {
     struct zsv_cell c = zsv_get_cell(data->parser, i);
-    if (c.overwritten)
-      overwritten = 1;
+    if (zsv_cell_is_raw_quoted(&c))
+      zsv_cell_unquote_raw(&c);
     if (data->check_utf8 && !invalid_utf8 && c.len && !UTF8VALIDATOR(c.str, c.len))
       invalid_utf8 = 1;
     if (row_text_ok)
       row_text_ok = zsv_check_row_text_add(data, c, i == 0);
   }
-  if (!overwritten) {
-    zsv_check_row(ctx);
-    return;
-  }
-  if (data->display_row && !row_text_ok) {
+  char count_differs = column_count != data->column_count;
+  if ((count_differs || invalid_utf8) && data->display_row && !row_text_ok) {
     zsv_printerr(1, "Out of memory!");
     data->err = 1;
   }
-  if (column_count != data->column_count) {
+  if (count_differs) {
     fprintf(data->out, "Row %zu column count (%zu) differs from header (%zu)", data->row_ix, column_count,
             data->column_count);
     data->err = 1;
@@ -160,6 +124,28 @@ ZSV_NOINLINE static void zsv_check_row_overwritten(void *ctx) {
   data->row_ix++;
 }
 
+// a row whose cells are all in the parse buffer: one utf8 check over the span from its first cell to its last.
+// A row that fails a check goes to zsv_check_row_cells()
+static void zsv_check_row(void *ctx) {
+  struct zsv_check_data *data = ctx;
+  size_t column_count = zsv_cell_count(data->parser);
+  if (VERY_UNLIKELY(column_count != data->column_count)) {
+    zsv_check_row_cells(ctx);
+    return;
+  }
+  if (data->check_utf8) {
+    // column_count > 0: zsv_check_header() does not install this handler for a header with no cells
+    unsigned const char *row_start = zsv_get_cell(data->parser, 0).str;
+    struct zsv_cell last_cell = zsv_get_cell(data->parser, column_count - 1);
+    size_t row_len = (size_t)(last_cell.str + last_cell.len - row_start);
+    if (row_len > 0 && !UTF8VALIDATOR(row_start, row_len)) {
+      zsv_check_row_cells(ctx);
+      return;
+    }
+  }
+  data->row_ix++;
+}
+
 // zsv_check_row() for a parser with an overwrite source. A row with no overwrite goes to zsv_check_row(), whose
 // single span is valid for it; once no overwrites are left, zsv_check_row() becomes the row handler
 static void zsv_check_row_overwrite(void *ctx) {
@@ -171,14 +157,16 @@ static void zsv_check_row_overwrite(void *ctx) {
     zsv_set_row_handler(data->parser, zsv_check_row);
     zsv_check_row(ctx);
   } else
-    zsv_check_row_overwritten(ctx);
+    zsv_check_row_cells(ctx);
 }
 
 static void zsv_check_header(void *ctx) {
   struct zsv_check_data *data = ctx;
   data->column_count = zsv_cell_count(data->parser);
   data->row_ix++;
-  zsv_set_row_handler(data->parser, data->overwrites ? zsv_check_row_overwrite : zsv_check_row);
+  zsv_set_row_handler(data->parser, !data->column_count ? zsv_check_row_cells
+                                    : data->overwrites  ? zsv_check_row_overwrite
+                                                        : zsv_check_row);
 }
 
 static int zsv_check_usage(void) {
