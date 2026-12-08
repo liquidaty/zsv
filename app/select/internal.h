@@ -132,6 +132,15 @@ struct zsv_select_data {
   unsigned char header_failed : 1;   // a header-phase error occurred; propagate a non-zero exit status
   unsigned char fast_engine : 1;     // the parser stores quoted cells raw (zsv_opts_engine_is_fast())
   unsigned char out_of_memory : 1;   // an allocation while processing rows failed; select stops with an error
+
+  // a cache of the current data row's cleaned cells, by input index (below max_columns): --unescape, -w and -e
+  // rewrite a cell's bytes in place, so a cell read twice in a row (a repeated input column, or a search) is cleaned
+  // once. An entry is valid while its row equals data_row_count. NULL unless such a cleaner is on and a cell can be
+  // read twice; then select installs the clean_once row handlers. One per thread
+  struct zsv_select_cleaned {
+    size_t row;
+    struct zsv_cell cell;
+  } *cleaned;
 };
 
 enum zsv_select_column_index_selection_type {

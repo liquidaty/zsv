@@ -33,6 +33,9 @@ cd "$TMP" || exit 1
 # A2=X and C2=Z on the first data row, B3=Y on the second
 printf 'a,b,c\n1,2,3\n4,5,6\n' > t.csv
 add t.csv A2 X C2 Z B3 Y
+# --unescape rewrites the overwrite value A2 and the input value B2 once, however often they are output
+printf 'a,b\n1,x\\ty\n' > u.csv
+add u.csv A2 'p\tq'
 for p in compat fast; do
   check_err "select $p" 'a,b,c
 X,2,Z
@@ -46,6 +49,9 @@ Z,2,X
 X,Z,X,2
 4,6,4,Y
 ' '' select --parser $p -1 t.csv -- a c a b
+  check_err "select $p repeated unescaped" 'a,a,b,b
+p	q,p	q,x	y,x	y
+' '' select --parser $p -1 --unescape u.csv -- a a b b
   check_err "select $p search input value" 'a,b,c
 X,2,Z
 ' '' select --parser $p -1 -s 2 t.csv

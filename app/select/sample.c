@@ -82,7 +82,8 @@ static enum zsv_status zsv_select_sample_init(struct zsv_select_data *data) {
 
 // zsv_select_sample_slot_new(): the next unused reservoir slot, growing the array on demand
 // (doubling, capped at size) so a --sample-size far beyond the input costs nothing
-static struct zsv_select_sample_slot *zsv_select_sample_slot_new(struct zsv_select_sample *s) {
+__attribute__((always_inline)) static inline struct zsv_select_sample_slot *zsv_select_sample_slot_new(
+  struct zsv_select_sample *s) {
   if (s->filled == s->slots_cap) {
     size_t cap = s->slots_cap ? s->slots_cap * 2 : 64;
     if (cap < s->slots_cap || cap > s->size)
@@ -106,7 +107,7 @@ static void zsv_select_sample_count_row(void *ctx) {
   struct zsv_select_data *clone = ctx;
   if (UNLIKELY(zsv_cell_count(clone->parser) == 0 || clone->cancelled))
     return;
-  if (zsv_select_row_in_population(clone))
+  if (zsv_select_row_in_population(clone, 0)) // the clone counts before header_finish() sets data->cleaned
     clone->sample.pop_remaining++;
   zsv_select_row_limit(clone);
 }
@@ -115,7 +116,7 @@ static void zsv_select_sample_count_row_fast(void *ctx) {
   struct zsv_select_data *clone = ctx;
   if (UNLIKELY(clone->cancelled)) // -H: rows already buffered by the parser keep arriving
     return;
-  if (zsv_select_row_in_population(clone)) // no cell access: search_hit() is 1 without search terms
+  if (zsv_select_row_in_population(clone, 0)) // no cell access: search_hit() is 1 without search terms
     clone->sample.pop_remaining++;
   zsv_select_row_limit(clone);
 }
@@ -202,13 +203,16 @@ done:
 
 // copy this row's projected cells into `slot`. On allocation failure the row is dropped
 // (slot->len == 0) and the parse is cancelled with sample.failed set
-static void zsv_select_sample_store(struct zsv_select_data *data, struct zsv_select_sample_slot *slot) {
+// clean_once: data->cleaned is set, a constant where the caller is instantiated for each
+__attribute__((always_inline)) static inline void zsv_select_sample_store(struct zsv_select_data *data,
+                                                                          struct zsv_select_sample_slot *slot,
+                                                                          const char clean_once) {
   slot->row_ix = data->data_row_count;
   slot->len = 0;
   for (unsigned int i = 0; i < data->output_cols_count; i++) {
     // cell.str points into the parser's row buffer or data->raw_cell and is invalidated when the
     // next cell is cleaned, so it is copied out before the loop advances
-    struct zsv_cell cell = zsv_select_output_cell(data, i, data->fast_engine);
+    struct zsv_cell cell = zsv_select_output_cell(data, i, data->fast_engine, clean_once);
     size_t need = sizeof(size_t) + 1 + cell.len;
     if (need < cell.len || slot->len > SIZE_MAX - need) // overflow
       goto fail;
@@ -282,13 +286,14 @@ static void zsv_select_sample_free(struct zsv_select_sample *s) {
 
 /* ---- row handler ---- */
 
-// zsv_select_data_row_sample(): --sample-size replacement for zsv_select_data_row()
-static void zsv_select_data_row_sample(void *ctx) {
+// zsv_select_data_row_sample(): --sample-size replacement for zsv_select_data_row(); clean_once: data->cleaned is
+// set, a constant where the caller is instantiated for each
+__attribute__((always_inline)) static inline void zsv_select_data_row_sample_engine(void *ctx, const char clean_once) {
   struct zsv_select_data *data = ctx;
   if (UNLIKELY(zsv_cell_count(data->parser) == 0 || data->cancelled))
     return;
 
-  if (zsv_select_row_in_population(data)) {
+  if (zsv_select_row_in_population(data, clean_once)) {
     struct zsv_select_sample *s = &data->sample;
     if (s->reservoir) { // Algorithm R
       struct zsv_select_sample_slot *slot = NULL;
@@ -305,16 +310,24 @@ static void zsv_select_data_row_sample(void *ctx) {
           slot = &s->slots[j];
       }
       if (slot)
-        zsv_select_sample_store(data, slot);
+        zsv_select_sample_store(data, slot, clean_once);
     } else if (s->want_remaining) { // Algorithm S; guarded so a count/main mismatch cannot underflow
       uint64_t u = s->pop_remaining ? zsv_rng_below(&s->rng, (uint64_t)s->pop_remaining) : 0;
       if (s->pop_remaining)
         s->pop_remaining--;
       if (u < (uint64_t)s->want_remaining) {
         s->want_remaining--;
-        zsv_select_output_data_row(data, data->fast_engine);
+        zsv_select_output_data_row(data, data->fast_engine, clean_once);
       }
     }
   }
   zsv_select_row_limit(data);
+}
+
+static void zsv_select_data_row_sample(void *ctx) {
+  zsv_select_data_row_sample_engine(ctx, 0);
+}
+
+ZSV_COLD static void zsv_select_data_row_sample_clean_once(void *ctx) {
+  zsv_select_data_row_sample_engine(ctx, 1);
 }

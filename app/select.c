@@ -63,7 +63,8 @@
 #define ZSV_SELECT_PARALLEL_MIN_BYTES (1024 * 1024 * 2) // don't parallelize if < 2 MB of data (after header)
 #define ZSV_SELECT_PARALLEL_BUFFER_SZ (1024 * 1024 * 8) // to do: make customizable or dynamic
 
-__attribute__((always_inline)) static inline void zsv_select_data_row_engine(void *ctx, const char fast_engine);
+__attribute__((always_inline)) static inline void zsv_select_data_row_engine(void *ctx, const char fast_engine,
+                                                                             const char clean_once);
 
 static void zsv_select_data_row_parallel_done(void *ctx) {
   struct zsv_select_data *data = ctx;
@@ -71,11 +72,11 @@ static void zsv_select_data_row_parallel_done(void *ctx) {
   zsv_abort(data->parser);
   data->cancelled = 1;
 }
-// one row handler per engine, chosen when it is installed, so the row handler makes no engine test
-__attribute__((always_inline)) static inline void zsv_select_data_row_parallel_engine(void *ctx,
-                                                                                      const char fast_engine) {
+// one row handler per engine and data->cleaned use, chosen when it is installed, so the row handler tests neither
+__attribute__((always_inline)) static inline void zsv_select_data_row_parallel_engine(void *ctx, const char fast_engine,
+                                                                                      const char clean_once) {
   struct zsv_select_data *data = ctx;
-  zsv_select_data_row_engine(ctx, fast_engine);
+  zsv_select_data_row_engine(ctx, fast_engine, clean_once);
 
   if (UNLIKELY((off_t)zsv_cum_scanned_length(data->parser) >= data->end_offset_limit)) {
     // parse one more row to get accurate next-row start
@@ -84,11 +85,22 @@ __attribute__((always_inline)) static inline void zsv_select_data_row_parallel_e
 }
 
 static void zsv_select_data_row_parallel(void *ctx) {
-  zsv_select_data_row_parallel_engine(ctx, 0);
+  zsv_select_data_row_parallel_engine(ctx, 0, 0);
 }
 
 static void zsv_select_data_row_parallel_fast(void *ctx) {
-  zsv_select_data_row_parallel_engine(ctx, 1);
+  zsv_select_data_row_parallel_engine(ctx, 1, 0);
+}
+
+// data->cleaned is set only with a cleaner that falls back to compat
+ZSV_COLD static void zsv_select_data_row_parallel_clean_once(void *ctx) {
+  zsv_select_data_row_parallel_engine(ctx, 0, 1);
+}
+
+static void (*zsv_select_parallel_row_handler(const struct zsv_select_data *data))(void *) {
+  return data->cleaned       ? zsv_select_data_row_parallel_clean_once
+         : data->fast_engine ? zsv_select_data_row_parallel_fast
+                             : zsv_select_data_row_parallel;
 }
 
 /*
@@ -127,6 +139,19 @@ static enum zsv_status zsv_select_chunk_set_fixed(struct zsv_select_data *data, 
                                (const char *)zsv_parse_status_desc(stat));
   return stat;
 }
+
+#ifdef ZSV_SELECT_TEST_CHUNK_ALLOC
+// test build: environment variable ZSV_SELECT_TEST_FAIL=<site><chunk id>, e.g. p1, makes that chunk allocation fail
+static char zsv_select_test_chunk_alloc_fails(char site, int chunk_id) {
+  const char *s = getenv("ZSV_SELECT_TEST_FAIL");
+  return s && *s == site && atoi(s + 1) == chunk_id;
+}
+#define ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc)                                                                  \
+  (zsv_select_test_chunk_alloc_fails(site, chunk_id) ? NULL : (alloc))
+#else
+// a chunk allocation: site is 'w' (writer), 'p' (parser) or 'c' (cleaned-cell cache)
+#define ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc) (alloc)
+#endif
 
 static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   if (cdata->start_offset >= cdata->end_offset) {
@@ -197,23 +222,32 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
     fclose(stream);
     return NULL;
   }
-  data.csv_writer = zsv_writer_new(&writer_opts);
+  data.csv_writer = ZSV_SELECT_CHUNK_ALLOC('w', cdata->id, zsv_writer_new(&writer_opts));
+  // the copy's own cache, freed below
+  char cleaned_ok =
+    !data.cleaned ||
+    (data.cleaned = ZSV_SELECT_CHUNK_ALLOC('c', cdata->id, calloc(data.opts->max_columns, sizeof(*data.cleaned))));
 
   // initialize parser
   opts.stream = stream;
-  opts.row_handler = data.fast_engine ? zsv_select_data_row_parallel_fast : zsv_select_data_row_parallel;
+  opts.row_handler = zsv_select_parallel_row_handler(&data);
   opts.ctx = &data;
   data.end_offset_limit = cdata->end_offset - cdata->start_offset; // set chunk boundary
-  data.parser = zsv_new(&opts);
+  data.parser = ZSV_SELECT_CHUNK_ALLOC('p', cdata->id, zsv_new(&opts));
 
   // process
-  enum zsv_status setup_stat = zsv_select_chunk_set_fixed(&data, &err, cdata->id);
+  enum zsv_status setup_stat;
+  if (!cleaned_ok || !data.csv_writer || !data.parser) {
+    zsv_select_chunk_errprintf(&err, "Chunk %d: out of memory\n", cdata->id);
+    setup_stat = zsv_status_memory;
+  } else
+    setup_stat = zsv_select_chunk_set_fixed(&data, &err, cdata->id);
   enum zsv_status status = setup_stat;
   while (status == zsv_status_ok && !zsv_signal_interrupted && !data.cancelled)
     status = zsv_parse_more(data.parser);
 
 #ifndef ZSV_NOPARALLEL
-  if (!data.next_row_start)
+  if (!data.next_row_start && data.parser)
     // unlikely, but maybe conceivable if chunk split was not accurate and
     // a correctly-split chunk's last row entirely ate the next incorrectly-split chunk
     data.next_row_start = zsv_cum_scanned_length(data.parser) + 1;
@@ -222,6 +256,7 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   // clean up
   zsv_delete(data.parser);
   free(data.raw_cell);
+  free(data.cleaned);
 #ifdef HAVE_PCRE2_8
   zsv_select_regexs_delete(data.search_regexs);
 #endif
@@ -249,11 +284,12 @@ static void *zsv_select_process_chunk(void *arg) {
 #endif // ZSV_NO_PARALLEL
 
 __attribute__((always_inline)) static inline void zsv_select_output_cells(struct zsv_select_data *data, char first,
-                                                                          const char fast_engine) {
+                                                                          const char fast_engine,
+                                                                          const char clean_once) {
   // a local bound: zsv_writer_cell() is an external call, after which the compiler would reload the field
   const unsigned int cnt = data->output_cols_count;
   for (unsigned int i = 0; i < cnt; i++) {
-    struct zsv_cell cell = zsv_select_output_cell(data, i, fast_engine);
+    struct zsv_cell cell = zsv_select_output_cell(data, i, fast_engine, clean_once);
     zsv_writer_cell(data->csv_writer, first, cell.str, cell.len, cell.quoted);
     first = 0;
   }
@@ -261,7 +297,8 @@ __attribute__((always_inline)) static inline void zsv_select_output_cells(struct
 
 // zsv_select_output_data_row(): output row data (No change needed)
 __attribute__((always_inline)) static inline void zsv_select_output_data_row(struct zsv_select_data *data,
-                                                                             const char fast_engine) {
+                                                                             const char fast_engine,
+                                                                             const char clean_once) {
   unsigned int cnt = data->output_cols_count;
 
   /* Fast path: when no per-cell transforms are needed and cells don't
@@ -288,19 +325,20 @@ __attribute__((always_inline)) static inline void zsv_select_output_data_row(str
     zsv_writer_cell_zu(data->csv_writer, first, data->data_row_count);
     first = 0;
   }
-  zsv_select_output_cells(data, first, fast_engine);
+  zsv_select_output_cells(data, first, fast_engine, clean_once);
 }
 
 // zsv_select_data_row_sample(), zsv_select_sample_*(): --sample-size. Included here, after
 // zsv_select_output_data_row(), which the sampling row handler emits through
 #include "select/sample.c"
 
-__attribute__((always_inline)) static inline void zsv_select_data_row_engine(void *ctx, const char fast_engine) {
+__attribute__((always_inline)) static inline void zsv_select_data_row_engine(void *ctx, const char fast_engine,
+                                                                             const char clean_once) {
   struct zsv_select_data *data = ctx;
   if (UNLIKELY(zsv_cell_count(data->parser) == 0 || data->cancelled))
     return;
 
-  if (LIKELY(zsv_select_row_in_population(data))) {
+  if (LIKELY(zsv_select_row_in_population(data, clean_once))) {
     char output = 1;
     if (UNLIKELY(data->sample_every_n || data->sample_pct != 0)) {
       output = 0;
@@ -310,17 +348,22 @@ __attribute__((always_inline)) static inline void zsv_select_data_row_engine(voi
         output = 1;
     }
     if (LIKELY(output))
-      zsv_select_output_data_row(data, fast_engine);
+      zsv_select_output_data_row(data, fast_engine, clean_once);
   }
   zsv_select_row_limit(data);
 }
 
 static void zsv_select_data_row(void *ctx) {
-  zsv_select_data_row_engine(ctx, 0);
+  zsv_select_data_row_engine(ctx, 0, 0);
 }
 
 static void zsv_select_data_row_fast(void *ctx) {
-  zsv_select_data_row_engine(ctx, 1);
+  zsv_select_data_row_engine(ctx, 1, 0);
+}
+
+// data->cleaned is set only with a cleaner that falls back to compat
+ZSV_COLD static void zsv_select_data_row_clean_once(void *ctx) {
+  zsv_select_data_row_engine(ctx, 0, 1);
 }
 
 static void zsv_select_print_header_row(struct zsv_select_data *data) {
@@ -374,6 +417,37 @@ static int zsv_setup_parallel_chunks(struct zsv_select_data *data, const char *p
 }
 #endif // ZSV_NO_PARALLEL
 
+/*
+ * zsv_select_cleaned_new(): with --unescape, -w or -e, which rewrite a cell in place, allocate data->cleaned if a
+ * data row can read a non-empty cell twice: a search, or an input column output more than once (--merge reads a
+ * source column only for an empty output cell, and never outputs it). Returns nonzero if out of memory
+ */
+ZSV_COLD static int zsv_select_cleaned_new(struct zsv_select_data *data) {
+  const unsigned max = data->opts->max_columns;
+  if (!(data->cleaned = calloc(max, sizeof(*data->cleaned))))
+    return 1;
+  if (data->search_strings
+#ifdef HAVE_PCRE2_8
+      || data->search_regexs
+#endif
+  )
+    return 0;
+  // mark each output column's entry; an entry marked twice is a repeated column
+  char repeated = 0;
+  for (unsigned i = 0; i < data->output_cols_count && !repeated; i++) {
+    unsigned ix = data->out2in[i].ix;
+    if (ix < max)
+      repeated = data->cleaned[ix].row++ != 0;
+  }
+  if (repeated)
+    memset(data->cleaned, 0, max * sizeof(*data->cleaned));
+  else {
+    free(data->cleaned);
+    data->cleaned = NULL;
+  }
+  return 0;
+}
+
 static void zsv_select_header_finish(struct zsv_select_data *data) {
   if (zsv_select_set_output_columns(data)) {
     data->header_failed = 1;
@@ -384,6 +458,13 @@ static void zsv_select_header_finish(struct zsv_select_data *data) {
   // apply --rename directives after projection/-x/distinct have resolved against the original
   // input names, but before any output is written (so a failed rename yields no partial output)
   if (zsv_select_apply_renames(data)) {
+    data->header_failed = 1;
+    data->cancelled = 1;
+    return;
+  }
+
+  if ((data->unescape || data->clean_white || data->embedded_lineend) && zsv_select_cleaned_new(data)) {
+    zsv_printerr(1, "Out of memory!");
     data->header_failed = 1;
     data->cancelled = 1;
     return;
@@ -450,14 +531,15 @@ static void zsv_select_header_finish(struct zsv_select_data *data) {
     }
 
     // main thread processes chunk 1
-    zsv_set_row_handler(data->parser,
-                        data->fast_engine ? zsv_select_data_row_parallel_fast : zsv_select_data_row_parallel);
+    zsv_set_row_handler(data->parser, zsv_select_parallel_row_handler(data));
   } else
 #endif
   {
     // no parallelization
     zsv_select_print_header_row(data);
-    zsv_set_row_handler(data->parser, data->sample.size   ? zsv_select_data_row_sample
+    zsv_set_row_handler(data->parser, data->sample.size   ? data->cleaned ? zsv_select_data_row_sample_clean_once
+                                                                          : zsv_select_data_row_sample
+                                      : data->cleaned     ? zsv_select_data_row_clean_once
                                       : data->fast_engine ? zsv_select_data_row_fast
                                                           : zsv_select_data_row);
   }
@@ -530,6 +612,7 @@ static enum zsv_status zsv_select_cleanup(struct zsv_select_data *data) {
 
   free(data->fixed.offsets);
   free(data->raw_cell);
+  free(data->cleaned);
 
 #ifndef ZSV_NO_PARALLEL
   if (data->run_in_parallel)

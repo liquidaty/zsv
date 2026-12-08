@@ -52,7 +52,7 @@ HOST_EXE=$(if $(filter 1,${WIN}),.exe,)
 # WSL passes a Windows executable only the environment variables WSLENV names, so
 # the variables these tests set per command (VAR=x ${PREFIX} ...) are added to it
 ifeq ($(WIN),1)
-  export WSLENV:=$(if ${WSLENV},${WSLENV}:)SOURCE_DATE_EPOCH:AI_AGENT
+  export WSLENV:=$(if ${WSLENV},${WSLENV}:)SOURCE_DATE_EPOCH:AI_AGENT:ZSV_SELECT_TEST_FAIL
 endif
 
 # Windows executables write stdout in text mode, ending each line in \r\n. A check
@@ -109,6 +109,9 @@ endif
 
 ifneq ($(ZSV_NO_PARALLEL),1)
   TESTS+=test-parallel
+  ifneq ($(CCBN),emcc)
+    TESTS+=test-select-chunk-alloc
+  endif
 endif
 TESTS+=test-check test-overflow-error test-cell-regressions
 ifneq ($(ZSV_EXTRAS),)
@@ -120,7 +123,7 @@ TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
-TESTS+=test-tab-auto-recognize
+TESTS+=test-tab-auto-recognize test-select-clean-once
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
 # minimal built-in ENV), and that multi-binary orchestration is not set up in the emcc/wasm
@@ -827,6 +830,59 @@ ifneq ($(ZSV_EXTRAS),)
 	@sqlite3 ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3 "create table overwrites(row integer, column integer, value string, timestamp varchar(25), author varchar(25)); insert into overwrites values(0, 0, '\"x\"', null, null);"
 	@(for p in fast compat; do ${PREFIX} $< --parser $$p --apply-overwrites ${TMP_DIR}/$@/t.csv | head -1 | grep -qx '"""x""",b' || exit 1; done) && \
 	${TEST_PASS} || ${TEST_FAIL}
+endif
+
+# a file over select's 2 MB parallel minimum whose cells -w, -e and --unescape change
+${TMP_DIR}/select-clean-once.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "id,v,w"; for(i=0;i<120000;i++) printf "%d,x%st%d%sny,\"  p \r\n  q  %d\"\n", i, "\\", i, "\\", i}' > $@
+
+# A cleaner that rewrites a cell (--unescape, -w, -e) cleans it once per row: a repeated column, a search and --merge
+# read the cleaned value, and -j 4 gives the serial output
+CLEAN_ONCE_ARGS="--unescape -- b a a b" "--unescape -n -- 1 2000 1 2000" "--unescape -s y" "-w -- b b" "-w -s q" \
+  "-e @ -- b b" "-e @ -s q" "-W --unescape -- a a" "--unescape --sample-size 5 --seed 1 -- a a"
+test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clean-once.csv
+	@${TEST_INIT}
+	@rm -f ${TMP_DIR}/$@.out ${TMP_DIR}/$@.j*
+	@printf 'a,b\nx\\ty," p\r\n  q  r"\nfoo\\nbar,z\n' > ${TMP_DIR}/$@.csv
+	@printf 'a,b,a\n,p\\tq,x\\ty\nm\\nn,,z\n' > ${TMP_DIR}/$@.merge.csv
+	@printf 'a,b\n\000x\\ty,1\n' > ${TMP_DIR}/$@.nul.csv
+	@(for a in ${CLEAN_ONCE_ARGS}; do echo "== $$a" >> ${TMP_DIR}/$@.out; \
+	  ${PREFIX} $< ${TMP_DIR}/$@.csv $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; done; \
+	  for a in "" "-s y"; do echo "== --unescape --merge $$a" >> ${TMP_DIR}/$@.out; \
+	  ${PREFIX} $< ${TMP_DIR}/$@.merge.csv --unescape --merge $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; \
+	  echo "== -W --unescape (NUL first byte) $$a" >> ${TMP_DIR}/$@.out; \
+	  ${PREFIX} $< ${TMP_DIR}/$@.nul.csv -W --unescape $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; done) || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	@(for a in "--unescape" "-w" "-e @"; do for j in 1 4; do \
+	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -j $$j -n -- 2 3 2 3 > ${TMP_DIR}/$@.j$$j || exit 1; done; \
+	  ${CMP} ${TMP_DIR}/$@.j1 ${TMP_DIR}/$@.j4 || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
+
+ifneq ($(ZSV_NO_PARALLEL),1)
+# select built with ZSV_SELECT_TEST_CHUNK_ALLOC: ZSV_SELECT_TEST_FAIL=<site><chunk> fails that chunk's allocation
+SELECT_CHUNK_ALLOC_DIR=${TMP_DIR}/chunk-alloc/${BUILD_SUBDIR}/${CCBN}
+SELECT_CHUNK_ALLOC_EXE=${SELECT_CHUNK_ALLOC_DIR}/zsv_select${EXE}
+${SELECT_CHUNK_ALLOC_EXE}: ${BUILD_DIR}/bin/zsv_select${EXE}
+	${PARENT_MAKE_ECHO}${MAKE} $(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. $@ CONFIGFILE=${CONFIGFILEPATH} \
+	  DEBUG=${DEBUG} STANDALONE_PFX=${SELECT_CHUNK_ALLOC_DIR}/zsv_ \
+	  CFLAGS_O="$(if $(filter 1,${DEBUG}),-O0,-O3) -DZSV_SELECT_TEST_CHUNK_ALLOC"
+
+# A parallel chunk whose writer (w), parser (p) or cleaned-cell cache (c) allocation fails: select prints an error
+# and exits nonzero
+test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.csv
+	@${TEST_INIT}
+	@(for f in w1 p2 c3; do \
+	  ZSV_SELECT_TEST_FAIL=$$f ${RC_PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 \
+	    > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  ${EXIT_GRACEFUL_FAIL} && ${STRIP_CR} ${TMP_DIR}/$@.err | grep -qx "Chunk `echo $$f | cut -c2-`: out of memory" \
+	    || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+	@(ZSV_SELECT_TEST_FAIL=w1 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
+	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+	@(ZSV_SELECT_TEST_FAIL=p2 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
+	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+	@(ZSV_SELECT_TEST_FAIL=c3 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
+	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 endif
 
 # A quoted header cell: select --parser fast writes and matches it unquoted, as compat does, also
