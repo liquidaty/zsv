@@ -43,47 +43,53 @@ enum zsv_status zsv_overwrite_context_delete(void *h) {
   return zsv_status_ok;
 }
 
+// a row or column index: a non-empty run of decimal digits that fits size_t. Returns 0 if c is not one
+static char zsv_overwrite_parse_index(struct zsv_cell c, size_t *out) {
+  size_t n = 0;
+  if (!c.len)
+    return 0;
+  for (size_t i = 0; i < c.len; i++) {
+    unsigned d = (unsigned)(c.str[i] - '0');
+    if (d > 9 || n > (SIZE_MAX - d) / 10)
+      return 0;
+    n = n * 10 + d;
+  }
+  *out = n;
+  return 1;
+}
+
+// the next entry with a valid row and column; skips blank rows, and warns about and skips rows with an invalid index
 static enum zsv_status zsv_next_overwrite_csv(void *h, struct zsv_overwrite_data *odata) {
   struct zsv_overwrite_ctx *ctx = h;
-  if (zsv_next_row(ctx->csv.parser) != zsv_status_row)
-    odata->have = 0;
-  else {
+  while (zsv_next_row(ctx->csv.parser) == zsv_status_row) {
     // row, column, value
     struct zsv_cell row = zsv_get_cell(ctx->csv.parser, 0);
     struct zsv_cell col = zsv_get_cell(ctx->csv.parser, 1);
-    struct zsv_cell val = zsv_get_cell(ctx->csv.parser, 2);
-    struct zsv_cell author = {0};
-    struct zsv_cell timestamp = {0};
-    struct zsv_cell old_value = {0};
-    if (ctx->author_ix)
-      author = zsv_get_cell(ctx->csv.parser, ctx->author_ix);
-    if (ctx->timestamp_ix)
-      timestamp = zsv_get_cell(ctx->csv.parser, ctx->timestamp_ix);
-    if (ctx->old_value_ix)
-      old_value = zsv_get_cell(ctx->csv.parser, ctx->old_value_ix);
-    if (row.len && col.len) {
-      char *end = (char *)(row.str + row.len);
-      char **endp = &end;
-      odata->row_ix = strtoumax((char *)row.str, endp, 10);
-      end = (char *)(col.str + col.len);
-      odata->col_ix = strtoumax((char *)col.str, endp, 10);
-      odata->val = val;
-      odata->author = author;
-      odata->old_value = old_value;
-    } else {
-      odata->row_ix = 0;
-      odata->col_ix = 0;
-      odata->val.len = 0;
-      odata->old_value.len = 0;
-      odata->author.len = 0;
+    size_t row_ix, col_ix;
+    if (!zsv_overwrite_parse_index(row, &row_ix) || !zsv_overwrite_parse_index(col, &col_ix)) {
+      if (!zsv_row_is_blank(ctx->csv.parser))
+        fprintf(stderr, "Warning: overwrite source row skipped: invalid row or column '%.*s,%.*s'\n", (int)row.len,
+                row.len ? (const char *)row.str : "", (int)col.len, col.len ? (const char *)col.str : "");
+      continue;
     }
-
-    if (timestamp.len) {
-      char *end = (char *)(timestamp.str + timestamp.len);
-      char **endp = &end;
-      odata->timestamp = strtoumax((char *)timestamp.str, endp, 10);
+    odata->row_ix = row_ix;
+    odata->col_ix = col_ix;
+    odata->val = zsv_get_cell(ctx->csv.parser, 2);
+    struct zsv_cell empty = {0};
+    odata->author = ctx->author_ix ? zsv_get_cell(ctx->csv.parser, ctx->author_ix) : empty;
+    odata->old_value = ctx->old_value_ix ? zsv_get_cell(ctx->csv.parser, ctx->old_value_ix) : empty;
+    odata->timestamp = 0;
+    if (ctx->timestamp_ix) {
+      struct zsv_cell timestamp = zsv_get_cell(ctx->csv.parser, ctx->timestamp_ix);
+      if (timestamp.len) {
+        char *end = (char *)(timestamp.str + timestamp.len);
+        char **endp = &end;
+        odata->timestamp = strtoumax((char *)timestamp.str, endp, 10);
+      }
     }
+    return zsv_status_ok;
   }
+  odata->have = 0;
   return zsv_status_ok;
 }
 
@@ -212,11 +218,11 @@ enum zsv_status zsv_overwrite_open(void *h) {
                 row.str, (int)col.len, col.str, (int)val.len, val.str);
       struct zsv_cell next;
       for (size_t i = 3; (next = zsv_get_cell(ctx->csv.parser, i)).len > 0; i++) {
-        if (!memcmp(next.str, "timestamp", 9)) {
+        if (next.len >= 9 && !memcmp(next.str, "timestamp", 9)) {
           ctx->timestamp_ix = i;
-        } else if (!memcmp(next.str, "author", 6)) {
+        } else if (next.len >= 6 && !memcmp(next.str, "author", 6)) {
           ctx->author_ix = i;
-        } else if (!memcmp(next.str, "old value", 9)) {
+        } else if (next.len >= 9 && !memcmp(next.str, "old value", 9)) {
           ctx->old_value_ix = i;
         }
       }

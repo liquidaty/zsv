@@ -15,6 +15,7 @@ static inline char row_fx(struct zsv_scanner *scanner, unsigned char *buff, size
   if (VERY_LIKELY(scanner->opts.row_handler != NULL))
     scanner->opts.row_handler(scanner->opts.ctx);
   scanner->row.used = 0;
+  scanner->data_row_count++;
   return scanner->abort;
 }
 

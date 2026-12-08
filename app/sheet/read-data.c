@@ -15,6 +15,9 @@
 #endif
 #include <zsv/utils/writer.h>
 #include <zsv/utils/file.h>
+#ifdef ZSV_EXTRAS
+#include <zsv/utils/overwrite.h>
+#endif
 
 // Parser column where a row's data begins: a data file that carries its own leading "Row #"
 // column (filter, sort or pivot output) has no data there
@@ -45,12 +48,15 @@ static size_t zsvsheet_found_in_row(struct zsvsheet_ui_buffer *uib, zsv_parser p
   if (col_start >= col_end)
     return 0;
 
-  // cheap reject before matching cell by cell (a no-op for a regex)
-  struct zsv_cell first_cell = zsv_get_cell(parser, col_start);
-  struct zsv_cell last_cell = zsv_get_cell(parser, col_end - 1);
-  if (!zsvsheet_pattern_span_might_match(pattern, first_cell.str,
-                                         (size_t)(last_cell.str - first_cell.str) + last_cell.len))
-    return 0;
+  // cheap reject before matching cell by cell (a no-op for a regex); the span is the parse buffer's, so a row with
+  // an overwritten cell skips it
+  if (zsv_row_overwrite_status(parser) != zsv_row_overwrite_this_row) {
+    struct zsv_cell first_cell = zsv_get_cell(parser, col_start);
+    struct zsv_cell last_cell = zsv_get_cell(parser, col_end - 1);
+    if (!zsvsheet_pattern_span_might_match(pattern, first_cell.str,
+                                           (size_t)(last_cell.str - first_cell.str) + last_cell.len))
+      return 0;
+  }
 
   for (size_t i = col_start; i < col_end; i++) {
     if ((specified_column_plus_1 == 0 || i + 1 == specified_column_plus_1) &&
@@ -99,6 +105,61 @@ static enum zsvsheet_priv_status zsvsheet_ui_buffer_apply_edits(struct zsvsheet_
   }
   return stat;
 }
+
+#ifdef ZSV_EXTRAS
+// An overwrite source for a parser that starts at raw row first_row: the source's rows before it are skipped, and
+// the rest are renumbered from it, as the parser numbers its rows from 0
+struct zsvsheet_overwrite_from_row {
+  struct zsv_opt_overwrite src;
+  size_t first_row;
+};
+
+static enum zsv_status zsvsheet_overwrite_from_row_open(void *ctx) {
+  struct zsvsheet_overwrite_from_row *o = ctx;
+  return o->src.open(o->src.ctx);
+}
+
+static enum zsv_status zsvsheet_overwrite_from_row_next(void *ctx, struct zsv_overwrite_data *odata) {
+  struct zsvsheet_overwrite_from_row *o = ctx;
+  enum zsv_status stat;
+  while ((stat = o->src.next(o->src.ctx, odata)) == zsv_status_ok && odata->have && odata->row_ix < o->first_row)
+    ;
+  if (odata->have)
+    odata->row_ix -= o->first_row;
+  return stat;
+}
+
+static enum zsv_status zsvsheet_overwrite_from_row_close(void *ctx) {
+  struct zsvsheet_overwrite_from_row *o = ctx;
+  enum zsv_status stat = o->src.close ? o->src.close(o->src.ctx) : zsv_status_ok;
+  free(o);
+  return stat;
+}
+
+/*
+ * Give opts, for a parser that starts at raw row first_row, a new overwrite source for filename, numbered from
+ * first_row. Leaves opts without one if filename has no overwrites. Returns 0, or non-zero if out of memory
+ */
+static int zsvsheet_overwrite_from_row(struct zsv_opts *opts, const char *filename, size_t first_row) {
+  enum zsv_status stat = zsv_overwrite_auto(opts, filename);
+  if (stat == zsv_status_no_more_input)
+    return 0;
+  struct zsvsheet_overwrite_from_row *o = stat == zsv_status_done ? malloc(sizeof(*o)) : NULL;
+  if (!o) {
+    if (opts->overwrite.close)
+      opts->overwrite.close(opts->overwrite.ctx);
+    memset(&opts->overwrite, 0, sizeof(opts->overwrite));
+    return 1;
+  }
+  o->src = opts->overwrite;
+  o->first_row = first_row;
+  opts->overwrite.ctx = o;
+  opts->overwrite.open = zsvsheet_overwrite_from_row_open;
+  opts->overwrite.next = zsvsheet_overwrite_from_row_next;
+  opts->overwrite.close = zsvsheet_overwrite_from_row_close;
+  return 0;
+}
+#endif
 
 static void get_data_index_async(struct zsvsheet_ui_buffer *uibuffp, const char *filename, struct zsv_opts *optsp,
                                  struct zsv_prop_handler *custom_prop_handler, char *old_ui_status) {
@@ -224,6 +285,13 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
 
   // clear error logging before reusing opts
   opts.errprintf = zsv_no_printf;
+#ifdef ZSV_EXTRAS
+  // the parser owns (and zsv_delete() frees) any overwrite source zsv_new_with_properties() opened: opts, reused by
+  // the index pass (which reads no values) and a mid-file parser (which opens its own), must not share it
+  const char overwrite_auto = opts.overwrite_auto;
+  memset(&opts.overwrite, 0, sizeof(opts.overwrite));
+  opts.overwrite_auto = 0;
+#endif
   if (uibuff) {
     pthread_mutex_lock(&uibuff->mutex);
 
@@ -240,11 +308,23 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
       zst = zsv_index_seek_row(uibuff->index, &opts, start_row);
 
       zsv_delete(parser);
-      parser = zsv_new(&opts);
+      parser = NULL;
+      original_row_num = header_span + start_row;
+#ifdef ZSV_EXTRAS
+      if (zst == zsv_index_status_ok && overwrite_auto &&
+          zsvsheet_overwrite_from_row(&opts, filename, original_row_num)) {
+        errno = ENOMEM;
+        zst = zsv_index_status_memory;
+      }
+#endif
+      if (zst == zsv_index_status_ok)
+        parser = zsv_new(&opts);
+#ifdef ZSV_EXTRAS
+      memset(&opts.overwrite, 0, sizeof(opts.overwrite)); // the parser owns it now
+#endif
 
       remaining_header_to_skip = 0;
       remaining_rows_to_skip = 0;
-      original_row_num = header_span + start_row;
     }
     pthread_mutex_unlock(&uibuff->mutex);
     if (zst != zsv_index_status_ok) {

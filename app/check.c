@@ -117,9 +117,8 @@ static char zsv_check_row_text_add(struct zsv_check_data *data, struct zsv_cell 
   return 1;
 }
 
-// zsv_check_row_overwrite() for a row with an overwrite: an overwritten cell's value lies outside the parse buffer
-// and the overwrite cursor only moves forward, so each cell is read once: checked by itself and, with --display-row,
-// written as CSV into row_text
+// zsv_check_row_overwrite() for a row with an overwrite: an overwritten cell's value lies outside the parse buffer,
+// so each cell is checked by itself and, with --display-row, written as CSV into row_text
 ZSV_NOINLINE static void zsv_check_row_overwritten(void *ctx) {
   struct zsv_check_data *data = ctx;
   size_t column_count = zsv_cell_count(data->parser);

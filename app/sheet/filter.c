@@ -24,8 +24,10 @@ static int zsvsheet_nullify_row_buff(zsv_parser z) {
   int have_overwrite = 0;
   for (unsigned int i = 0; i < j; i++) {
     struct zsv_cell cell = zsv_get_cell(z, i);
-    if (cell.overwritten)
+    if (cell.overwritten) { // outside the parse buffer: the caller's per-cell pass matches it
       have_overwrite = 1;
+      continue;
+    }
     if (end) {
       while (end < cell.str) {
         *end = '\0';

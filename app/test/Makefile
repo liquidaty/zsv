@@ -112,7 +112,7 @@ ifneq ($(ZSV_NO_PARALLEL),1)
 endif
 TESTS+=test-check test-overflow-error test-cell-regressions
 ifneq ($(ZSV_EXTRAS),)
-  TESTS+=test-limit-rows-pull
+  TESTS+=test-limit-rows-pull test-overwrite-apply
 endif
 TESTS+=test-rename-select
 TESTS+=test-quoted-nonstandard
@@ -158,6 +158,9 @@ ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-vuln-cve-underflow
   TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-cut-row-cells-api # host-compiled check of cut-row cells via the library API
+  ifneq ($(ZSV_EXTRAS),)
+    TESTS+=test-overwrite-api # host-compiled check of overwrites via the library API
+  endif
   TESTS+=test-rng # host-compiled reference-vector check of zsv/utils/rng
   TESTS+=test-strcasestr # host-compiled unit test of the caseless UTF-8 search in zsv/utils/string
   TESTS+=test-eof-quote-chunk # host-compiled check of parse_bytes chunk boundaries inside a quoted cell
@@ -406,6 +409,19 @@ ifneq ($(ZSV_EXTRAS),)
   ${TMP_DIR}/test_limit_rows_pull${HOST_EXE}: test_limit_rows_pull.c ${BUILD_DIR}/lib/libzsv.a
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_limit_rows_pull.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+  test-overwrite-api: ${TMP_DIR}/test_overwrite_api${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+  ${TMP_DIR}/test_overwrite_api${HOST_EXE}: test_overwrite_api.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} -I../../include test_overwrite_api.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+  # overwrites applied in any cell read order, in fixed-width mode, and from a CSV source
+  test-overwrite-apply: $(foreach c,select select-pull 2tsv echo overwrite,${BUILD_DIR}/bin/zsv_$c${EXE})
+	@${TEST_INIT}
+	@sh overwrite-apply.sh "${BUILD_DIR}/bin" "${TMP_DIR}" "${EXE}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
 endif
 
 # zsv_parse_bytes() chunk boundary immediately after a quoted cell's opening
@@ -2211,7 +2227,7 @@ endif
 test-sheet-all: \
 	test-sheet-1 test-sheet-2 test-sheet-3 test-sheet-4 test-sheet-5 test-sheet-6 test-sheet-7 test-sheet-8 test-sheet-9 \
 	test-sheet-10 test-sheet-11 test-sheet-12 test-sheet-13 test-sheet-14 test-sheet-15 test-sheet-16 test-sheet-17 \
-	test-sheet-18 test-sheet-19 test-sheet-20 \
+	test-sheet-18 test-sheet-19 test-sheet-20 test-sheet-overwrite \
 	test-sheet-hide-1 test-sheet-hide-2 test-sheet-hide-3 test-sheet-hide-4 test-sheet-hide-5 test-sheet-hide-6 \
 	test-sheet-hide-7 test-sheet-hide-8 test-sheet-hide-9 test-sheet-hide-10 test-sheet-hide-11 \
 	test-sheet-hide-12 test-sheet-hide-13 test-sheet-sortexpr-quoted test-sheet-status-persists \
@@ -2307,6 +2323,21 @@ test-sheet-1: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	tmux -L $@ -v new-session -x 80 -y 5 -d -s $@ "${PREFIX} $< worldcitiespop_mil.csv" && \
 	${EXPECT} $@ indexed && \
 	tmux -L $@ send-keys -t $@ Down Up && \
+	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
+
+# -1 (apply overwrites): the screen shows the overwritten values, also after a jump past the first screen buffer,
+# which (once the index is ready) a mid-file parser with its own overwrite source reads
+test-sheet-overwrite: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${BUILD_DIR}/bin/zsv_overwrite${EXE}
+	@${TEST_INIT}
+	@mkdir -p ${TMP_DIR}/$@ && \
+	  awk 'BEGIN { print "a,b,c"; for (i = 1; i <= 3000; i++) print i "," i * 2 "," i * 3 }' > ${TMP_DIR}/$@/t.csv && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv clear >/dev/null 2>&1; \
+	  for c in A2:X C2:Z B3:Y A3000:OWA B3001:OWB; do \
+	    ${PREFIX} ${BUILD_DIR}/bin/zsv_overwrite${EXE} ${TMP_DIR}/$@/t.csv add $${c%%:*} $${c#*:} >/dev/null || exit 1; \
+	  done
+	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
+	tmux -L $@ new-session -x 60 -y 6 -d -s $@ "${PREFIX} $< -1 ${TMP_DIR}/$@/t.csv" && \
+	${EXPECT} $@ open && sleep 1 && tmux -L $@ send-keys -t $@ G && \
 	${EXPECT} $@ && ${TEST_PASS} || (for x in `ls tmux-*.log 2>/dev/null`; do echo "Log $$x:" && cat $$x; done && ${TEST_FAIL}))
 
 test-sheet-2: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}

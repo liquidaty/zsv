@@ -59,8 +59,10 @@ static inline char zsv_select_row_search_hit(struct zsv_select_data *data) {
   unsigned char *end = NULL;
   for (unsigned int i = 0; i < j; i++) {
     struct zsv_cell cell = zsv_get_cell(data->parser, i);
-    if (cell.overwritten)
+    if (cell.overwritten) { // outside the parse buffer: the per-cell pass below matches it
       have_overwrite = 1;
+      continue;
+    }
     if (i == 0)
       start = cell.str;
     if (UNLIKELY(data->any_clean != 0))

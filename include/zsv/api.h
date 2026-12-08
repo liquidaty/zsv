@@ -120,9 +120,7 @@ size_t zsv_cell_count(zsv_parser parser);
 struct zsv_cell zsv_get_cell(zsv_parser parser, size_t index);
 
 /**
- * In a row handler: whether the parser's overwrite source (opts.overwrite) has an entry for the current row. Call it
- * before any zsv_get_cell() for the row: the overwrite cursor only moves forward, so after a cell has been read the
- * result can be zsv_row_overwrite_none for a row that has overwrites.
+ * In a row handler: whether the parser's overwrite source (opts.overwrite) has an entry for the current row
  *
  * @return see enum zsv_row_overwrite (zsv/common.h)
  */
