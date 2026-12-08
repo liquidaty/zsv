@@ -161,6 +161,7 @@ ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-rng # host-compiled reference-vector check of zsv/utils/rng
   TESTS+=test-strcasestr # host-compiled unit test of the caseless UTF-8 search in zsv/utils/string
   TESTS+=test-eof-quote-chunk # host-compiled check of parse_bytes chunk boundaries inside a quoted cell
+  TESTS+=test-fast-chunk-parity # host-compiled check: fast engine equals compat at every parse_bytes chunk size
   TESTS+=test-sheet-edits # host-compiled unit test of the sheet cell-edit container
   TESTS+=test-sheet-lexer # host-compiled unit test of the sheet command lexer
   TESTS+=test-sheet-hidden-columns # host-compiled unit test of the sheet hidden-column set and name matcher
@@ -417,6 +418,18 @@ test-eof-quote-chunk: ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}
 ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}: test_eof_quote_chunk.c ${BUILD_DIR}/lib/libzsv.a
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_eof_quote_chunk.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+# The fast engine, fed through zsv_parse_bytes() in chunks of every size up to 300 bytes, gives the
+# rows and cells compat gives (stray quotes, CRLF, unclosed quotes at the end of input)
+FAST_CHUNK_PARITY_FILES=$(addprefix ${TEST_DATA_DIR}/test/,count_stray_quote_tail.csv quote_mid_cell.csv \
+  quote_mid_cell_buffer.csv quote_mid_cell_short.csv quoted_nonstandard.csv crlf_quoted_cells.csv)
+test-fast-chunk-parity: ${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}
+	@${TEST_INIT}
+	@$< -r 300 1 ${FAST_CHUNK_PARITY_FILES} && ${TEST_PASS} || ${TEST_FAIL}
+
+${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}: test_fast_chunk_parity.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} -I../../include test_fast_chunk_parity.c -L${BUILD_DIR}/lib -lzsv -o $@
 
 # -----------------------------------------------------------------------------
 # Sanitizer-driven reproduction of the integer-underflow investigation.
