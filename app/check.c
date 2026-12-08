@@ -34,7 +34,7 @@ struct zsv_check_data {
   size_t row_ix;
   size_t column_count;
   int err;
-  unsigned char *row_text; // zsv_check_row_overwritten(): the row as CSV, for --display-row
+  unsigned char *row_text; // zsv_check_row_cells(): the row as CSV, for --display-row
   size_t row_text_len;
   size_t row_text_cap;
   unsigned char delimiter;
@@ -65,20 +65,35 @@ static char zsv_check_row_text_add(struct zsv_check_data *data, struct zsv_cell 
   unsigned char *o = data->row_text + data->row_text_len;
   if (!first)
     *o++ = data->delimiter;
-  char quote = 0;
-  for (size_t i = 0; i < c.len && !quote; i++)
-    quote = c.str[i] == '"' || c.str[i] == '\n' || c.str[i] == '\r' || c.str[i] == data->delimiter;
-  if (quote)
-    *o++ = '"';
-  for (size_t i = 0; i < c.len; i++) {
-    if (quote && c.str[i] == '"')
+  if (c.len) {
+    const unsigned char *p = c.str, *end = c.str + c.len;
+    while (p < end && *p != '"' && *p != '\n' && *p != '\r' && *p != data->delimiter)
+      p++;
+    if (p == end) { // no quoting needed
+      memcpy(o, c.str, c.len);
+      o += c.len;
+    } else { // quoted: copy up to and including each quote, then add one
       *o++ = '"';
-    *o++ = c.str[i];
+      for (p = c.str; p < end;) {
+        const unsigned char *q = memchr(p, '"', (size_t)(end - p));
+        size_t k = (size_t)((q ? q + 1 : end) - p);
+        memcpy(o, p, k);
+        o += k;
+        p += k;
+        if (q)
+          *o++ = '"';
+      }
+      *o++ = '"';
+    }
   }
-  if (quote)
-    *o++ = '"';
   data->row_text_len = (size_t)(o - data->row_text);
   return 1;
+}
+
+// write ": " and row_text; fwrite takes a size_t length, where a %.*s precision is an int
+static void zsv_check_print_row_text(struct zsv_check_data *data) {
+  fputs(": ", data->out);
+  fwrite(data->row_text, 1, data->row_text_len, data->out);
 }
 
 /*
@@ -111,14 +126,14 @@ ZSV_NOINLINE ZSV_COLD static void zsv_check_row_cells(void *ctx) {
             data->column_count);
     data->err = 1;
     if (row_text_ok && column_count > 0)
-      fprintf(data->out, ": %.*s", (int)data->row_text_len, data->row_text);
+      zsv_check_print_row_text(data);
     fprintf(data->out, "\n");
   }
   if (invalid_utf8) {
     data->err = 1;
     fprintf(data->out, "Row %zu invalid utf8", data->row_ix);
     if (row_text_ok)
-      fprintf(data->out, ": %.*s", (int)data->row_text_len, data->row_text);
+      zsv_check_print_row_text(data);
     fprintf(data->out, "\n");
   }
   data->row_ix++;

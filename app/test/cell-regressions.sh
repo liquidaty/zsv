@@ -7,7 +7,8 @@
 # - stack -d 2 (merged header rows), and a header-only file with no final newline
 # - select --parser fast trims quoted cells, giving the values compat gives, also for repeated output columns
 # - select --parser fast -j: the same output as a serial run
-# - check --display-row shows a row as CSV built from its values under both engines
+# - check --display-row shows a row as CSV built from its values under both engines, with any delimiter; check
+#   finds a character split by a "" pair after a closing quote
 # - overwrites (-1): values are quoted as needed, -S applies them, 2tsv and check read them, overwrite list quotes them
 # Every parser case runs under both engines.
 #
@@ -172,9 +173,15 @@ check "stack header no newline" 'a,b
 # check --display-row shows a row as CSV built from its cell values, the same under both engines: quotes only where
 # needed, a quoted first or last cell, "" pairs, text after a closing quote, CRLF, and a last row with no newline
 printf 'a,b\n1,"x,y","q"\n"x",2,"a""b"\r\n"q"  ,"r" s,t\n"p",q,"\303\251"' > "$TMP/display-row.csv"
-# a valid value with a "" pair before text after the closing quote (compat leaves a stale byte after the value)
+# a valid value with a "" pair before text after its closing quote
 printf 'a,b\n"a""b"\303\251,x\n' > "$TMP/display-row-utf8.csv"
 printf 'a,b\n"\377",x,y\n' > "$TMP/display-row-bad-utf8.csv"
+# a split character after a "" pair and a closing quote: collapsing the pair must not make the row's bytes valid
+printf 'h1,h2\n""""\342\202,x\n' > "$TMP/split-utf8-3.csv"
+printf 'h1,h2\n""""\360\237\230,x\n' > "$TMP/split-utf8-4.csv"
+# other delimiters: a value holding the delimiter is quoted, a comma is not
+printf 'a;b\n"x;y";"p,q";z\n' > "$TMP/display-row-semi.csv"
+printf 'a\tb\n"x\ty"\tq\tz\n' > "$TMP/display-row-tab.tsv"
 for p in compat fast; do
   check_err "$p check --display-row" 'Row 1 column count (3) differs from header (2): 1,"x,y",q
 Row 2 column count (3) differs from header (2): x,2,"a""b"
@@ -185,6 +192,12 @@ Row 4 column count (3) differs from header (2): p,q,\0303\0251
   check_err "$p check --display-row invalid utf8" 'Row 1 column count (3) differs from header (2): \0377,x,y
 Row 1 invalid utf8: \0377,x,y
 ' --parser $p --display-row "$TMP/display-row-bad-utf8.csv"
+  check_err "$p check split 3-byte character" 'Row 1 invalid utf8\n' --parser $p "$TMP/split-utf8-3.csv"
+  check_err "$p check split 4-byte character" 'Row 1 invalid utf8\n' --parser $p "$TMP/split-utf8-4.csv"
+  check_err "$p check -O ; --display-row" 'Row 1 column count (3) differs from header (2): "x;y";p,q;z\n' --parser $p \
+    -O ';' --display-row "$TMP/display-row-semi.csv"
+  check_err "$p check -t --display-row" 'Row 1 column count (3) differs from header (2): "x\ty"\tq\tz\n' --parser $p \
+    -t --display-row "$TMP/display-row-tab.tsv"
 done
 
 # overwrites: needs a build with overwrite support and the sqlite3 command (-f: wasm outputs are not executable)

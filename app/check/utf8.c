@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <zsv/utils/compiler.h>
 
 // always_inline: check.c calls it from several row handlers, and gcc otherwise stops inlining it into zsv_check_row()
 __attribute__((always_inline)) static inline bool utf8_is_valid(const uint8_t *s, size_t len);
@@ -17,11 +18,9 @@ __attribute__((always_inline)) static inline bool utf8_is_valid(const uint8_t *s
   while (i < len) {
     uint8_t c = s[i];
 
-    // ASCII fast path: an inner loop over the run, so that each ASCII byte costs one taken branch
-    if (c < 0x80) {
-      do
-        i++;
-      while (i < len && s[i] < 0x80);
+    // ASCII fast path. LIKELY keeps it in line: one taken branch (the loop's) per ASCII byte
+    if (LIKELY(c < 0x80)) {
+      i++;
       continue;
     }
 
@@ -30,8 +29,9 @@ __attribute__((always_inline)) static inline bool utf8_is_valid(const uint8_t *s
       return false;
     }
 
-    // 2-byte sequence: 110xxxxx 10xxxxxx
-    if (c < 0xE0) {
+    // 2-byte sequence: 110xxxxx 10xxxxxx. UNLIKELY puts it out of line, so that the 3-byte path, which most
+    // non-Latin scripts take, is not a taken branch; without a hint the order depends on the caller's code
+    if (UNLIKELY(c < 0xE0)) {
       if (i + 1 >= len)
         return false;
       uint8_t c1 = s[i + 1];
