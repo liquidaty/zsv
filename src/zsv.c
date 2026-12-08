@@ -97,6 +97,7 @@ inline static enum zsv_status scanner_pre_parse(struct zsv_scanner *scanner, siz
     if (scanner->mode == ZSV_MODE_FIXED) {
       if (VERY_UNLIKELY(row_fx(scanner, scanner->buff.buff, 0, scanner->buff.size)))
         return zsv_status_cancelled;
+      scanner->data_row_count--; // no row count here, as below: the row's rest counts at its row end
     } else {
       // no row count here: the cut row counts once, at its row end (zsv_throwaway_row() via row_dl())
       zsv_cut_cell(scanner);
@@ -409,28 +410,21 @@ size_t zsv_get_cell_len(zsv_parser parser, size_t ix) {
   return 0;
 }
 
-#ifdef ZSV_EXTRAS
-// zsv_row_overwrite_status() while overwrites are applied: moves the overwrite cursor to this row's first cell;
-// zsv_get_cell() then still sees every overwrite in the row
-ZSV_NOINLINE static enum zsv_row_overwrite zsv_row_overwrite_seek(zsv_parser parser) {
-  size_t row_ix = parser->data_row_count;
-  zsv_have_overwrite(parser, row_ix, 0);
-  if (!parser->overwrite.odata.have)
-    return zsv_row_overwrite_none_left;
-  return parser->overwrite.odata.row_ix == row_ix ? zsv_row_overwrite_this_row : zsv_row_overwrite_none;
-}
-#endif
-
 ZSV_EXPORT
 enum zsv_row_overwrite zsv_row_overwrite_status(zsv_parser parser) {
 #ifdef ZSV_EXTRAS
+  struct zsv_overwrite *ow = &parser->overwrite;
+  size_t row_ix = parser->data_row_count;
   // most rows: the next overwrite is in a later row, so this row's cells are all from the input
-  if (VERY_LIKELY(parser->overwrite.odata.have && parser->overwrite.odata.row_ix > parser->data_row_count))
+  if (VERY_LIKELY(ow->next_row > row_ix))
+    return ow->next_row == ZSV_OVERWRITE_NO_ROW ? zsv_row_overwrite_none_left : zsv_row_overwrite_none;
+  if (parser->get_cell != zsv_get_cell_with_overwrite) // overwrites are not applied in this phase (header rows)
     return zsv_row_overwrite_none;
-  if (parser->get_cell == zsv_get_cell_with_overwrite)
-    return zsv_row_overwrite_seek(parser);
-  // overwrites are not applied in this phase (header rows), or none are left
-  return parser->overwrite.odata.have ? zsv_row_overwrite_none : zsv_row_overwrite_none_left;
+  if (ow->row_buf.row_ix != row_ix)
+    zsv_overwrite_load(parser, row_ix);
+  if (ow->row_buf.mask || ow->row_buf.count)
+    return zsv_row_overwrite_this_row;
+  return ow->next_row == ZSV_OVERWRITE_NO_ROW ? zsv_row_overwrite_none_left : zsv_row_overwrite_none;
 #else
   (void)parser;
   return zsv_row_overwrite_none_left;
@@ -543,8 +537,8 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
     if (scanner->mode == ZSV_MODE_FIXED) {
       if (scanner->partial_row_length && memchr("\n\r", scanner->buff.buff[scanner->partial_row_length - 1], 2))
         scanner->partial_row_length--;
-      if (scanner->partial_row_length)
-        return row_fx(scanner, scanner->buff.buff, 0, scanner->partial_row_length);
+      if (scanner->partial_row_length && row_fx(scanner, scanner->buff.buff, 0, scanner->partial_row_length))
+        return zsv_cancelled_status(scanner);
       return zsv_status_ok;
     }
 
@@ -701,6 +695,8 @@ enum zsv_status zsv_delete(zsv_parser parser) {
       parser->overwrite.close(parser->overwrite.ctx);
       parser->overwrite.ctx = NULL;
     }
+    free(parser->overwrite.row_buf.entries);
+    free(parser->overwrite.row_buf.values);
 #endif
 
     if (parser->errclose)

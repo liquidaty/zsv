@@ -14,33 +14,9 @@
 #   bin_dir holds the standalone zsv_<command> binaries; runner: command that runs them, e.g. node for an emcc build
 set -u
 
-BIN="$1"
-TMP="$2/cell-regressions"
-EXE="${3:-}"
-RUN="${4:-}"
-rm -rf "$TMP" && mkdir -p "$TMP" || exit 1
-
-rc=0
-n=0
-
-# check <label> <want_stdout> <command> <args...>: the command must exit 0 and print want_stdout (any output if
-# want_stdout is -)
-check() {
-  label=$1 want_out=$2 cmd=$3
-  shift 3
-  n=$((n + 1))
-  # $RUN is unquoted so that an empty runner adds no argument
-  # shellcheck disable=SC2086
-  $RUN "$BIN/zsv_$cmd$EXE" "$@" > "$TMP/out" 2> "$TMP/err"
-  code=$?
-  printf '%s' "$want_out" > "$TMP/want-out"
-  if [ "$code" != 0 ] || { [ "$want_out" != - ] && ! cmp -s "$TMP/out" "$TMP/want-out"; }; then
-    echo "  FAIL [$label]: exit $code"
-    echo "    stdout: $(head -c 300 "$TMP/out")"
-    echo "    stderr: $(head -c 300 "$TMP/err")"
-    rc=1
-  fi
-}
+REGRESS_NAME=cell-regressions
+# shellcheck source-path=SCRIPTDIR source=lib-regress.sh
+. "$(dirname "$0")/lib-regress.sh"
 
 # repeat <n> <char>: the char n times
 repeat() {

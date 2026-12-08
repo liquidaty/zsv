@@ -94,11 +94,30 @@ struct zsv_scan_fixed_regs {
 #include <inttypes.h>
 #include <sqlite3.h>
 
+struct zsv_overwrite_entry; // see zsv_overwrite.c
+
 struct zsv_overwrite {
-  struct zsv_overwrite_data odata;
+  struct zsv_overwrite_data odata; // the source's first entry not yet loaded
   void *ctx;
   enum zsv_status (*next)(void *ctx, struct zsv_overwrite_data *odata);
   enum zsv_status (*close)(void *ctx);
+  // cache: the lowest row that may still have an overwrite: row_buf.row_ix while that row has entries, else
+  // odata.row_ix, or ZSV_OVERWRITE_NO_ROW when none are left. Set only by zsv_scanner_init() and zsv_overwrite_load()
+  size_t next_row;
+  // the loaded row's overwrites (the source's first entry for each column), so that cells can be read in any order
+  struct {
+    size_t row_ix;                       // ZSV_OVERWRITE_NO_ROW before the first load
+    uint64_t mask;                       // bit c set: slot[c] holds column c's overwrite
+    struct zsv_cell slot[64];            // columns 0-63, by column: the cell to return
+    struct zsv_overwrite_entry *entries; // columns 64 and up, sorted by col_ix
+    size_t count;                        // of entries
+    size_t allocated;                    // of entries
+    // every loaded value, back to back; NULL until the first load. Growth moves it and rebases the slots
+    unsigned char *values;
+    size_t values_len;
+    size_t values_allocated;
+  } row_buf;
+  unsigned char out_of_memory : 1; // set with abort; see zsv_cancelled_status()
 };
 #endif
 
@@ -212,6 +231,10 @@ struct zsv_scanner {
   struct zsv_overwrite overwrite;
 #endif
 };
+
+#ifdef ZSV_EXTRAS
+#include "zsv_overwrite.c"
+#endif
 
 void collate_header_destroy(struct collate_header **chp) {
   if (*chp) {
@@ -512,10 +535,14 @@ ZSV_NOINLINE ZSV_COLD static void zsv_row_overflow(struct zsv_scanner *scanner) 
 }
 
 /*
- * The status to report for an aborted parse: zsv_status_overflow if
- * zsv_overflow_fail() caused the abort, otherwise zsv_status_cancelled
+ * The status to report for an aborted parse: zsv_status_memory if buffering a row's overwrites ran out of memory,
+ * zsv_status_overflow if zsv_overflow_fail() caused the abort, otherwise zsv_status_cancelled
  */
 static enum zsv_status zsv_cancelled_status(const struct zsv_scanner *scanner) {
+#ifdef ZSV_EXTRAS
+  if (scanner->overwrite.out_of_memory)
+    return zsv_status_memory;
+#endif
   return scanner->overflow_failed ? zsv_status_overflow : zsv_status_cancelled;
 }
 
@@ -776,8 +803,12 @@ static void ignore_header_rows(void *ctx) {
   struct zsv_scanner *scanner = ctx;
   if (scanner->opts.rows_to_ignore)
     scanner->opts.rows_to_ignore--;
-  if (!scanner->opts.rows_to_ignore)
+  if (!scanner->opts.rows_to_ignore) {
     set_callbacks(scanner, 1);
+    // the data phase starts with the next row (the header), which the end of this row's count makes row 0
+    if (scanner->opts.row_handler == scanner->opts_orig.row_handler)
+      scanner->data_row_count = (size_t)-1;
+  }
 }
 
 static void collate_header_row(void *ctx) {
@@ -841,7 +872,7 @@ static void set_callbacks(struct zsv_scanner *scanner, char enter_data) {
     scanner->opts.ctx = scanner;
   } else {
 #ifdef ZSV_EXTRAS
-    if (scanner->overwrite.odata.have)
+    if (scanner->overwrite.next_row != ZSV_OVERWRITE_NO_ROW)
       scanner->get_cell = zsv_get_cell_with_overwrite;
     else
 #endif
@@ -869,27 +900,24 @@ static void zsv_throwaway_row(void *ctx) {
 }
 
 #ifdef ZSV_EXTRAS
-
-static int zsv_have_overwrite(zsv_parser parser, size_t row_ix, size_t col_ix) {
-  struct zsv_overwrite *overwrite = &parser->overwrite;
-  while (overwrite->odata.have && overwrite->odata.row_ix < row_ix)
-    overwrite->next(overwrite->ctx, &overwrite->odata);
-  while (overwrite->odata.have && overwrite->odata.row_ix == row_ix && overwrite->odata.col_ix < col_ix)
-    overwrite->next(overwrite->ctx, &overwrite->odata);
-  if (!overwrite->odata.have)
-    parser->get_cell = zsv_get_cell_1;
-  return overwrite->odata.have && overwrite->odata.row_ix == row_ix && overwrite->odata.col_ix == col_ix;
-}
-
 static struct zsv_cell zsv_get_cell_with_overwrite(zsv_parser parser, size_t col_ix) {
   if (VERY_LIKELY(col_ix < parser->row.used)) {
     size_t row_ix = parser->data_row_count;
-    if (!zsv_have_overwrite(parser, row_ix, col_ix))
+    struct zsv_overwrite *ow = &parser->overwrite;
+    if (VERY_LIKELY(ow->next_row > row_ix))
       return parser->row.cells[col_ix];
-
-    struct zsv_cell c = parser->overwrite.odata.val;
-    c.overwritten = 1;
-    c.quoted |= ZSV_PARSER_QUOTE_NEEDED; // a value from the overwrite source: writers check whether to quote it
+    if (UNLIKELY(ow->row_buf.row_ix != row_ix))
+      return zsv_get_cell_overwrite_load(parser, col_ix);
+    const struct zsv_overwrite_entry *e;
+    if (VERY_LIKELY(col_ix < 64)) {
+      if (!((ow->row_buf.mask >> col_ix) & 1))
+        return parser->row.cells[col_ix];
+      return ow->row_buf.slot[col_ix];
+    } else if (!(e = zsv_overwrite_find(ow, col_ix)))
+      return parser->row.cells[col_ix];
+    // a value from the overwrite source: e->quoted has ZSV_PARSER_QUOTE_NEEDED so that writers check whether to quote
+    // it
+    struct zsv_cell c = {ow->row_buf.values + e->offset, e->len, e->quoted, 1};
     return c;
   }
   struct zsv_cell c = {0, 0, 0, 0};
@@ -984,6 +1012,7 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
 #ifdef ZSV_EXTRAS
     // initialize overwrites before set_callbacks(), which installs the data phase's get_cell when no header
     // phase applies (keep_empty_header_rows, fixed mode)
+    scanner->overwrite.next_row = scanner->overwrite.row_buf.row_ix = ZSV_OVERWRITE_NO_ROW;
     if (scanner->opts.overwrite.open && !scanner->opts.overwrite.cancel) {
       if (scanner->opts.overwrite.open(scanner->opts.overwrite.ctx) != zsv_status_ok)
         return 1;
@@ -993,6 +1022,8 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
       scanner->overwrite.ctx = scanner->opts.overwrite.ctx;
       // load the first overwrite
       scanner->overwrite.next(scanner->overwrite.ctx, &scanner->overwrite.odata);
+      if (scanner->overwrite.odata.have)
+        scanner->overwrite.next_row = scanner->overwrite.odata.row_ix;
     }
 #endif
     set_callbacks(scanner, 1);
