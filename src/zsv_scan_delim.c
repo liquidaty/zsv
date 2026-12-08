@@ -145,6 +145,7 @@ static enum zsv_status ZSV_SCAN_DELIM(struct zsv_scanner *scanner, unsigned char
     } else if (UNLIKELY(c == '\r')) {
 #ifndef ZSV_NO_ONLY_CRLF
       if (VERY_UNLIKELY(scanner->opts.only_crlf_rowend)) {
+        zsv_only_crlf_unquoted_cell(scanner);
         if (scanner->quoted & ZSV_PARSER_QUOTE_PENDING_LF)
           // if we already had a lone \r in this cell,
           // flip the flag to ZSV_PARSER_QUOTE_NEEDED
@@ -188,6 +189,7 @@ static enum zsv_status ZSV_SCAN_DELIM(struct zsv_scanner *scanner, unsigned char
 #ifndef ZSV_NO_ONLY_CRLF
         if (VERY_UNLIKELY(scanner->opts.only_crlf_rowend)) {
           if (!is_crlf) {
+            zsv_only_crlf_unquoted_cell(scanner);
             scanner->quoted |= ZSV_PARSER_QUOTE_NEEDED;
             continue; // only-crlf mode: ignore lone \n
           } else
@@ -235,7 +237,8 @@ static enum zsv_status ZSV_SCAN_DELIM(struct zsv_scanner *scanner, unsigned char
         // we are inside an open quote, which is needed to escape this char
         scanner->quoted |= ZSV_PARSER_QUOTE_NEEDED;
     } else if (LIKELY(c == quote)) {
-      if (i == scanner->cell_start && !scanner->buffer_exceeded) {
+      // after a cut, offset 0 continues the cut cell unless the cut fell at a cell start
+      if (i == scanner->cell_start && (i || !scanner->buffer_exceeded || scanner->cut_at_cell_start)) {
         scanner->quoted = ZSV_PARSER_QUOTE_UNCLOSED;
         scanner->quote_close_position = 0;
         c = 0;

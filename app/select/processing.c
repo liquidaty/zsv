@@ -106,18 +106,97 @@ static inline char zsv_select_row_search_hit(struct zsv_select_data *data) {
   return 0;
 }
 
+// zsv_select_raw_cell_buff()'s growth path
+ZSV_NOINLINE ZSV_COLD static unsigned char *zsv_select_raw_cell_grow(struct zsv_select_data *data, size_t n) {
+  unsigned char *b = realloc(data->raw_cell, n);
+  if (!b) {
+    if (!data->out_of_memory)
+      zsv_printerr(1, "Out of memory!");
+    data->out_of_memory = data->cancelled = 1;
+    return NULL;
+  }
+  data->raw_cell = b;
+  data->raw_cell_size = n;
+  return b;
+}
+
+/*
+ * zsv_select_raw_cell_buff(): data->raw_cell, grown to hold at least n bytes, or NULL (out of memory: select stops
+ * with an error)
+ */
+static inline unsigned char *zsv_select_raw_cell_buff(struct zsv_select_data *data, size_t n) {
+  return LIKELY(n <= data->raw_cell_size) ? data->raw_cell : zsv_select_raw_cell_grow(data, n);
+}
+
+/*
+ * zsv_select_raw_quoted_value(): trim a raw quoted cell from the fast engine (under the fast engine, trimming is
+ * select's only cleaning). Returns 0 if the cell is not raw. Otherwise:
+ * - a cell that is one quoted value keeps its raw form, which the writer writes as is; returns 1
+ * - a cell with text after its closing quote, or no closing quote (unclosed at the end of input), is unquoted as compat
+ *   unquotes it; returns 0, for the caller to clean it as a compat cell
+ * Changed bytes go to data->raw_cell, so the parser's buffer is unchanged and a repeated output column reads the
+ * same cell again. Out of memory: returns 1 with the cell as is (select stops with an error)
+ */
+static char zsv_select_raw_quoted_value(struct zsv_select_data *data, struct zsv_cell *c) {
+  if (!zsv_cell_is_raw_quoted(c))
+    return 0;
+  size_t len = c->len;
+  if (c->str[len - 1] != '"') {
+    unsigned char *b = zsv_select_raw_cell_buff(data, len);
+    if (!b)
+      return 1;
+    memcpy(b, c->str, len);
+    c->str = b;
+    zsv_cell_unquote_raw(c);
+    return 0;
+  }
+  const unsigned char *inner = c->str + 1;
+  size_t n = len - 2;
+  // zsv_strtrim() trims only ASCII white (<= ' ') and non-ASCII white; any other byte at both ends needs no trim
+  if (n == 0 || ((inner[0] - 0x21u) < 0x5Fu && (inner[n - 1] - 0x21u) < 0x5Fu))
+    return 1;
+  // as compat's cleaning does (zsv_select_output_cell()), NUL bytes at the ends go before white
+  while (n && *inner == '\0')
+    inner++, n--;
+  while (n && inner[n - 1] == '\0')
+    n--;
+  inner = zsv_strtrim(inner, &n);
+  if (n != len - 2) {
+    unsigned char *b = zsv_select_raw_cell_buff(data, n + 2);
+    if (!b)
+      return 1;
+    b[0] = '"';
+    memcpy(b + 1, inner, n);
+    b[n + 1] = '"';
+    c->str = b;
+    c->len = n + 2;
+  }
+  return 1;
+}
+
 // zsv_select_output_cell(): the i-th output cell after cleaning and --merge fallback.
-// The returned bytes live in the parser's row buffer and stay valid only until the
-// next cell is cleaned, so callers that retain them must copy before advancing
-static inline struct zsv_cell zsv_select_output_cell(struct zsv_select_data *data, unsigned int i) {
+// The returned bytes live in the parser's row buffer or in data->raw_cell and stay valid
+// only until the next cell is cleaned, so callers that retain them must copy before advancing.
+// fast_engine: data->fast_engine, a constant where the caller is instantiated for each engine
+__attribute__((always_inline)) static inline struct zsv_cell zsv_select_output_cell(struct zsv_select_data *data,
+                                                                                    unsigned int i,
+                                                                                    const char fast_engine) {
   struct zsv_cell cell = zsv_get_cell(data->parser, data->out2in[i].ix);
   if (UNLIKELY(data->any_clean != 0)) {
-    // leading/trailing white may have been converted to NULL for regex search
-    while (cell.len && *cell.str == '\0')
-      cell.str++, cell.len--;
-    while (cell.len && cell.str[cell.len - 1] == '\0')
-      cell.len--;
-    cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
+    // fast engine: trimming is the only cleaning (select falls back to compat for the others), and a cell whose
+    // first and last bytes are ASCII non-white (0x21..0x7F) and that is not raw quoted needs none
+    if (fast_engine && cell.len &&
+        (*cell.str == '"' ? zsv_select_raw_quoted_value(data, &cell)
+                          : ((cell.str[0] - 0x21u) < 0x5Fu && (cell.str[cell.len - 1] - 0x21u) < 0x5Fu)))
+      ; // trimmed, in its raw form, or needs no trim
+    else {
+      // leading/trailing white may have been converted to NULL for regex search
+      while (cell.len && *cell.str == '\0')
+        cell.str++, cell.len--;
+      while (cell.len && cell.str[cell.len - 1] == '\0')
+        cell.len--;
+      cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
+    }
   }
   if (VERY_UNLIKELY(data->distinct == ZSV_SELECT_DISTINCT_MERGE) && UNLIKELY(cell.len == 0)) {
     for (struct zsv_select_uint_list *ix = data->out2in[i].merge.indexes; ix; ix = ix->next) {

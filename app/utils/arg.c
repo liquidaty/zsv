@@ -364,6 +364,18 @@ void zsv_opts_set_cmd_engine(struct zsv_opts *opts, const char *cmd) {
   opts->scan_engine = ZSV_SCAN_ENGINE_COMPAT;
 }
 
+// mirrors the library's resolution (src/zsv_internal.c, zsv_scanner_init()), except that a build with no fast parser
+// (no ZSV_FAST_PARSER_AVAILABLE) parses with compat: callers then test cells for the raw form, which compat never
+// stores (zsv_cell_is_raw_quoted() needs quoted 0; compat flags every quoted cell)
+ZSV_EXPORT
+char zsv_opts_engine_is_fast(const struct zsv_opts *opts) {
+#ifdef ZSV_DEFAULT_PARSER_FAST
+  return opts->scan_engine != ZSV_SCAN_ENGINE_COMPAT;
+#else
+  return opts->scan_engine == ZSV_SCAN_ENGINE_FAST;
+#endif
+}
+
 const char *zsv_next_arg(int arg_i, int argc, const char *argv[], int *err) {
   if (!(arg_i < argc && strlen(argv[arg_i]) > 0)) {
     fprintf(stderr, "%s option value invalid: should be non-empty string\n", argv[arg_i - 1]);

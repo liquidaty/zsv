@@ -127,13 +127,13 @@ static int show_all_overwrites(struct zsv_overwrite *data, zsv_csv_writer writer
       zsv_writer_cell_zu(writer, 1, odata.row_ix);
       zsv_writer_cell_zu(writer, 0, odata.col_ix);
     }
-    zsv_writer_cell(writer, 0, odata.val.str, odata.val.len, 0);
+    zsv_writer_cell(writer, 0, odata.val.str, odata.val.len, 1);
     if (odata.timestamp)
       zsv_writer_cell_zu(writer, 0, odata.timestamp);
     else
       zsv_writer_cell(writer, 0, (unsigned char *)"", 0, 0);
     if (odata.author.len > 0 && odata.author.str)
-      zsv_writer_cell(writer, 0, odata.author.str, odata.author.len, 0);
+      zsv_writer_cell(writer, 0, odata.author.str, odata.author.len, 1);
     else
       zsv_writer_cell(writer, 0, (unsigned char *)"", 0, 0);
   }

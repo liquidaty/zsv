@@ -110,7 +110,7 @@ endif
 ifneq ($(ZSV_NO_PARALLEL),1)
   TESTS+=test-parallel
 endif
-TESTS+=test-check test-overflow-error
+TESTS+=test-check test-overflow-error test-cell-regressions
 ifneq ($(ZSV_EXTRAS),)
   TESTS+=test-limit-rows-pull
 endif
@@ -157,6 +157,7 @@ endif
 ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-vuln-cve-underflow
   TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
+  TESTS+=test-cut-row-cells-api # host-compiled check of cut-row cells via the library API
   TESTS+=test-rng # host-compiled reference-vector check of zsv/utils/rng
   TESTS+=test-strcasestr # host-compiled unit test of the caseless UTF-8 search in zsv/utils/string
   TESTS+=test-eof-quote-chunk # host-compiled check of parse_bytes chunk boundaries inside a quoted cell
@@ -353,6 +354,21 @@ test-overflow-error: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
 	@sh overflow-error.sh "$<" "${TMP_DIR}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
 
+CELL_REGRESSIONS_CMDS=echo select count flatten stack 2tsv check
+ifneq ($(ZSV_EXTRAS),)
+CELL_REGRESSIONS_CMDS+=overwrite
+endif
+# a parallel select on the script's 4 MB file, under leaks(1) with LEAKS=1: each chunk frees its own scratch buffer
+ifneq ($(ZSV_NO_PARALLEL),1)
+CELL_REGRESSIONS_PARALLEL=${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} --parser fast -j 4 ${TMP_DIR}/cell-regressions/par.csv > /dev/null
+else
+CELL_REGRESSIONS_PARALLEL=true
+endif
+test-cell-regressions: $(foreach c,${CELL_REGRESSIONS_CMDS},${BUILD_DIR}/bin/zsv_$c${EXE})
+	@${TEST_INIT}
+	@sh cell-regressions.sh "${BUILD_DIR}/bin" "${TMP_DIR}" "${EXE}" ${RC_PREFIX} && ${CELL_REGRESSIONS_PARALLEL} && \
+	${TEST_PASS} || ${TEST_FAIL}
+
 test-env-limits: ${BUILD_DIR}/bin/zsv_echo${EXE} ${BUILD_DIR}/bin/zsv_prop${EXE}
 	@${TEST_INIT}
 	@sh env-limits.sh $^ "${TMP_DIR}" && ${TEST_PASS} || ${TEST_FAIL}
@@ -364,6 +380,14 @@ test-overflow-error-api: ${TMP_DIR}/test_overflow_error${HOST_EXE}
 ${TMP_DIR}/test_overflow_error${HOST_EXE}: test_overflow_error.c ${BUILD_DIR}/lib/libzsv.a
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_overflow_error.c -L${BUILD_DIR}/lib -lzsv -o $@
+
+test-cut-row-cells-api: ${TMP_DIR}/test_cut_row_cells${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+${TMP_DIR}/test_cut_row_cells${HOST_EXE}: test_cut_row_cells.c ${BUILD_DIR}/lib/libzsv.a
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} -I../../include test_cut_row_cells.c -L${BUILD_DIR}/lib -lzsv -o $@
 
 # Security regression test for integer underflow vulnerability
 test-vuln-cve-underflow: ${TMP_DIR}/test_vuln_cve_underflow${HOST_EXE}
@@ -1646,7 +1670,7 @@ test-sql-minmax-buffer: ${BUILD_DIR}/bin/zsv_sql${EXE}
 test-sql-cut-row: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@awk 'BEGIN{print "a,b"; printf "1,"; while (n++ < 9000) printf "x"; print ""; print "2,y"; print "3,z"}' > ${TMP_DIR}/$@.csv
-	@printf 'a,length(b),b\n1,,\n2,1,y\n3,1,z\n' > ${TMP_DIR}/$@.expected
+	@awk 'BEGIN{print "a,length(b),b"; printf "1,4094,"; while (n++ < 4094) printf "x"; print ""; print "2,1,y"; print "3,1,z"}' > ${TMP_DIR}/$@.expected
 	@(${PREFIX} $< -r 1024 -B 4096 ${TMP_DIR}/$@.csv 'select a,length(b),b from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 

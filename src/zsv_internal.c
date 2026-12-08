@@ -133,6 +133,9 @@ struct zsv_scanner {
   unsigned char handoff : 1;
   // set when opts.overflow_error aborted the parse; see zsv_cancelled_status()
   unsigned char overflow_failed : 1;
+  // set at each cut (zsv_cut_cell()): the cut fell at a cell start, so offset 0 of the rest starts a cell.
+  // Read only while buffer_exceeded
+  unsigned char cut_at_cell_start : 1;
 
   /* Column filter for the fast engine. When non-NULL, only columns
    * with needed_cols[col_ix] != 0 get full processing (quote normalization,
@@ -142,6 +145,8 @@ struct zsv_scanner {
   unsigned int needed_cols_count; // length of needed_cols array
 
   size_t quote_close_position;
+// quote_close_position of an unquoted cell that only-crlf mode flags for quoting (see zsv_only_crlf_unquoted_cell())
+#define ZSV_QCP_UNQUOTED SIZE_MAX
   struct zsv_opts opts;
 
   size_t row_start;
@@ -310,7 +315,10 @@ static int zsv_count_malformed(void *ctx, const unsigned char *s, size_t n, size
  * unsigned on some targets (e.g. gcc/ARM Linux): compare via signed char.
  * The handler is not fired for overflow cells (scanner->row.used is the index
  * this cell is about to occupy), though replacement still applies to them. */
-static inline size_t zsv_cell_encode_utf8(struct zsv_scanner *scanner, unsigned char *s, size_t n) {
+// always_inline: callers outside the hot path (zsv_cut_cell(), the pull parser) otherwise have gcc stop inlining it,
+// which costs ~4% cycles in the fast engine. do not remove without benchmarking!
+__attribute__((always_inline)) static inline size_t zsv_cell_encode_utf8(struct zsv_scanner *scanner, unsigned char *s,
+                                                                         size_t n) {
   signed char replace = (signed char)scanner->opts.malformed_utf8_replace;
   char count_it = scanner->opts.malformed_utf8_handler != NULL && scanner->row.used < scanner->row.allocated;
   size_t bad = 0;
@@ -321,6 +329,34 @@ static inline size_t zsv_cell_encode_utf8(struct zsv_scanner *scanner, unsigned 
   if (bad && count_it)
     scanner->opts.malformed_utf8_handler(scanner->opts.malformed_utf8_handler_ctx, scanner->row.used, bad);
   return n;
+}
+
+/*
+ * Only-crlf mode flags an unquoted cell holding a lone \r or \n for quoting. Such a cell, which did not start with a
+ * quote, gets quote_close_position ZSV_QCP_UNQUOTED: cell_dl() then strips nothing from it, including a one-byte cell,
+ * which a quote_close_position of 0 would send down the quoted easy path (0 + 1 == n)
+ */
+static inline void zsv_only_crlf_unquoted_cell(struct zsv_scanner *scanner) {
+  if (!(scanner->quoted & (ZSV_PARSER_QUOTE_UNCLOSED | ZSV_PARSER_QUOTE_CLOSED)))
+    scanner->quote_close_position = ZSV_QCP_UNQUOTED;
+}
+
+/*
+ * Hand a cell, with the quote flags in scanner->quoted, to the cell handler and store it in the row, or count it as a
+ * column overflow. The flags are read after the handler call: taking them as an argument costs cell_dl() about 0.2%
+ * more instructions
+ */
+__attribute__((always_inline)) static inline void zsv_cell_store(struct zsv_scanner *scanner, unsigned char *s,
+                                                                 size_t n) {
+  if (UNLIKELY(scanner->opts.cell_handler != NULL))
+    scanner->opts.cell_handler(scanner->opts.ctx, s, n);
+  if (VERY_LIKELY(scanner->row.used < scanner->row.allocated)) {
+    struct zsv_row *row = &scanner->row;
+    struct zsv_cell c = {s, n, scanner->opts.no_quotes ? 1 : scanner->quoted, 0};
+    row->cells[row->used++] = c;
+  } else
+    scanner->row.overflow++;
+  scanner->have_cell = 1;
 }
 
 // always_inline has a noticeable impact. do not remove without benchmarking!
@@ -350,7 +386,8 @@ __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *sc
           n--;
         }
       } else {
-        if (scanner->quote_close_position) {
+        // neither 0 nor ZSV_QCP_UNQUOTED: the cell started with a quote
+        if (scanner->quote_close_position + 1 > 1) {
           // the first char was a quote, and we have content after the closing quote
           // the solution below is a generalized on that will work
           // for the easy and usual case, but by handling separately
@@ -379,17 +416,52 @@ __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *sc
     if (scanner->opts.malformed_utf8_replace || scanner->opts.malformed_utf8_handler)
       n = zsv_cell_encode_utf8(scanner, s, n);
   }
-  if (UNLIKELY(scanner->opts.cell_handler != NULL))
-    scanner->opts.cell_handler(scanner->opts.ctx, s, n);
-  if (VERY_LIKELY(scanner->row.used < scanner->row.allocated)) {
-    struct zsv_row *row = &scanner->row;
-    struct zsv_cell c = {s, n, scanner->opts.no_quotes ? 1 : scanner->quoted, 0};
-    row->cells[row->used++] = c;
-  } else
-    scanner->row.overflow++;
-  scanner->have_cell = 1;
-
+  zsv_cell_store(scanner, s, n);
   zsv_clear_cell(scanner);
+}
+
+/*
+ * The length of s without a trailing incomplete UTF-8 sequence
+ */
+static size_t zsv_utf8_whole_len(const unsigned char *s, size_t n) {
+  size_t lead = n;
+  while (lead && n - lead < 3 && ZSV_UTF8_SUBSEQUENT_CHAR_OK(s[lead - 1]))
+    lead--;
+  if (!lead--) // no lead byte: leave the bytes as they are
+    return n;
+  size_t charlen = ZSV_UTF8_CHARLEN_NOERR(s[lead]);
+  return n - lead < charlen ? lead : n;
+}
+
+/*
+ * At a cut (a row longer than the buffer, see overflow_row_handler in common.h), store the cell in progress,
+ * truncated to the bytes in the buffer, as the row's last cell. At the first cut the cell is unquoted (as
+ * zsv_cell_unquote_raw() does: "" after the closing quote is kept) and a character split by the cut is dropped;
+ * at later cuts the piece is stored raw, as cell_dl() stores the rest's cells. The quote state is left for the
+ * scan of the rest. The cell may be unquoted in place: the row is delivered, or returned by zsv_next_row(), before
+ * the next read
+ */
+ZSV_NOINLINE ZSV_COLD static void zsv_cut_cell(struct zsv_scanner *scanner) {
+  size_t end = scanner->buff.size;
+  // by the last byte, not cell_start, which the fast engine's skip loop keeps at the row start
+  scanner->cut_at_cell_start =
+    scanner->buff.buff[end - 1] == scanner->opts.delimiter && !(scanner->quoted & ZSV_PARSER_QUOTE_UNCLOSED);
+  // skip_cells: the fast engine's skip loop keeps cell_start at the row start and stores no cells
+  if (scanner->cut_at_cell_start || scanner->skip_cells)
+    return;
+  struct zsv_cell c = {scanner->buff.buff + scanner->cell_start, end - scanner->cell_start, 0, 0};
+  if (!scanner->buffer_exceeded) {
+    if (scanner->opts.no_quotes <= 0 && *c.str == '"')
+      zsv_cell_unquote_raw(&c);
+    c.len = zsv_utf8_whole_len(c.str, c.len);
+    if (scanner->opts.malformed_utf8_replace || scanner->opts.malformed_utf8_handler)
+      c.len = zsv_cell_encode_utf8(scanner, c.str, c.len);
+  }
+  // the stored flags: writers check whether to quote. The scan of the rest needs the quote state back
+  unsigned char quoted = scanner->quoted;
+  scanner->quoted = c.quoted | ZSV_PARSER_QUOTE_NEEDED;
+  zsv_cell_store(scanner, c.str, c.len);
+  scanner->quoted = quoted;
 }
 
 static void ignore_header_rows(void *ctx);
@@ -746,9 +818,7 @@ static void collate_header_row(void *ctx) {
       }
     }
 
-    apply_callbacks(scanner);
-    if (scanner->mode != ZSV_MODE_DELIM_PULL)
-      collate_header_destroy(&scanner->collate_header);
+    apply_callbacks(scanner); // the merged header's cells stay valid until zsv_delete() frees collate_header
   }
 }
 
@@ -819,6 +889,7 @@ static struct zsv_cell zsv_get_cell_with_overwrite(zsv_parser parser, size_t col
 
     struct zsv_cell c = parser->overwrite.odata.val;
     c.overwritten = 1;
+    c.quoted |= ZSV_PARSER_QUOTE_NEEDED; // a value from the overwrite source: writers check whether to quote it
     return c;
   }
   struct zsv_cell c = {0, 0, 0, 0};
@@ -907,26 +978,25 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
     if (!scanner->opts.max_columns)
       scanner->opts.max_columns = 1024;
     scanner->get_cell = zsv_get_cell_1; // header phases: overflow_row_handler can read a cut row's cells
-    set_callbacks(scanner, 1);
-    if ((scanner->row.allocated = scanner->opts.max_columns) &&
-        (scanner->row.cells = calloc(scanner->row.allocated, sizeof(*scanner->row.cells)))) {
+    if (!(scanner->row.allocated = scanner->opts.max_columns) ||
+        !(scanner->row.cells = calloc(scanner->row.allocated, sizeof(*scanner->row.cells))))
+      return 1;
 #ifdef ZSV_EXTRAS
-      // initialize overwrites
-      if (scanner->opts.overwrite.open && !scanner->opts.overwrite.cancel) {
-        if (scanner->opts.overwrite.open(scanner->opts.overwrite.ctx) == zsv_status_ok) {
-          scanner->overwrite.odata.have = 1;
-          scanner->overwrite.next = scanner->opts.overwrite.next;
-          scanner->overwrite.close = scanner->opts.overwrite.close;
-          scanner->overwrite.ctx = scanner->opts.overwrite.ctx;
-          // load the first overwrite
-          scanner->overwrite.next(scanner->overwrite.ctx, &scanner->overwrite.odata);
-          return 0;
-        }
+    // initialize overwrites before set_callbacks(), which installs the data phase's get_cell when no header
+    // phase applies (keep_empty_header_rows, fixed mode)
+    if (scanner->opts.overwrite.open && !scanner->opts.overwrite.cancel) {
+      if (scanner->opts.overwrite.open(scanner->opts.overwrite.ctx) != zsv_status_ok)
         return 1;
-      }
-#endif
-      return 0;
+      scanner->overwrite.odata.have = 1;
+      scanner->overwrite.next = scanner->opts.overwrite.next;
+      scanner->overwrite.close = scanner->opts.overwrite.close;
+      scanner->overwrite.ctx = scanner->opts.overwrite.ctx;
+      // load the first overwrite
+      scanner->overwrite.next(scanner->overwrite.ctx, &scanner->overwrite.odata);
     }
+#endif
+    set_callbacks(scanner, 1);
+    return 0;
   }
   return 1;
 }

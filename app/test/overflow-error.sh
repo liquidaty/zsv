@@ -21,6 +21,8 @@ H10='h1,h2,h3,h4,h5,h6,h7,h8,h9,h10'
 # 40 cells in more than 64 bytes, so the fast engine stores them in its SIMD block loop
 W40=11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50
 LONG=$(awk 'BEGIN { while (n++ < 5000) printf "x" }')
+# a cut row's truncated head: with -B 4096 the row fills the buffer
+CUT=$(awk 'BEGIN { while (n++ < 4096) printf "x" }')
 WARN9='Warning: number of columns (9) exceeds row max (8)'
 
 printf 'a,b,c\n1,2,3\n%s\n4,5,6\n' "$W9" > "$TMP/mid.csv"
@@ -120,6 +122,7 @@ for p in compat fast; do
 " "" --parser "$p" -c 8 --trim-columns --overflow-error "$TMP/mid.csv"
   check "$p long row off" 0 "a,b
 1,2
+$CUT
 3,4
 " "Warning: row 2 truncated
 " "" --parser $p -r 1024 -B 4096 "$TMP/long-row.csv"

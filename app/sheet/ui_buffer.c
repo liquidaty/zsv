@@ -299,6 +299,7 @@ struct zsvsheet_ui_buffer *zsvsheet_ui_buffer_new(zsvsheet_screen_buffer_t buffe
         return NULL;
       }
       uib->zsv_opts = uibopts->zsv_opts;
+      uib->zsv_opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT; // its parsers read cell values (e.g. edit.c)
       uib->write_in_progress = uibopts->write_after_open;
       uib->transient = uibopts->transient;
     }

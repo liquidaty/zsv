@@ -309,6 +309,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       enum zsv_status status;
       while (!data.err && !input->headers_done && (status = zsv_parse_more(input->parser)) == zsv_status_ok)
         ;
+      if (!data.err && !input->headers_done) // end of input: complete a header row with no row end
+        zsv_finish(input->parser);
     }
   }
 

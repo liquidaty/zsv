@@ -99,6 +99,11 @@ struct zsv_select_data {
 
   struct fixed fixed;
 
+  // fast engine: a raw quoted cell that trimming or unquoting changes is built here, leaving the parser's buffer as is
+  // for a repeated output column; one per thread (a parallel chunk starts with none)
+  unsigned char *raw_cell;
+  size_t raw_cell_size;
+
 #ifndef ZSV_NO_PARALLEL
   unsigned num_chunks;
   off_t end_offset_limit;                  // Byte offset where the current parser instance should stop
@@ -125,7 +130,8 @@ struct zsv_select_data {
   unsigned char no_header : 1;       // --no-header
   unsigned char run_in_parallel : 1; // Flag if parallel mode is active
   unsigned char header_failed : 1;   // a header-phase error occurred; propagate a non-zero exit status
-  unsigned char _ : 2;               // padding
+  unsigned char fast_engine : 1;     // the parser stores quoted cells raw (zsv_opts_engine_is_fast())
+  unsigned char out_of_memory : 1;   // an allocation while processing rows failed; select stops with an error
 };
 
 enum zsv_select_column_index_selection_type {

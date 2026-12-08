@@ -42,6 +42,16 @@ enum zsv_status {
 #endif
 };
 
+/* zsv_row_overwrite_status(): whether the current row has an overwrite */
+enum zsv_row_overwrite {
+  /* zsv_get_cell() returns only input cells for this row */
+  zsv_row_overwrite_none = 0,
+  /* the overwrite source has an entry for this row (its column may be past the row's last cell) */
+  zsv_row_overwrite_this_row,
+  /* as zsv_row_overwrite_none, for this row and every later one: no overwrite source, or no entries left */
+  zsv_row_overwrite_none_left
+};
+
 /**
  * `zsv_parser` is the type of a zsv parser handle
  */

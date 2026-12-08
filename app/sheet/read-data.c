@@ -180,6 +180,8 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
     opts = (*uibufferp)->zsv_opts;
   else if (uibopts)
     opts = uibopts->zsv_opts;
+  // the sheet shows cell values, which the fast engine stores raw; the index this pass builds uses the same parser
+  opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT;
 
   struct zsvsheet_ui_buffer *uibuff = uibufferp ? *uibufferp : NULL;
   size_t remaining_rows_to_skip = start_row;

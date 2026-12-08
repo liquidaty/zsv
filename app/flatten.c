@@ -268,7 +268,7 @@ static void set_cnx(struct flatten_column_name_and_ix *cnx, const unsigned char 
         cnx->name_len = len;
       }
       cnx->ix_plus_1 = current_column_ix + 1;
-    } else if (!zsv_strincmp(cnx->name, len, utf8_value, len))
+    } else if (!zsv_strincmp(cnx->name, cnx->name_len, utf8_value, len))
       cnx->ix_plus_1 = current_column_ix + 1;
   }
 }
@@ -926,6 +926,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
   if (!err) {
     struct zsv_opts opts2 = {0};
+    opts2.scan_engine = ZSV_SCAN_ENGINE_COMPAT; // reads cell values, which the fast engine stores raw
     opts2.cell_handler = flatten_cell2;
     opts2.row_handler = flatten_row2;
     opts2.ctx = &data;
