@@ -153,7 +153,9 @@ test-bulk-add:
 	@${PREFIX} ${EXE} dummy2.csv clear
 	@${PREFIX} ${EXE} dummy2.csv add 1-1 OLD_V1 --no-timestamp # for old value test
 	@${PREFIX} ${EXE} dummy2.csv add 2-1 OLD_VAL2 --no-timestamp
-	@${PREFIX} ${EXE} dummy2.csv bulk-add overwrite.csv
+	@# row 2's old value V2 is not the value of 2-1, so the bulk-add fails and adds nothing
+	@(! ${RC_PREFIX} ${EXE} dummy2.csv bulk-add overwrite.csv 2> ${TMP_DIR}/$@.err && \
+	grep -q 'Old value does not match the value at row 2 and column 1' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL})
 	@(${PREFIX} ${EXE} dummy2.csv list > ${TMP_DIR}/$@.out && \
 	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL})
 
@@ -162,7 +164,6 @@ test-bulk-remove:
 	@${PREFIX} ${EXE} dummy2.csv clear
 	@${PREFIX} ${EXE} dummy2.csv add 1-1 OLD_V1 --no-timestamp # for old value test
 	@${PREFIX} ${EXE} dummy2.csv add 2-1 OLD_VAL2 --no-timestamp
-	@${PREFIX} ${EXE} dummy2.csv bulk-add overwrite.csv
 	@${PREFIX} ${EXE} dummy2.csv bulk-remove remove.csv
 	@(${PREFIX} ${EXE} dummy2.csv list > ${TMP_DIR}/$@.out && \
 	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL})

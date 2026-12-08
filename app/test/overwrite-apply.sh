@@ -187,6 +187,18 @@ check_err "sorted csv source" "$U_WANT" '' echo --overwrite u-sorted.csv u.csv
 # a quoted index is an index: its entry out of row order is sorted too
 printf 'row,col,value,author\n3,2,R3\n"2","1",first\n"1",0,R1\n0,"1",H\n' > u-quoted.csv
 check_err "unsorted csv source, quoted index" "$U_WANT" '' echo --overwrite u-quoted.csv u.csv
+# rows as the parser reads them, whether the raw order check decides (BOM, CRLF) or the parser does (a quote, a
+# lone CR); empty rows before the header are skipped, with one warning
+SKIP2='Warning: skipped 2 empty header rows; suggest using:
+  --skip-head 2
+'
+printf '\357\273\277\r\n,,\r\nrow,col,value\r\n3,2,R3\r\n2,1,first\r\n1,0,R1\r\n0,1,H\r\n' > u-crlf.csv
+printf '\357\273\277\r\n,,\r\nrow,col,value\r\n0,1,H\r\n1,0,R1\r\n2,1,first\r\n3,2,R3' > u-crlf-sorted.csv
+printf '\n,\nrow,col,value\n3,2,R3\n2,1,"first"\n1,0,R1\n0,1,H\n' > u-quote-value.csv
+printf '\r,\rrow,col,value\r3,2,R3\r2,1,first\r1,0,R1\r0,1,H\r' > u-cr.csv
+for f in u-crlf.csv u-crlf-sorted.csv u-quote-value.csv u-cr.csv; do
+  check_err "csv source rows: $f" "$U_WANT" "$SKIP2" echo --overwrite "$f" u.csv
+done
 if [ -z "$RUN" ] && mkfifo u-fifo 2> /dev/null; then # a stream that cannot be reread, sorted or not
   for f in u-src.csv u-sorted.csv; do
     cat "$f" > u-fifo &
@@ -200,16 +212,44 @@ fi
 printf 'row,col,value,author\n3,2,R3,ann\n2,1,first,bo\n1,0,R1,cy\n0,1,H\n' > u-bulk.csv
 check_err "bulk-add unsorted" '' '' overwrite u.csv bulk-add u-bulk.csv
 check_err "bulk-add unsorted: apply" "$U_WANT" '' echo --apply-overwrites u.csv
-# and keeps each entry's old value: an old value that no saved value matches adds nothing
-printf 'row,col,value,old value\n3,0,Z,no-such-value\n1,2,Y,\n' > u-old.csv
+# and keeps each entry's old value: an old value replaces the cell that holds it
+printf 'row,col,value,timestamp,old value\n3,2,R3b,1731620001,R3\n1,2,Y,,\n' > u-old.csv
 check_err "bulk-add unsorted old value" '' '' overwrite u.csv bulk-add u-old.csv
-check_err "bulk-add unsorted old value: list" 'row,column,value,timestamp,author
+U_OLD_LIST='row,column,value,timestamp,author
 0,1,H,,
 1,0,R1,,cy
 1,2,Y,,
 2,1,first,,bo
-3,2,R3,,ann
-' '' overwrite u.csv list
+3,2,R3b,1731620001,
+'
+check_err "bulk-add unsorted old value: list" "$U_OLD_LIST" '' overwrite u.csv list
+
+# an old value must match the target cell, not any saved value: a mismatch fails add, and fails a bulk-add whole
+n=$((n + 1))
+# shellcheck disable=SC2086
+$RUN "$BIN/zsv_overwrite$EXE" u.csv add 2-1 X --old-value H --no-timestamp > out 2> err
+code=$?
+if [ "$code" = 0 ] || [ "$code" -ge 128 ] ||
+  [ "$(cat err)" != 'Old value does not match the value at row 2 and column 1' ]; then
+  echo "  FAIL [add old value of another cell]: exit $code, stderr: $(cat err)"
+  rc=1
+fi
+printf 'row,col,value,old value\n3,1,Z,\n2,1,X,H\n' > u-old-bad.csv
+n=$((n + 1))
+# shellcheck disable=SC2086
+$RUN "$BIN/zsv_overwrite$EXE" u.csv bulk-add u-old-bad.csv > out 2> err
+code=$?
+if [ "$code" = 0 ] || [ "$code" -ge 128 ] || ! grep -q '^Old value does not match the value at row 2 and column 1$' err ||
+  ! grep -q '^Saved no entries from u-old-bad.csv' err; then
+  echo "  FAIL [bulk-add old value of another cell]: exit $code, stderr: $(cat err)"
+  rc=1
+fi
+check_err "old value mismatch: list unchanged" "$U_OLD_LIST" '' overwrite u.csv list
+
+# a sqlite3 bulk file is read on its own connection: its entries are added to the target's overwrites
+printf 'a,b\n1,2\n' > from-db.csv
+check_err "bulk-add from sqlite3" '' '' overwrite from-db.csv bulk-add .zsv/data/u.csv/overwrite.sqlite3
+check_err "bulk-add from sqlite3: list" "$U_OLD_LIST" '' overwrite from-db.csv list
 
 # columns 63 (the last direct slot), 64 and 70 (the sorted entries above it) of an 80-column file. In row 1 a long
 # value grows the value buffer after other values are loaded, and a CSV source repeats a slot and an entry column

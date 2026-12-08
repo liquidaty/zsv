@@ -127,9 +127,9 @@ enum zsv_status zsv_overwrite_writer_add(struct zsv_overwrite *data) {
   if (data->force)
     data->ctx->sqlite3.sql =
       "INSERT OR REPLACE INTO overwrites (row, column, value, timestamp, author) VALUES (?, ?, ?, ?, ?)";
-  else if (data->overwrite->old_value.len > 0)
-    data->ctx->sqlite3.sql = "INSERT OR REPLACE INTO overwrites (row, column, value, timestamp, author) SELECT ?, ?, "
-                             "?, ?, ? WHERE EXISTS (SELECT 1 FROM overwrites WHERE value = ?)";
+  else if (data->overwrite->old_value.len > 0) // only a cell that holds the old value
+    data->ctx->sqlite3.sql =
+      "UPDATE overwrites SET value = ?3, timestamp = ?4, author = ?5 WHERE row = ?1 AND column = ?2 AND value = ?6";
   else
     data->ctx->sqlite3.sql = "INSERT INTO overwrites (row, column, value, timestamp, author) VALUES (?, ?, ?, ?, ?)";
 
@@ -158,6 +158,10 @@ enum zsv_status zsv_overwrite_writer_add(struct zsv_overwrite *data) {
       err = zsv_status_error;
       fprintf(stderr, "Value already exists at row %zu and column %zu, use --force to force insert\n",
               data->overwrite->row_ix, data->overwrite->col_ix);
+    } else if (!data->force && data->overwrite->old_value.len > 0 && !sqlite3_changes(data->ctx->sqlite3.db)) {
+      err = zsv_status_error;
+      fprintf(stderr, "Old value does not match the value at row %zu and column %zu\n", data->overwrite->row_ix,
+              data->overwrite->col_ix);
     }
   } else {
     err = zsv_status_error;
@@ -174,8 +178,8 @@ enum zsv_status zsv_overwrite_writer_remove(struct zsv_overwrite *data) {
   enum zsv_status err = zsv_status_ok;
   if (data->all) {
     err = zsv_overwrite_writer_clear(data);
-    // remove --all also deletes the database, once it is closed. In bulk mode (this function
-    // runs once per bulk row) ctx->src names the bulk input file, which stays.
+    // remove --all also deletes the database, once it is closed. In bulk mode this function runs once per bulk
+    // row, and the database stays open for the rest
     if (err == zsv_status_ok && data->mode == zsvsheet_mode_remove) {
       sqlite3_finalize(data->ctx->sqlite3.stmt);
       data->ctx->sqlite3.stmt = NULL;
@@ -214,38 +218,41 @@ enum zsv_status zsv_overwrite_writer_remove(struct zsv_overwrite *data) {
 }
 
 enum zsv_status zsv_overwrite_writer_bulk(struct zsv_overwrite *data) {
-  char *src = strdup((const char *)data->bulk_file);
-  if (!src) {
+  // the bulk file gets its own context, so that a sqlite3 file has its own connection
+  struct zsv_overwrite_opts src_opts = {.src = (const char *)data->bulk_file};
+  struct zsv_overwrite_ctx *src = zsv_overwrite_context_new(&src_opts);
+  if (!src || !src->src) {
+    zsv_overwrite_context_delete(src);
     fprintf(stderr, "Out of memory\n");
     return zsv_status_memory;
   }
-  free(data->ctx->src);
-  data->ctx->src = src;
-  if (zsv_overwrite_open(data->ctx) != zsv_status_ok) {
+  if (zsv_overwrite_open(src) != zsv_status_ok) {
+    zsv_overwrite_context_delete(src);
     fprintf(stderr, "Could not open\n");
     return zsv_status_error;
   }
   data->overwrite->have = 1;
-  data->ctx->row_ix = 1;
   // all entries or none: the first failure ends the transaction with a rollback
   sqlite3 *db = data->ctx->sqlite3.db;
+  enum zsv_status err = zsv_status_ok;
   if (sqlite3_exec(db, "BEGIN TRANSACTION", NULL, NULL, NULL) != SQLITE_OK) {
     fprintf(stderr, "Could not begin transaction: %s\n", sqlite3_errmsg(db));
-    return zsv_status_error;
-  }
-  enum zsv_status err;
-  while ((err = data->ctx->next(data->ctx, data->overwrite)) == zsv_status_ok && data->overwrite->have &&
-         (err = data->next(data)) == zsv_status_ok)
-    data->overwrite->timestamp = 0;
-  if (err == zsv_status_ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-    fprintf(stderr, "Could not commit changes: %s\n", sqlite3_errmsg(db));
     err = zsv_status_error;
+  } else {
+    while ((err = zsv_overwrite_next(src, data->overwrite)) == zsv_status_ok && data->overwrite->have &&
+           (err = data->next(data)) == zsv_status_ok)
+      data->overwrite->timestamp = 0;
+    if (err == zsv_status_ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+      fprintf(stderr, "Could not commit changes: %s\n", sqlite3_errmsg(db));
+      err = zsv_status_error;
+    }
+    if (err != zsv_status_ok) {
+      sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+      fprintf(stderr, "Saved no entries from %s: a bulk operation saves all of its entries or none\n",
+              (const char *)data->bulk_file);
+    }
   }
-  if (err != zsv_status_ok) {
-    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-    fprintf(stderr, "Saved no entries from %s: a bulk operation saves all of its entries or none\n",
-            (const char *)data->bulk_file);
-  }
+  zsv_overwrite_context_delete(src);
   return err;
 }
 

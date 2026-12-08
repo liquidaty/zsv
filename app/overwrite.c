@@ -52,8 +52,10 @@ const char *zsv_overwrite_usage_msg[] = {
   "",
   "Options:",
   "  -h,--help              : Show this help message",
-  "  --old-value <value>    : For `add` or `remove`, only proceed if the old value",
-  "                           matches the given value",
+  "  --old-value <value>    : For `add`, fail unless the cell's saved overwrite has",
+  "                           the given value, and replace it (--force skips the check)",
+  "                           For `remove`, only remove the cell's overwrite if it",
+  "                           has the given value",
   "  --force.               : For `add`, proceed even if an overwrite for the specified",
   "                           cell already exists",
   "                           For `remove`, exit without error even if no overwrite for",
@@ -72,8 +74,9 @@ const char *zsv_overwrite_usage_msg[] = {
   "  writes\"  table  of  `/path/to/.zsv/data/my-data.csv/overwrite.sqlite3`.",
   "",
   "  For bulk operations, the data file must be a CSV with \"row\", \"col\" and \"value\" columns",
-  "  and may optionally include \"old value\", \"timestamp\" and/or \"author\". A bulk",
-  "  operation saves all of its entries, or none of them if any entry fails",
+  "  and may optionally include \"old value\" (as --old-value, per entry), \"timestamp\"",
+  "  and/or \"author\"; or a .sqlite3 file with an \"overwrites\" table. A bulk operation",
+  "  saves all of its entries, or none of them if any entry fails",
   NULL};
 
 static int zsv_overwrite_usage(void) {

@@ -201,34 +201,151 @@ static enum zsv_status zsv_overwrite_init_sqlite3(struct zsv_overwrite_ctx *ctx,
   return zsv_status_error;
 }
 
-// a parser for a CSV overwrite source, at the stream's current position
-static zsv_parser zsv_overwrite_csv_parser_new(FILE *f) {
+// a parser for a CSV overwrite source, at the stream's current position; errprintf NULL prints to stderr
+static zsv_parser zsv_overwrite_csv_parser_new(FILE *f, int (*errprintf)(void *, const char *, ...)) {
   struct zsv_opts opts = {0};
   opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT; // reads cell values, which the fast engine stores raw
   opts.stream = f;
+  opts.errprintf = errprintf;
   return zsv_new(&opts);
 }
 
+// an errprintf that prints nothing, for a pass whose warnings the reading pass repeats
+static int zsv_overwrite_no_printf(void *ctx, const char *format, ...) {
+  (void)ctx;
+  (void)format;
+  return 0;
+}
+
+// zsv_overwrite_csv_scan_order() verdicts
+enum zsv_overwrite_order {
+  zsv_overwrite_order_unknown, // the file needs the compat parser
+  zsv_overwrite_order_ascending,
+  zsv_overwrite_order_unsorted
+};
+
+// zsv_overwrite_csv_scan_order()'s buffer. A line that fits is one row to the compat parser too, whose buffer holds
+// at least two rows of ZSV_ROW_MAX_SIZE_DEFAULT; a longer line goes to the compat parser
+#define ZSV_OVERWRITE_SCAN_BUFSIZE ZSV_ROW_MAX_SIZE_DEFAULT
+
+// zsv_overwrite_csv_scan_order()'s index cell: the digits from *c, which it advances past them; a non-digit follows
+// them in the buffer. Returns 0 if there are none, or zsv_overwrite_parse_index() would reject them. Fewer than 10
+// digits fit any size_t
+static char zsv_overwrite_scan_index(unsigned char **c, size_t *ix) {
+  unsigned char *s = *c, *e = s;
+  size_t v = 0;
+  for (unsigned d; (d = (unsigned)(*e - '0')) <= 9; e++)
+    v = v * 10 + d;
+  *c = e;
+  if (e - s < 10) {
+    *ix = v;
+    return e > s;
+  }
+  struct zsv_cell cell = {.str = s, .len = (size_t)(e - s)};
+  return zsv_overwrite_parse_index(cell, ix);
+}
+
 /*
- * Set *ascending to whether the source's entries with a valid row and column come in ascending row order, then
- * return to the start of the file. Prints nothing
+ * The order of a CSV source's entries from its raw bytes, for a file whose rows are its lines: no quote, and no \r
+ * except before \n. A UTF-8 BOM at the start is skipped; the header is the first line with a byte other than ','
+ * (the parser skips header rows with only empty cells); cells 0 and 1 end at the first and second ','. Returns
+ * zsv_overwrite_order_unknown for any other file. f must be at its start
  */
-static enum zsv_status zsv_overwrite_csv_check_order(struct zsv_overwrite_ctx *ctx, char *ascending) {
-  zsv_parser parser = zsv_overwrite_csv_parser_new(ctx->csv.f);
-  if (!parser)
-    return zsv_status_memory;
-  *ascending = 1;
+static enum zsv_overwrite_order zsv_overwrite_csv_scan_order(FILE *f) {
+  unsigned char *buf = malloc(ZSV_OVERWRITE_SCAN_BUFSIZE + 1); // + a \n after the data, so every line ends
+  if (!buf)
+    return zsv_overwrite_order_unknown;
+  enum zsv_overwrite_order order = zsv_overwrite_order_ascending;
+  size_t kept = 0, prev = 0;
+  char header = 1, start = 1, has_cr = 0;
+  while (order == zsv_overwrite_order_ascending) {
+    size_t n = fread(buf + kept, 1, ZSV_OVERWRITE_SCAN_BUFSIZE - kept, f);
+    if (ferror(f) || memchr(buf + kept, '"', n)) {
+      order = zsv_overwrite_order_unknown;
+      break;
+    }
+    has_cr = has_cr || memchr(buf + kept, '\r', n);
+    unsigned char *p = buf, *end = buf + kept + n;
+    *end = '\n';
+    if (start && end - p >= 3 && !memcmp(p, "\xef\xbb\xbf", 3))
+      p += 3;
+    start = 0;
+    while (p < end && order == zsv_overwrite_order_ascending) {
+      unsigned char *c = p;
+      size_t row_ix, col_ix;
+      // cell 0 is digits up to ','; cell 1 digits up to ',' or the line's end. A lone \r makes the file unknown below
+      char valid = !header && zsv_overwrite_scan_index(&c, &row_ix) && *c == ',' &&
+                   (c++, zsv_overwrite_scan_index(&c, &col_ix)) && (*c == ',' || *c == '\n' || *c == '\r');
+      unsigned char *q = c;
+      while (*q != '\n')
+        q++;
+      if (q == end && n) // the line continues in the next read
+        break;
+      unsigned char *next = q + 1;
+      if (has_cr) {
+        if (q > p && q[-1] == '\r')
+          q--;
+        if (memchr(p, '\r', (size_t)(q - p))) {
+          order = zsv_overwrite_order_unknown;
+          break;
+        }
+      }
+      if (header) {
+        for (const unsigned char *h = p; h < q && header; h++)
+          header = *h == ',';
+      } else if (valid) {
+        if (row_ix < prev)
+          order = zsv_overwrite_order_unsorted;
+        prev = row_ix;
+      }
+      p = next;
+    }
+    if (!n)
+      break;
+    if ((kept = (size_t)(end - p)) == ZSV_OVERWRITE_SCAN_BUFSIZE)
+      order = zsv_overwrite_order_unknown; // a line longer than the buffer
+    else
+      memmove(buf, p, kept);
+  }
+  free(buf);
+  return order;
+}
+
+// 1 if the source's entries with a valid row and column come in ascending row order. Prints nothing
+static char zsv_overwrite_csv_parse_order(zsv_parser parser) {
   size_t prev = 0;
   if (zsv_next_row(parser) == zsv_status_row) // the header
-    while (*ascending && zsv_next_row(parser) == zsv_status_row) {
+    while (zsv_next_row(parser) == zsv_status_row) {
       size_t row_ix, col_ix;
       if (zsv_overwrite_parse_index(zsv_get_cell(parser, 0), &row_ix) &&
           zsv_overwrite_parse_index(zsv_get_cell(parser, 1), &col_ix)) {
-        *ascending = row_ix >= prev;
+        if (row_ix < prev)
+          return 0;
         prev = row_ix;
       }
     }
-  zsv_delete(parser);
+  return 1;
+}
+
+/*
+ * Set *ascending to whether the source's entries with a valid row and column come in ascending row order, from
+ * the raw bytes where zsv_overwrite_csv_scan_order() can tell, else with the compat parser. Then return to the start
+ * of the file. Prints nothing
+ */
+static enum zsv_status zsv_overwrite_csv_check_order(struct zsv_overwrite_ctx *ctx, char *ascending) {
+  enum zsv_overwrite_order order = zsv_overwrite_csv_scan_order(ctx->csv.f);
+  if (order == zsv_overwrite_order_unknown) {
+    zsv_parser parser;
+    if (fseek(ctx->csv.f, 0, SEEK_SET)) {
+      perror(ctx->src);
+      return zsv_status_error;
+    }
+    if (!(parser = zsv_overwrite_csv_parser_new(ctx->csv.f, zsv_overwrite_no_printf)))
+      return zsv_status_memory;
+    order = zsv_overwrite_csv_parse_order(parser) ? zsv_overwrite_order_ascending : zsv_overwrite_order_unsorted;
+    zsv_delete(parser);
+  }
+  *ascending = order == zsv_overwrite_order_ascending;
   if (fseek(ctx->csv.f, 0, SEEK_SET)) {
     perror(ctx->src);
     return zsv_status_error;
@@ -307,7 +424,7 @@ enum zsv_status zsv_overwrite_open(void *h) {
       fseek(ctx->csv.f, 0, SEEK_SET) ? zsv_status_ok : zsv_overwrite_csv_check_order(ctx, &ascending);
     if (stat != zsv_status_ok)
       return stat;
-    if (!(ctx->csv.parser = zsv_overwrite_csv_parser_new(ctx->csv.f)))
+    if (!(ctx->csv.parser = zsv_overwrite_csv_parser_new(ctx->csv.f, NULL)))
       return zsv_status_memory;
 
     if (zsv_next_row(ctx->csv.parser) != zsv_status_row) {
