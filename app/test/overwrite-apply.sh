@@ -14,7 +14,8 @@
 #   a skipped row; an entry's old value (the file's "old value" column, else --old-value) must match the value of
 #   its target cell; a sqlite3 bulk file is read on its own connection
 # - a saved overwrite source (-1) applies in unsigned row order; one that fails on an entry fails each command that
-#   reads with it
+#   reads with it, whether the entry is the first, one in the row being loaded, or one reached by skipping the header
+#   row's entries; desc and flatten reject -1
 # - an empty or NULL overwrite value is a value
 #
 # Usage: overwrite-apply.sh <bin_dir> <tmp_dir> <exe suffix> [runner] (see lib-regress.sh)
@@ -23,6 +24,10 @@ set -u
 REGRESS_NAME=overwrite-apply
 # shellcheck source-path=SCRIPTDIR source=lib-regress.sh
 . "$(dirname "$0")/lib-regress.sh"
+
+# a source that repeats an error without end (have left set after a failure) must fail its check rather than fill
+# the disk: cap each file a command writes at 10-20 MB (512- or 1024-byte blocks, by shell). SIGXFSZ exits 153
+ulimit -f 20480 2> /dev/null || true
 
 # add <file> <cell> <value>...: overwrite entries for <file>
 add() {
@@ -373,18 +378,31 @@ check_err "bulk-add indexes above INT64_MAX: select -1" 'a,b
 1,one
 ' '' select -1 h.csv
 
+### desc and flatten read raw cells, which overwrites do not reach: they reject -1
+
+printf 'k,b\n1,2\n' > raw.csv
+for opt in -1 --apply-overwrites; do
+  check_fail "desc $opt" '' "(desc) 1: cannot apply overwrites (-1, --apply-overwrites)
+" desc "$opt" raw.csv
+  check_fail "flatten $opt" '' "(flatten) 1: cannot apply overwrites (-1, --apply-overwrites)
+" flatten "$opt" raw.csv --row-id k --col-name b -V b
+done
+
 ### a saved overwrite source (-1) that fails on an entry fails each command that reads with it
 
 # the saved "overwrites" is a view whose value fails with "integer overflow" (abs() of the lowest integer) at the
-# entry "bad": the first entry of first.csv, and the second of mid.csv. The (row, column) index lets the source read
-# the view an entry at a time, so mid.csv fails after its first data row
+# entry "bad": the first entry of first.csv, and the second of mid.csv and skip.csv. The (row, column) index lets the
+# source read the view an entry at a time, so mid.csv fails after its first data row. skip.csv's first entry is for
+# the header row, which takes no overwrites: loading data row 1 skips it, and fails on the next
 if [ -n "$RUN" ] || ! command -v sqlite3 > /dev/null; then
   echo "  overwrite-apply: failing -1 source checks skipped (no sqlite3 command)"
 else
-  for f in first mid; do
+  for f in first mid skip; do
     printf 'k,b\n1,2\n3,4\n5,6\n' > "$f.csv"
     if [ "$f" = first ]; then
       entries="(1, 1, 'bad', null, null)"
+    elif [ "$f" = skip ]; then
+      entries="(0, 1, 'ok', null, null), (1, 1, 'bad', null, null)"
     else
       entries="(1, 1, 'ok', null, null), (2, 1, 'bad', null, null)"
     fi
@@ -397,12 +415,12 @@ else
   # a sheet that does not fail would wait for keys: perl ends any command after 20 s (exit 142)
   ALARM=
   command -v perl > /dev/null && ALARM="perl -e alarm(20);exec(@ARGV)"
-  # mid.csv: the commands whose output uses the overwrites. count, desc and flatten load none past the first
+  # mid.csv and skip.csv: the commands whose output uses the overwrites. count loads none past the first
   for args in 'select -1 F' 'select-pull -1 F' 'echo -1 F' '2json -1 F' '2toon -1 F' '2tsv -1 F' 'check -1 F' \
     'pretty -1 F' 'serialize -1 F' 'stack -1 F F' 'paste -1 F F' 'compare -1 F F' '2db -1 -o out.db F' 'sheet -1 F' \
-    'count -1 F' 'count-pull -1 F' 'desc -1 F' 'flatten -1 F --row-id k --col-name b -V b'; do
-    for f in first mid; do
-      case "$f $args" in "mid count"* | "mid desc"* | "mid flatten"*) continue ;; esac
+    'count -1 F' 'count-pull -1 F'; do
+    for f in first mid skip; do
+      case "$f $args" in "mid count"* | "skip count"*) continue ;; esac
       # shellcheck disable=SC2046 # one command's words
       set -- $(echo "$args" | sed "s/F/$f.csv/g")
       cmd=$1

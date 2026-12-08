@@ -550,6 +550,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       }
     }
 
+    // desc reads raw cells (a cell handler), which overwrites do not reach
+    if (!data.err && data.opts->overwrite_auto)
+      data.err = zsv_printerr(zsv_desc_status_error, "cannot apply overwrites (-1, --apply-overwrites)");
+
     zsv_handle_ctrl_c_signal();
 
     if (!data.err && !(data.csv_writer = zsv_writer_new(&writer_opts)))

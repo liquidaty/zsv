@@ -10,6 +10,7 @@
 #include <zsv/utils/cache.h>
 #include <zsv/utils/file.h>
 #include <zsv/utils/os.h>
+#include <zsv/utils/compiler.h>
 
 #define zsv_overwrite_sqlite3_prefix "sqlite3://"
 #define zsv_overwrite_sql_prefix "sql="
@@ -81,8 +82,8 @@ static int zsv_overwrite_no_printf(void *ctx, const char *format, ...) {
 
 /*
  * The next entry with a valid row and column; skips blank rows, and warns about and skips rows with an invalid
- * index. Sets the entry's old value only if the source has that column. A read error prints a message and returns
- * its status
+ * index. Sets the entry's old value only if the source has that column. A read error prints a message, clears have
+ * and returns its status
  */
 static enum zsv_status zsv_next_overwrite_csv(void *h, struct zsv_overwrite_data *odata) {
   struct zsv_overwrite_ctx *ctx = h;
@@ -152,24 +153,34 @@ static void zsv_overwrite_no_entry(struct zsv_overwrite_data *odata) {
   odata->have = 0;
 }
 
-// the next entry of ctx->sqlite3.stmt, or clear odata after the last. A failed step prints its error
+// zsv_next_overwrite_stmt()'s failure path, out of line so that the entry path needs no stack frame for the
+// message
+ZSV_NOINLINE ZSV_COLD static enum zsv_status zsv_overwrite_stmt_failed(struct zsv_overwrite_ctx *ctx) {
+  fprintf(stderr, "Overwrite source %s: %s\n", ctx->src, sqlite3_errmsg(ctx->sqlite3.db));
+  return zsv_status_error;
+}
+
+// the next entry of ctx->sqlite3.stmt, or clear odata after the last. A failed step also clears odata, prints its
+// error and returns zsv_status_error
 static enum zsv_status zsv_next_overwrite_stmt(struct zsv_overwrite_ctx *ctx, struct zsv_overwrite_data *odata) {
   int rc = sqlite3_step(ctx->sqlite3.stmt);
-  if (rc == SQLITE_ROW) {
+  if (VERY_LIKELY(rc == SQLITE_ROW)) {
     zsv_overwrite_stmt_entry(ctx->sqlite3.stmt, odata);
     return zsv_status_ok;
   }
   zsv_overwrite_no_entry(odata);
   if (rc == SQLITE_DONE)
     return zsv_status_ok;
-  fprintf(stderr, "Overwrite source %s: %s\n", ctx->src, sqlite3_errmsg(ctx->sqlite3.db));
-  return zsv_status_error;
+  return zsv_overwrite_stmt_failed(ctx);
 }
 
 static enum zsv_status zsv_next_overwrite_sqlite3(void *h, struct zsv_overwrite_data *odata) {
   struct zsv_overwrite_ctx *ctx = h;
-  if (odata->have && ctx->sqlite3.stmt)
+  if (!odata->have)
+    return zsv_status_ok;
+  if (ctx->sqlite3.stmt)
     return zsv_next_overwrite_stmt(ctx, odata);
+  zsv_overwrite_no_entry(odata); // no statement: no entries
   return zsv_status_ok;
 }
 

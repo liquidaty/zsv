@@ -842,6 +842,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.input_path = argv[arg_i];
   }
 
+  // flatten reads raw cells (a cell handler), which overwrites do not reach
+  if (!err && opts.overwrite_auto)
+    err = zsv_printerr(1, "cannot apply overwrites (-1, --apply-overwrites)");
+
   if (!data.in) {
 #ifdef NO_STDIN
     err = zsv_printerr(1, "Please specify an input file");

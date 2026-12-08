@@ -71,21 +71,13 @@ static inline void zsv_overwrite_copy(unsigned char *dst, const unsigned char *s
     memcpy(dst, src, n);
 }
 
-// zsv_overwrite_advance()'s failure path: the source printed the cause. Stop loading, and abort the parse (see
+// zsv_overwrite_load()'s path for a source that failed, and printed the cause: abort the parse (see
 // zsv_cancelled_status())
 ZSV_NOINLINE static void zsv_overwrite_source_failed(zsv_parser parser) {
-  parser->overwrite.odata.have = 0;
   if (!parser->overwrite.source_failed) {
     parser->overwrite.source_failed = 1;
     zsv_abort(parser);
   }
-}
-
-// read the source's next entry into odata
-static inline void zsv_overwrite_advance(zsv_parser parser) {
-  struct zsv_overwrite *ow = &parser->overwrite;
-  if (VERY_UNLIKELY(ow->next(ow->ctx, &ow->odata) != zsv_status_ok))
-    zsv_overwrite_source_failed(parser);
 }
 
 /*
@@ -93,26 +85,36 @@ static inline void zsv_overwrite_advance(zsv_parser parser) {
  * row_buf.values. Columns 0-63 go to their slot and set their mask bit; higher columns are inserted into the sorted
  * entries. A later entry for a loaded column is dropped. Out of memory prints a message once and aborts the parse
  * (see zsv_cancelled_status()), as does a source that cannot supply an entry; the entries loaded so far stay. Sets
- * next_row, and installs zsv_get_cell_1() when no overwrites are left
+ * next_row, and installs zsv_get_cell_1() when no overwrites are left.
+ *
+ * A source that fails clears have as well as returning an error (see struct zsv_opt_overwrite), so the status is
+ * examined only where have is 0, on the branch that ends the loop either way: no instruction per entry
  */
 ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
   struct zsv_overwrite *ow = &parser->overwrite;
   struct zsv_overwrite_data *od = &ow->odata;
   ow->row_buf.row_ix = row_ix;
-  while (od->have && od->row_ix < row_ix)
-    zsv_overwrite_advance(parser);
+  enum zsv_status stat;
+  while (od->have && od->row_ix < row_ix) {
+    stat = ow->next(ow->ctx, od);
+    if (VERY_UNLIKELY(!od->have)) {
+      if (VERY_UNLIKELY(stat != zsv_status_ok))
+        zsv_overwrite_source_failed(parser);
+      break;
+    }
+  }
   size_t used = 0;
   uint64_t mask = 0;
   ow->row_buf.count = 0;
   unsigned char *values = ow->row_buf.values;
   size_t vroom = values ? ow->row_buf.values_allocated : 0;
-  for (; od->have && od->row_ix == row_ix; zsv_overwrite_advance(parser)) {
+  while (od->have && od->row_ix == row_ix) {
     size_t col = od->col_ix, len = od->val.len;
     struct zsv_overwrite_entry *e;
     if (VERY_LIKELY(col < 64)) {
       uint64_t bit = (uint64_t)1 << col;
       if (mask & bit)
-        continue; // a later entry for a loaded column
+        goto next_entry; // a later entry for a loaded column
       if (UNLIKELY(len >= vroom - used)) {
         ow->row_buf.values_len = used;
         if (!zsv_overwrite_grow(ow, len, 0, mask))
@@ -127,13 +129,13 @@ ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
       c->overwritten = 1;
       zsv_overwrite_copy(values + used, od->val.str, len);
       used += len;
-      continue;
+      goto next_entry;
     } else {
       size_t i = ow->row_buf.count;
       for (; i > 0 && ow->row_buf.entries[i - 1].col_ix > col; i--)
         ;
       if (i > 0 && ow->row_buf.entries[i - 1].col_ix == col)
-        continue;
+        goto next_entry;
       if (UNLIKELY(ow->row_buf.count == ow->row_buf.allocated || len >= vroom - used)) {
         ow->row_buf.values_len = used;
         if (!zsv_overwrite_grow(ow, len, 1, mask))
@@ -152,12 +154,19 @@ ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
     e->quoted = (char)(od->val.quoted | ZSV_PARSER_QUOTE_NEEDED);
     zsv_overwrite_copy(values + used, od->val.str, len);
     used += len;
-    continue;
+    goto next_entry;
   out_of_memory:
     if (!ow->out_of_memory) {
       parser->errprintf(parser->errf, "Out of memory!\n");
       ow->out_of_memory = 1;
       zsv_abort(parser);
+    }
+  next_entry:
+    stat = ow->next(ow->ctx, od);
+    if (VERY_UNLIKELY(!od->have)) {
+      if (VERY_UNLIKELY(stat != zsv_status_ok))
+        zsv_overwrite_source_failed(parser);
+      break;
     }
   }
   ow->row_buf.values_len = used;
