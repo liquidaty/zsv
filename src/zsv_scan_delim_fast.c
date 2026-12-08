@@ -329,7 +329,17 @@ __attribute__((always_inline)) static inline int fast_quote_is_stray(struct zsv_
 }
 #endif
 
-static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
+/*
+ * The fast engine, compiled once for each need_slow value (see zsv_scan_delim_fast()). Each copy gets its own register
+ * allocation and block layout, so the per-cell loop that runs keeps its state in registers: fast_store_cell_cached()
+ * when need_slow is 0, fast_store_cell_slow() when it is 1 (e.g. select --parser fast, whose column filter sets
+ * needed_cols). With one copy, the LIKELY(!need_slow) hints made the need_slow loop cold code that reloaded its
+ * delimiter mask and block offset from the stack for every cell
+ */
+__attribute__((always_inline)) static inline enum zsv_status zsv_scan_delim_fast_engine(struct zsv_scanner *scanner,
+                                                                                        unsigned char *buff,
+                                                                                        size_t bytes_read,
+                                                                                        const int need_slow) {
   /* Guard: fall back for unsupported configurations */
   if (0
 #ifndef ZSV_NO_ONLY_CRLF
@@ -341,11 +351,6 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
 
   int quote_char = scanner->opts.no_quotes > 0 ? -1 : '"';
 
-  /* Pre-compute per-cell flags once, avoiding repeated field access in the hot loop. */
-  int need_slow = (scanner->needed_cols || scanner->opts.malformed_utf8_replace ||
-                   scanner->opts.malformed_utf8_handler || scanner->opts.cell_handler)
-                    ? 1
-                    : 0;
   unsigned char no_quotes = scanner->opts.no_quotes ? 1 : 0;
 
   size_t i = scanner->partial_row_length;
@@ -776,6 +781,13 @@ static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned
   scanner->scanned_length = i;
   scanner->old_bytes_read = bytes_read;
   return zsv_status_ok;
+}
+
+static enum zsv_status zsv_scan_delim_fast(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
+  if (scanner->needed_cols || scanner->opts.malformed_utf8_replace || scanner->opts.malformed_utf8_handler ||
+      scanner->opts.cell_handler)
+    return zsv_scan_delim_fast_engine(scanner, buff, bytes_read, 1);
+  return zsv_scan_delim_fast_engine(scanner, buff, bytes_read, 0);
 }
 
 #undef FAST_ROWEND_NOQUOTE
