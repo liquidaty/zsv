@@ -206,9 +206,9 @@ static void zsv_select_sample_store(struct zsv_select_data *data, struct zsv_sel
   slot->row_ix = data->data_row_count;
   slot->len = 0;
   for (unsigned int i = 0; i < data->output_cols_count; i++) {
-    // cell.str points into the parser's row buffer and is invalidated when the next cell is
-    // cleaned, so it is copied out before the loop advances
-    struct zsv_cell cell = zsv_select_output_cell(data, i);
+    // cell.str points into the parser's row buffer or data->raw_cell and is invalidated when the
+    // next cell is cleaned, so it is copied out before the loop advances
+    struct zsv_cell cell = zsv_select_output_cell(data, i, data->fast_engine);
     size_t need = sizeof(size_t) + 1 + cell.len;
     if (need < cell.len || slot->len > SIZE_MAX - need) // overflow
       goto fail;
@@ -312,7 +312,7 @@ static void zsv_select_data_row_sample(void *ctx) {
         s->pop_remaining--;
       if (u < (uint64_t)s->want_remaining) {
         s->want_remaining--;
-        zsv_select_output_data_row(data);
+        zsv_select_output_data_row(data, data->fast_engine);
       }
     }
   }

@@ -95,6 +95,12 @@ enum zsv_status zsv_args_to_opts(int argc, const char *argv[], int *argc_out, co
  */
 void zsv_opts_set_cmd_engine(struct zsv_opts *opts, const char *cmd);
 
+/**
+ * Whether a parser made from opts uses the fast engine, which stores quoted cells raw (see
+ * zsv/utils/cell_unquote.h). ZSV_SCAN_ENGINE_DEFAULT resolves to the engine this build defaults to
+ */
+char zsv_opts_engine_is_fast(const struct zsv_opts *opts);
+
 enum zsv_arg_match {
   zsv_arg_none = 0, /* not a common option: the caller handles argv[*arg_i] */
   zsv_arg_ok,       /* applied to opts */

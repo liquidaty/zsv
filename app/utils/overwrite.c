@@ -190,6 +190,7 @@ enum zsv_status zsv_overwrite_open(void *h) {
     }
   } else { // csv
     struct zsv_opts opts = {0};
+    opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT; // reads cell values, which the fast engine stores raw
     ctx->csv.f = opts.stream = zsv_fopen(ctx->src, "rb");
     if (!ctx->csv.f) {
       perror(ctx->src);

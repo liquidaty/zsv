@@ -118,17 +118,22 @@ __attribute__((always_inline)) static inline void zsv_2tsv_cell(struct zsv_2tsv_
 
 // unquote: the parser may use the fast engine, which stores a quoted cell raw (quotes kept); unquoting in place
 // only shortens the cell, and each cell is read once
-__attribute__((always_inline)) static inline void zsv_2tsv_row_cells(void *ctx, const char unquote) {
+// contiguous: the row's cells lie in one span of the parse buffer, which one search checks for \n, \r and \\;
+// overwritten cells point elsewhere, so each cell is then checked by itself
+__attribute__((always_inline)) static inline void zsv_2tsv_row_cells(void *ctx, const char unquote,
+                                                                     const char contiguous) {
   struct zsv_2tsv_data *data = ctx;
   unsigned int cols = zsv_cell_count(data->parser);
   if (cols) {
     struct zsv_cell cell = zsv_get_cell(data->parser, 0);
-    struct zsv_cell end = zsv_get_cell(data->parser, cols - 1);
-    unsigned char *start = cell.str;
-    size_t row_len = end.str + end.len - start;
     char no_newline_or_slash = 0;
-    if (LIKELY(!(memchr(start, '\n', row_len) || memchr(start, '\r', row_len) || memchr(start, '\\', row_len))))
-      no_newline_or_slash = 1;
+    if (contiguous) {
+      struct zsv_cell end = zsv_get_cell(data->parser, cols - 1);
+      unsigned char *start = cell.str;
+      size_t row_len = end.str + end.len - start;
+      if (LIKELY(!(memchr(start, '\n', row_len) || memchr(start, '\r', row_len) || memchr(start, '\\', row_len))))
+        no_newline_or_slash = 1;
+    }
 
     const char convert_to_space = data->convert_to_space;
     if (unquote && zsv_cell_is_raw_quoted(&cell))
@@ -146,11 +151,19 @@ __attribute__((always_inline)) static inline void zsv_2tsv_row_cells(void *ctx, 
 }
 
 static void zsv_2tsv_row(void *ctx) {
-  zsv_2tsv_row_cells(ctx, 0);
+  zsv_2tsv_row_cells(ctx, 0, 1);
 }
 
 static void zsv_2tsv_row_unquote(void *ctx) {
-  zsv_2tsv_row_cells(ctx, 1);
+  zsv_2tsv_row_cells(ctx, 1, 1);
+}
+
+static void zsv_2tsv_row_overwrite(void *ctx) {
+  zsv_2tsv_row_cells(ctx, 0, 0);
+}
+
+static void zsv_2tsv_row_unquote_overwrite(void *ctx) {
+  zsv_2tsv_row_cells(ctx, 1, 0);
 }
 
 int zsv_2tsv_usage(int rc) {
@@ -229,14 +242,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     opts.scan_engine = ZSV_SCAN_ENGINE_COMPAT;
   }
   // unquote only when the parser resolves to the fast engine, which stores a quoted cell raw
-#ifdef ZSV_DEFAULT_PARSER_FAST
-  const char fast_engine = opts.scan_engine != ZSV_SCAN_ENGINE_COMPAT;
-#else
-  const char fast_engine = opts.scan_engine == ZSV_SCAN_ENGINE_FAST;
-#endif
+  const char fast_engine = zsv_opts_engine_is_fast(&opts);
   opts.row_handler = fast_engine ? zsv_2tsv_row_unquote : zsv_2tsv_row;
   opts.ctx = &data;
   if (zsv_new_with_properties(&opts, custom_prop_handler, input_path, &data.parser) == zsv_status_ok) {
+    if (opts.overwrite.open) // -1 found an overwrite source: overwritten cells are not in the parse buffer
+      zsv_set_row_handler(data.parser, fast_engine ? zsv_2tsv_row_unquote_overwrite : zsv_2tsv_row_overwrite);
     char output[ZSV_2TSV_BUFF_SIZE];
     data.out.buff = output;
 

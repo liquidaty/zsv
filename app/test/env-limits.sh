@@ -19,6 +19,8 @@ awk 'BEGIN { printf "a"; for (i = 2; i <= 1025; i++) printf ",%d", i; printf "\n
 awk 'BEGIN { printf "a"; for (i = 2; i <= 1024; i++) printf ",%d", i; printf "\n" }' > "$TMP/wide-cut.csv"
 # 200001 bytes: one more than the buffer (2 x max row size) for ZSV_MAX_ROW_SIZE=100000
 awk 'BEGIN { while (n++ < 200000) printf "x"; printf "\n" }' > "$TMP/long.csv"
+# the cut row's truncated head: the default buffer (2 x the default max row size, 64K) holds 131072 bytes
+awk 'BEGIN { while (n++ < 131072) printf "x"; printf "\n" }' > "$TMP/long-cut.csv"
 
 WARN_COLS='Warning: number of columns (1025) exceeds row max (1024)
 '
@@ -90,8 +92,8 @@ check -p "prop, cols invalid" 1 "" "Error: ZSV_MAX_COLUMN_COUNT may not be less 
 " ZSV_MAX_COLUMN_COUNT=7 -- "$TMP/wide.csv" --auto
 
 # row size
-check "row unset" 0 "" "$WARN_LONG" -- "$TMP/long.csv"
-check "row empty" 0 "" "$WARN_LONG" ZSV_MAX_ROW_SIZE= -- "$TMP/long.csv"
+check "row unset" 0 "$TMP/long-cut.csv" "$WARN_LONG" -- "$TMP/long.csv"
+check "row empty" 0 "$TMP/long-cut.csv" "$WARN_LONG" ZSV_MAX_ROW_SIZE= -- "$TMP/long.csv"
 check "row high" 0 "$TMP/long.csv" "" ZSV_MAX_ROW_SIZE=100001 -- "$TMP/long.csv"
 check "row low, overflow error" 1 "" "$ERR_LONG" ZSV_MAX_ROW_SIZE=100000 -- --overflow-error "$TMP/long.csv"
 check "row flag wins" 1 "" "$ERR_LONG" ZSV_MAX_ROW_SIZE=100001 -- -r 100000 --overflow-error "$TMP/long.csv"
