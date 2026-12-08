@@ -195,8 +195,9 @@ struct zsv_scanner {
     unsigned char *buff;
     size_t bytes_read;
     size_t row_used;
-    size_t cum_adjust; // added to cum_scanned_length before the next input read, after a returned row:
-                       // minus an inserted header row's bytes (wraps), plus a cut row's dropped bytes
+    // added to cum_scanned_length before the next input read, after a returned row: minus an inserted header
+    // row's bytes (wraps), plus a cut row's dropped bytes
+    size_t cum_adjust;
     unsigned char now;
   } pull;
 

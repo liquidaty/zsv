@@ -676,6 +676,19 @@ static const unsigned char parse_engines[] = {ZSV_MODE_COMPAT
 #endif
 };
 
+// opts to parse in from memory with the engine and a BUFF_SIZE buffer (longer rows are cut), quietly, with row as
+// the row handler
+static void mem_opts_init(struct zsv_opts *opts, unsigned char engine, struct mem_input *in, void (*row)(void *)) {
+  memset(opts, 0, sizeof(*opts));
+  opts->scan_engine = engine;
+  opts->buffsize = BUFF_SIZE;
+  opts->max_row_size = BUFF_SIZE / 2;
+  opts->errprintf = quiet_errprintf;
+  opts->read = mem_read;
+  opts->stream = in;
+  opts->row_handler = row;
+}
+
 /* ---- zsv_cum_scanned_length() after an inserted header row ---- */
 
 #define OFFSET_ROWS 700 // input over BUFF_SIZE: offsets across buffer reads
@@ -683,15 +696,19 @@ static const unsigned char parse_engines[] = {ZSV_MODE_COMPAT
 struct offset_ctx {
   zsv_parser p;
   size_t rows;
-  size_t cum[OFFSET_ROWS + 2];
+  size_t cum[OFFSET_ROWS + 2];   // zsv_cum_scanned_length() at each row
+  size_t start[OFFSET_ROWS + 2]; // that minus zsv_row_length_raw_bytes(): the row's start
+  size_t final;                  // zsv_cum_scanned_length() after the parse
 };
 
 static struct offset_ctx offset;
 
 static void offset_row(void *ctx) {
   (void)ctx;
-  if (offset.rows < sizeof(offset.cum) / sizeof(offset.cum[0]))
+  if (offset.rows < sizeof(offset.cum) / sizeof(offset.cum[0])) {
     offset.cum[offset.rows] = zsv_cum_scanned_length(offset.p);
+    offset.start[offset.rows] = offset.cum[offset.rows] - zsv_row_length_raw_bytes(offset.p);
+  }
   offset.rows++;
 }
 
@@ -708,15 +725,27 @@ static int offset_progress(void *ctx, size_t cumulative_row_count) {
 }
 #endif
 
-// stop_at: if not 0, end the parse at that row count, by the max_rows limit or (by_abort) a progress abort
-static int offset_run(unsigned char engine, enum parse_mode mode, const char *insert, size_t stop_at, int by_abort,
-                      const unsigned char *input, size_t len, struct offset_ctx *out) {
+// header and layout options for offset_run()
+struct offset_hdr {
+  unsigned rows_to_ignore, header_span;
+  char keep_empty_header_rows;
+  char fixed; // fixed-width columns ending at offsets 2 and 4
+};
+
+// hdr: header options, or NULL for none. stop_at: if not 0, end the parse at that row count, by the max_rows limit or
+// (by_abort) a progress abort
+static int offset_run(unsigned char engine, enum parse_mode mode, const char *insert, const struct offset_hdr *hdr,
+                      size_t stop_at, int by_abort, const unsigned char *input, size_t len, struct offset_ctx *out) {
   struct mem_input in = {input, len, 0};
   memset(&offset, 0, sizeof(offset));
   struct zsv_opts opts;
-  memset(&opts, 0, sizeof(opts));
-  opts.scan_engine = engine;
+  mem_opts_init(&opts, engine, &in, offset_row);
   opts.insert_header_row = insert;
+  if (hdr) {
+    opts.rows_to_ignore = hdr->rows_to_ignore;
+    opts.header_span = hdr->header_span;
+    opts.keep_empty_header_rows = hdr->keep_empty_header_rows;
+  }
   offset_abort_at = 0;
 #ifdef ZSV_EXTRAS
   if (!by_abort)
@@ -728,22 +757,22 @@ static int offset_run(unsigned char engine, enum parse_mode mode, const char *in
 #else
   (void)stop_at, (void)by_abort;
 #endif
-  opts.buffsize = BUFF_SIZE;
-  opts.max_row_size = BUFF_SIZE / 2;
-  opts.row_handler = offset_row;
-  opts.errprintf = quiet_errprintf;
-  opts.read = mem_read;
-  opts.stream = &in;
   if (!(offset.p = zsv_new(&opts)))
-    return fail("insert-offset: zsv_new");
+    return fail("offset-run: zsv_new");
+  static size_t fixed_offsets[] = {2, 4};
+  if (hdr && hdr->fixed && zsv_set_fixed_offsets(offset.p, 2, fixed_offsets) != zsv_status_ok) {
+    zsv_delete(offset.p);
+    return fail("offset-run: zsv_set_fixed_offsets");
+  }
   enum zsv_status stat = parse_all(offset.p, mode, &in, offset_pull_row);
+  offset.final = zsv_cum_scanned_length(offset.p);
   zsv_delete(offset.p);
   *out = offset;
 #ifdef ZSV_EXTRAS
   if (stop_at && stat == (by_abort ? zsv_status_cancelled : zsv_status_max_rows_read))
     return 0; // zsv_parse_more() stopped at the limit; zsv_next_row() reports done
 #endif
-  return stat == zsv_status_ok ? 0 : fail("insert-offset: parse failed");
+  return stat == zsv_status_ok ? 0 : fail("offset-run: parse failed");
 }
 
 // with an inserted header, each input row reports the input offset it reports without one; the inserted
@@ -756,9 +785,9 @@ static int test_insert_offset(void) {
     len += (size_t)snprintf((char *)input + len, sizeof(input) - len, "%d,x%d\n", r * 7, r);
   for (size_t e = 0; e < sizeof(parse_engines); e++)
     for (enum parse_mode m = PARSE_MORE; m <= PARSE_PULL; m++) {
-      struct offset_ctx plain, inserted;
-      if (offset_run(parse_engines[e], m, NULL, 0, 0, input, len, &plain) ||
-          offset_run(parse_engines[e], m, "h1,h2", 0, 0, input, len, &inserted))
+      static struct offset_ctx plain, inserted;
+      if (offset_run(parse_engines[e], m, NULL, NULL, 0, 0, input, len, &plain) ||
+          offset_run(parse_engines[e], m, "h1,h2", NULL, 0, 0, input, len, &inserted))
         return 1;
       if (plain.rows != OFFSET_ROWS || inserted.rows != OFFSET_ROWS + 1)
         return fail("insert-offset: row count");
@@ -769,10 +798,10 @@ static int test_insert_offset(void) {
           return fail("insert-offset: inserted header bytes counted as input");
 #ifdef ZSV_EXTRAS
       for (int by_abort = 0; by_abort < 2; by_abort++) {
-        struct offset_ctx one, two, first;
-        if (offset_run(parse_engines[e], m, "h1,h2", 1, by_abort, input, len, &one) ||
-            offset_run(parse_engines[e], m, "h1\nh2", 2, by_abort, input, len, &two) ||
-            offset_run(parse_engines[e], m, "h1,h2", 2, by_abort, input, len, &first))
+        static struct offset_ctx one, two, first;
+        if (offset_run(parse_engines[e], m, "h1,h2", NULL, 1, by_abort, input, len, &one) ||
+            offset_run(parse_engines[e], m, "h1\nh2", NULL, 2, by_abort, input, len, &two) ||
+            offset_run(parse_engines[e], m, "h1,h2", NULL, 2, by_abort, input, len, &first))
           return 1;
         if (one.rows != 1 || one.cum[0] != strlen("h1,h2") || two.rows != 2 || two.cum[0] != strlen("h1") ||
             two.cum[1] != strlen("h1\nh2") || first.rows != 2 || first.cum[1] != plain.cum[0])
@@ -1744,28 +1773,6 @@ static int test_collate_empty(void) {
 
 /* ---- absolute row offsets ---- */
 
-#define OFFS_MAX_ROWS 16
-
-static struct {
-  zsv_parser p;
-  size_t rows;
-  size_t start[OFFS_MAX_ROWS], end[OFFS_MAX_ROWS]; // zsv_cum_scanned_length() - raw bytes, and the getter
-} offs;
-
-static void offs_row(void *ctx) {
-  (void)ctx;
-  if (offs.rows < OFFS_MAX_ROWS) {
-    size_t cum = zsv_cum_scanned_length(offs.p);
-    offs.end[offs.rows] = cum;
-    offs.start[offs.rows] = cum - zsv_row_length_raw_bytes(offs.p);
-  }
-  offs.rows++;
-}
-
-static void offs_pull_row(void) {
-  offs_row(NULL);
-}
-
 // a header, a short row, a row of long_len bytes, short rows; eol between rows; the last row ends with eol if
 // last_eol. Returns the length
 static size_t offs_input(char *s, size_t cap, size_t long_len, int long_first, const char *eol, int last_eol) {
@@ -1779,39 +1786,16 @@ static size_t offs_input(char *s, size_t cap, size_t long_len, int long_first, c
 }
 
 /*
- * Parse input with the engine and mode (fixed: fixed-width columns), skipping rows_to_ignore rows and collating
- * header_span rows, and check each given row's offsets against the input: row k is line k + skip, starts at the
- * line's start and (unless it is cut at the buffer size) ends at the line's end; after the parse,
- * zsv_cum_scanned_length() is the input length
+ * Parse input with offset_run() and check each given row's offsets against the input: row k is line k + skip
+ * (the rows that rows_to_ignore and header_span take), starts at the line's start and (unless it is cut at the
+ * buffer size) ends at the line's end; after the parse, zsv_cum_scanned_length() is the input length
  */
 static int offs_check(const char *input, size_t len, unsigned char engine, enum parse_mode mode, int fixed,
                       unsigned rows_to_ignore, unsigned header_span) {
-  struct mem_input in = {(const unsigned char *)input, len, 0};
-  memset(&offs, 0, sizeof(offs));
-  struct zsv_opts opts;
-  memset(&opts, 0, sizeof(opts));
-  opts.scan_engine = engine;
-  opts.buffsize = BUFF_SIZE;
-  opts.max_row_size = BUFF_SIZE / 2;
-  opts.keep_empty_header_rows = 1;
-  opts.rows_to_ignore = rows_to_ignore;
-  opts.header_span = header_span;
-  opts.row_handler = offs_row;
-  opts.errprintf = quiet_errprintf;
-  opts.read = mem_read;
-  opts.stream = &in;
-  if (!(offs.p = zsv_new(&opts)))
-    return fail("offsets: zsv_new");
-  size_t fixed_offsets[] = {2, 4};
-  if (fixed && zsv_set_fixed_offsets(offs.p, 2, fixed_offsets) != zsv_status_ok) {
-    zsv_delete(offs.p);
-    return fail("offsets: zsv_set_fixed_offsets");
-  }
-  enum zsv_status stat = parse_all(offs.p, mode, &in, offs_pull_row);
-  size_t final = zsv_cum_scanned_length(offs.p);
-  zsv_delete(offs.p);
-  if (stat != zsv_status_ok)
-    return fail("offsets: parse failed");
+  static struct offset_ctx got;
+  struct offset_hdr hdr = {rows_to_ignore, header_span, 1, (char)fixed};
+  if (offset_run(engine, mode, NULL, &hdr, 0, 0, (const unsigned char *)input, len, &got))
+    return 1;
   size_t skip = rows_to_ignore + (header_span > 1 ? header_span - 1 : 0), line = 0, rows = 0;
   for (size_t pos = 0; pos < len; line++) {
     const char *nl = memchr(input + pos, '\n', len - pos);
@@ -1819,16 +1803,16 @@ static int offs_check(const char *input, size_t len, unsigned char engine, enum 
     size_t end = nl ? next - 1 - (next >= 2 + pos && input[next - 2] == '\r') : len;
     if (line >= skip) {
       size_t r = rows++;
-      if (r < OFFS_MAX_ROWS && (offs.start[r] != pos || (end - pos < BUFF_SIZE && offs.end[r] != end))) {
+      if (r < got.rows && (got.start[r] != pos || (end - pos < BUFF_SIZE && got.cum[r] != end))) {
         fprintf(stderr, "  row %zu: offsets %zu..%zu, expected %zu..%zu (fixed %d, ignore %u, span %u)\n", r,
-                offs.start[r], offs.end[r], pos, end, fixed, rows_to_ignore, header_span);
+                got.start[r], got.cum[r], pos, end, fixed, rows_to_ignore, header_span);
         return fail("offsets: wrong row offsets");
       }
     }
     pos = next;
   }
-  if (offs.rows != rows || final != len) {
-    fprintf(stderr, "  %zu rows, expected %zu; final offset %zu, expected %zu\n", offs.rows, rows, final, len);
+  if (got.rows != rows || got.final != len) {
+    fprintf(stderr, "  %zu rows, expected %zu; final offset %zu, expected %zu\n", got.rows, rows, got.final, len);
     return fail("offsets: wrong row count or final offset");
   }
   return 0;
@@ -1949,17 +1933,10 @@ static int test_collate_cut(void) {
       for (enum parse_mode m = PARSE_MORE; m <= PARSE_PULL; m++) {
         struct mem_input in = {(const unsigned char *)input, (size_t)n, 0};
         struct zsv_opts opts;
-        memset(&opts, 0, sizeof(opts));
-        opts.scan_engine = parse_engines[e];
-        opts.buffsize = BUFF_SIZE;
-        opts.max_row_size = BUFF_SIZE / 2;
+        mem_opts_init(&opts, parse_engines[e], &in, coll_row);
         opts.header_span = cases[c].span;
         opts.rows_to_ignore = cases[c].ignore;
         opts.insert_header_row = cases[c].insert;
-        opts.row_handler = coll_row;
-        opts.errprintf = quiet_errprintf;
-        opts.read = mem_read;
-        opts.stream = &in;
         coll.len = 0;
         coll.log[0] = '\0';
         if (!(coll.p = zsv_new(&opts)))

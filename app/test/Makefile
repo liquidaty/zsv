@@ -116,11 +116,10 @@ ifneq ($(ZSV_EXTRAS),)
 endif
 TESTS+=test-rename-select
 TESTS+=test-quoted-nonstandard
-TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit
+TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-header-row-limit test-header-span-cut
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
-TESTS+=test-header-span-cut
 TESTS+=test-tab-auto-recognize
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a

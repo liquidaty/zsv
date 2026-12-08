@@ -306,11 +306,14 @@ void zsv_abort(zsv_parser);
 ZSV_EXPORT size_t zsv_scanned_length(zsv_parser);
 
 /**
- * @return cumulative number of input bytes scanned across all requests by this parser, including the
- * bytes of a row cut for exceeding the buffer; after zsv_finish(), the total input length. A row inserted
- * by opts.insert_header_row is not input: its bytes are not counted, and the value inside its row
- * handler (or, for zsv_next_row() and for a parse that reads no input, until the next input is read)
- * is not an input position. Where size_t is 32 bits (e.g. wasm32), the value wraps past 4 GiB of input
+ * @return cumulative number of input bytes scanned across all requests by this parser. The count includes
+ * the bytes of a row cut for exceeding the buffer, and after zsv_finish() it is the total input length.
+ *
+ * A row inserted by opts.insert_header_row is not input: its bytes are not counted, and the value inside its
+ * row handler (or, for zsv_next_row() and for a parse that reads no input, until the next input is read) is
+ * not an input position.
+ *
+ * Where size_t is 32 bits (e.g. wasm32), the value wraps past 4 GiB of input.
  */
 ZSV_EXPORT size_t zsv_cum_scanned_length(zsv_parser parser);
 
