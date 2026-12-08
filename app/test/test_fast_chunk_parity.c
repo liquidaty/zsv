@@ -28,8 +28,10 @@
 #include <zsv/utils/rng.h>
 
 #define MAX_CHUNK 300
-#define RANDOM_MAX_LEN 400 // longer than several 64-byte blocks, so rows cross blocks and chunks
+#define RANDOM_MAX_LEN 400    // longer than several 64-byte blocks, so rows cross blocks and chunks
+#define CUT_THEN_ROW_LEN 5000 // one row longer than the smallest buffer, then a short row
 #define CUT_ROW_LEN (2 * ZSV_MIN_SCANNER_BUFFSIZE + 1000) // cut twice by the smallest buffer
+#define STREAM_READ_SIZE 61                               // the streaming run's largest read, under one 64-byte block
 #define MAX_REPORTED 20                                   // stop the random run after this many mismatched runs
 #define EXIT_MISMATCH 1
 #define EXIT_SETUP 2
@@ -72,12 +74,32 @@ struct run {
   unsigned char engine;
   char cut; // smallest buffer, with malformed-UTF-8 repair: rows cut at the buffer reach overflow_row_handler
   struct out out;
+  struct out handler_lens;    // MODE_CELL_HANDLER: the length of each cell_handler call in the current row
+  char last_quoted;           // the quoted flag of the last cell of the last row
+  const unsigned char *input; // streaming run: the input, the bytes read so far and the largest read
+  size_t input_len, input_read, read_size;
 };
+
+static int handler_mismatches; // rows whose cell_handler calls differ from their stored cells
 
 static struct run *overflow_run; // overflow_row_handler is passed the parser, not ctx
 
 static void cell_handler(void *ctx, unsigned char *s, size_t n) {
-  (void)ctx, (void)s, (void)n;
+  (void)s;
+  out_add(&((struct run *)ctx)->handler_lens, &n, sizeof(n));
+}
+
+/* zsv_parse_more() input: at most read_size bytes per call */
+static size_t stream_read(void *restrict buff, size_t n, size_t size, void *restrict stream) {
+  struct run *r = stream;
+  size_t want = n * size, left = r->input_len - r->input_read;
+  if (want > left)
+    want = left;
+  if (want > r->read_size)
+    want = r->read_size;
+  memcpy(buff, r->input + r->input_read, want);
+  r->input_read += want;
+  return want;
 }
 
 /* the parser's warnings (e.g. skipped empty header rows) are the same for both engines */
@@ -92,8 +114,20 @@ static void append_row(struct run *r, char overflow) {
   const char *start = overflow ? "overflow[" : "[";
   out_add(&r->out, start, strlen(start));
   size_t n = r->mode == MODE_SKIP ? 0 : zsv_cell_count(r->parser);
+  // cell_handler sees each stored cell once, with its length. Cut rows are excluded (its pieces skip it)
+  if (r->mode == MODE_CELL_HANDLER && !r->cut) {
+    const size_t *lens = (const size_t *)(const void *)r->handler_lens.s;
+    char same = r->handler_lens.len == n * sizeof(*lens);
+    for (size_t i = 0; same && i < n; i++)
+      same = lens[i] == zsv_get_cell(r->parser, i).len;
+    if (!same)
+      handler_mismatches++;
+  }
+  r->handler_lens.len = 0;
   for (size_t i = 0; i < n; i++) {
     struct zsv_cell c = zsv_get_cell(r->parser, i);
+    if (!overflow && i + 1 == n)
+      r->last_quoted = c.quoted;
     if (i)
       out_add(&r->out, "|", 1);
     size_t at = r->out.len;
@@ -123,7 +157,10 @@ static void overflow_row_handler(void *parser) {
   append_row(overflow_run, 1);
 }
 
-static enum zsv_status parse(struct run *r, unsigned char engine, const unsigned char *in, size_t len, size_t chunk) {
+/* parses in with zsv_parse_bytes() in pieces of chunk bytes or, with stream set, with zsv_parse_more() reading at
+ * most chunk bytes at a time */
+static enum zsv_status parse(struct run *r, unsigned char engine, const unsigned char *in, size_t len, size_t chunk,
+                             char stream) {
   struct zsv_opts opts;
   memset(&opts, 0, sizeof opts);
   opts.scan_engine = r->engine = engine;
@@ -142,7 +179,12 @@ static enum zsv_status parse(struct run *r, unsigned char engine, const unsigned
     opts.overflow_row_handler = overflow_row_handler;
     overflow_run = r;
   }
-  r->out.len = 0;
+  if (stream) {
+    r->input = in, r->input_len = len, r->input_read = 0, r->read_size = chunk;
+    opts.read = stream_read;
+    opts.stream = r;
+  }
+  r->out.len = r->handler_lens.len = 0;
   if (!(r->parser = zsv_new(&opts))) {
     fprintf(stderr, "Unable to create parser\n");
     exit(EXIT_SETUP);
@@ -150,8 +192,14 @@ static enum zsv_status parse(struct run *r, unsigned char engine, const unsigned
   if (r->mode == MODE_SKIP)
     zsv_set_skip_cells(r->parser, 1);
   enum zsv_status stat = zsv_status_ok;
-  for (size_t off = 0; off < len && stat == zsv_status_ok; off += chunk)
-    stat = zsv_parse_bytes(r->parser, in + off, len - off < chunk ? len - off : chunk);
+  if (stream) {
+    while ((stat = zsv_parse_more(r->parser)) == zsv_status_ok)
+      ;
+    if (stat == zsv_status_no_more_input)
+      stat = zsv_status_ok;
+  } else
+    for (size_t off = 0; off < len && stat == zsv_status_ok; off += chunk)
+      stat = zsv_parse_bytes(r->parser, in + off, len - off < chunk ? len - off : chunk);
   if (stat == zsv_status_ok)
     stat = zsv_finish(r->parser);
   zsv_delete(r->parser);
@@ -185,15 +233,19 @@ static int check_input(const char *label, const unsigned char *in, size_t len, c
   for (size_t d = 0; d < sizeof(delimiters); d++)
     for (enum mode m = 0; m < MODE_COUNT; m++) {
       struct run want = {.mode = m, .delimiter = delimiters[d], .cut = cut}, got = want;
-      enum zsv_status want_stat = parse(&want, ZSV_SCAN_ENGINE_COMPAT, in, len, len ? len : 1);
+      enum zsv_status want_stat = parse(&want, ZSV_SCAN_ENGINE_COMPAT, in, len, len ? len : 1, 0);
       size_t max_chunk = len < MAX_CHUNK ? len : MAX_CHUNK;
-      for (size_t chunk = 1; chunk <= max_chunk; chunk++) {
-        enum zsv_status got_stat = parse(&got, ZSV_SCAN_ENGINE_FAST, in, len, chunk);
+      // chunk sizes 1 to max_chunk through zsv_parse_bytes(), then one zsv_parse_more() run
+      for (size_t chunk = 1; chunk <= max_chunk + 1; chunk++) {
+        char stream = chunk > max_chunk;
+        enum zsv_status got_stat =
+          parse(&got, ZSV_SCAN_ENGINE_FAST, in, len, stream ? STREAM_READ_SIZE : chunk, stream);
         if (got_stat != want_stat || got.out.len != want.out.len ||
             (want.out.len && memcmp(got.out.s, want.out.s, want.out.len))) {
           bad++;
-          printf("MISMATCH %s delimiter=%d mode=%s chunk=%zu status compat=%d fast=%d\n", label, delimiters[d],
-                 mode_name[m], chunk, (int)want_stat, (int)got_stat);
+          printf("MISMATCH %s delimiter=%d mode=%s %s=%zu status compat=%d fast=%d\n", label, delimiters[d],
+                 mode_name[m], stream ? "read" : "chunk", stream ? (size_t)STREAM_READ_SIZE : chunk, (int)want_stat,
+                 (int)got_stat);
           if (verbose) {
             printf("--- compat\n");
             print_escaped(want.out.s, want.out.len);
@@ -204,6 +256,8 @@ static int check_input(const char *label, const unsigned char *in, size_t len, c
       }
       free(want.out.s);
       free(got.out.s);
+      free(want.handler_lens.s);
+      free(got.handler_lens.s);
     }
   if (bad && verbose) {
     printf("INPUT %s: ", label);
@@ -231,6 +285,32 @@ static const char *cases[] = {
   "h\n\"a,b\"",                              /* the same in the second row */
   "x;\"a;b\",\"c,d\"",                       /* quoted cells holding ';' and ',', no row end */
 };
+
+/*
+ * After a cut row, compat scans the rest of the buffer while the fast engine stays selected. An unquoted last
+ * cell holding a comma, at the end of input under a tab delimiter, must keep the quoting flag compat gives it.
+ * Returns the number of failed runs
+ */
+static int check_cut_then_row(void) {
+  static unsigned char in[CUT_THEN_ROW_LEN + 32];
+  size_t len = (size_t)snprintf((char *)in, sizeof(in), "h1\th2\n1\t");
+  for (; len < CUT_THEN_ROW_LEN; len++)
+    in[len] = 'a';
+  static const char tail[] = "\nm,n\tx,y";
+  memcpy(in + len, tail, sizeof(tail) - 1);
+  len += sizeof(tail) - 1;
+  int bad = check_input("cut-then-row", in, len, 1);
+  for (size_t chunk = 1; chunk <= MAX_CHUNK; chunk++) {
+    struct run r = {.mode = MODE_CELLS, .delimiter = '\t', .cut = 1};
+    if (parse(&r, ZSV_SCAN_ENGINE_FAST, in, len, chunk, 0) != zsv_status_ok || !r.last_quoted) {
+      bad++;
+      printf("MISMATCH cut-then-row chunk=%zu: last cell quoted=%d, expected nonzero\n", chunk, (int)r.last_quoted);
+    }
+    free(r.out.s);
+    free(r.handler_lens.s);
+  }
+  return bad;
+}
 
 /* returns the number of mismatched runs, up to about MAX_REPORTED */
 static int check_random(unsigned long iterations, unsigned seed) {
@@ -295,13 +375,17 @@ int main(int argc, char *argv[]) {
   }
   { // a row cut twice at the buffer, ending without a row end in a cell with a malformed UTF-8 byte
     static unsigned char in[CUT_ROW_LEN + 16];
-    size_t len = (size_t)snprintf((char *)in, sizeof(in), "h1,h2\n1,");
+    static const char header[] = "h1,h2\n";
+    size_t len = (size_t)snprintf((char *)in, sizeof(in), "%s1,", header);
     for (; len < CUT_ROW_LEN; len++)
       in[len] = (unsigned char)('a' + len % 26);
+    // the last piece starts with a quote, which compat stores as data at a cut (flagged EMBEDDED)
+    in[sizeof(header) - 1 + 2 * ZSV_MIN_SCANNER_BUFFSIZE] = '"';
     static const char tail[] = ",x\xffy";
     memcpy(in + len, tail, sizeof(tail) - 1);
     bad += check_input("cut-row", in, len + sizeof(tail) - 1, 1);
   }
+  bad += check_cut_then_row();
   if (argi < argc && !strcmp(argv[argi], "-r")) {
     if (argi + 2 >= argc) {
       fprintf(stderr, "-r needs <iterations> <seed>\n");
@@ -320,6 +404,9 @@ int main(int argc, char *argv[]) {
     bad += check_input(argv[argi], buf, len, 0);
     free(buf);
   }
+  if (handler_mismatches)
+    printf("%d rows whose cell_handler calls differ from their cells\n", handler_mismatches);
+  bad += handler_mismatches;
   if (bad)
     printf("%d mismatched runs\n", bad);
   return bad ? EXIT_MISMATCH : 0;

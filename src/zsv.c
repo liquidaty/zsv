@@ -666,9 +666,11 @@ finish:
       if (scanner->scanned_length > scanner->cell_start ||
           (scanner->scanned_length == scanner->cell_start && scanner->row.used)) {
 #ifdef ZSV_FAST_PARSER_AVAILABLE
-        // a cell the fast engine scanned has no quote flags: store it raw, as its loop stores cells, so that
-        // cell_dl() does not flag a comma in it for quoting (zsv_cell_is_raw_quoted() needs quoted 0)
-        if (scanner->mode == ZSV_MODE_DELIM_FAST && !scanner->quoted && !scanner->buffer_exceeded)
+        // detects a closed quoted cell the fast engine scanned: it starts with a quote and has no quote flags
+        // (compat flags every cell that starts with a quote). Store it raw, as the fast loop stores its cells:
+        // cell_dl() would flag a comma in it for quoting, and zsv_cell_is_raw_quoted() needs quoted 0
+        if (scanner->mode == ZSV_MODE_DELIM_FAST && !scanner->quoted && !scanner->buffer_exceeded &&
+            scanner->scanned_length > scanner->cell_start && scanner->buff.buff[scanner->cell_start] == '"')
           fast_store_cell_slow(scanner, scanner->buff.buff + scanner->cell_start,
                                scanner->scanned_length - scanner->cell_start);
         else
