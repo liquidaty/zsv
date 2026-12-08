@@ -116,6 +116,7 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   struct zsv_opts opts = {0};
   opts.max_columns = cdata->opts->max_columns;
   opts.max_row_size = cdata->opts->max_row_size;
+  opts.buffsize = cdata->opts->buffsize; // the main parser's: where rows are cut, and the limit on --fixed offsets
   opts.delimiter = cdata->opts->delimiter;
   opts.no_quotes = cdata->opts->no_quotes;
   opts.verbose = cdata->opts->verbose;
@@ -168,8 +169,10 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   data.end_offset_limit = cdata->end_offset - cdata->start_offset; // set chunk boundary
   data.parser = zsv_new(&opts);
 
-  // process
-  enum zsv_status status = zsv_status_ok;
+  // process, with the main parser's --fixed or --fixed-auto offsets
+  enum zsv_status fixed_stat =
+    data.fixed.count ? zsv_set_fixed_offsets(data.parser, data.fixed.count, data.fixed.offsets) : zsv_status_ok;
+  enum zsv_status status = fixed_stat;
   while (status == zsv_status_ok && !zsv_signal_interrupted && !data.cancelled)
     status = zsv_parse_more(data.parser);
 
@@ -196,7 +199,8 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
     wstat = zsv_writer_status_error;
 #endif
   cdata->actual_next_row_start = data.next_row_start + cdata->start_offset;
-  cdata->status = data.out_of_memory              ? zsv_status_memory
+  cdata->status = fixed_stat != zsv_status_ok     ? fixed_stat
+                  : data.out_of_memory            ? zsv_status_memory
                   : wstat == zsv_writer_status_ok ? zsv_status_ok
                                                   : zsv_status_error;
   return NULL;

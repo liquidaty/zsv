@@ -2,7 +2,8 @@
 # Regression tests for applying overwrites (-1, echo --overwrite):
 # - cells read in any order or more than once get their overwrite: select with reordered or repeated columns,
 #   select -s / --regex-search (which read each row twice), under both engines and the pull parser
-# - fixed-width input (--fixed): each row gets its own overwrites, a cut row's warning names its row
+# - fixed-width input (--fixed): each row gets its own overwrites, a cut row's warning names its row; -L counts
+#   the rows CSV input would (the header, a skipped -R row, a cut row once)
 # - row 0 is the header row after -R (also with --keep-blank-headers or --fixed), skipped blank rows and merged
 #   header rows (-d)
 # - a CSV overwrite source: blank rows and rows with an invalid row or column are skipped; columns within a row may
@@ -94,6 +95,15 @@ mn,o
 ' 'Warning: row 1 truncated
 Warning: row 4 truncated
 ' select --fixed 2,4 -r 1024 -B 4096 cut.txt
+# -L counts rows as for CSV: the header, and a cut row once
+check_err "fixed limit" 'name,H
+al,1
+' '' select --fixed 5,9 -1 -L 2 f.txt
+check_err "fixed cut rows limit" 'ab,c
+xx,xx
+ef,g
+' 'Warning: row 1 truncated
+' select --fixed 2,4 -r 1024 -B 4096 -L 3 cut.txt
 
 # row 0 is the header row: after -R, after skipped blank rows, and for merged header rows
 printf 'junk\na,b\n1,2\n' > r.csv
@@ -110,6 +120,9 @@ check_err "skip-head fixed" 'name,val
 R1,1
 bo,2
 ' '' select --fixed 5,9 -1 -R 1 rf.txt
+check_err "skip-head fixed limit" 'name,val
+R1,1
+' '' select --fixed 5,9 -1 -R 1 -L 3 rf.txt
 printf '\n\na,b\n1,2\n' > blank.csv
 add blank.csv B1 H B2 Q
 check_err "skipped blank rows" 'a,H

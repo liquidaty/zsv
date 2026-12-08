@@ -532,21 +532,27 @@ zsv_parser zsv_new(struct zsv_opts *opts) {
   return scanner;
 }
 
+/*
+ * Fixed-width mode at end of input: the row after the last row end, if any (it holds no CR or LF: the scan ended a
+ * row at each). zsv_parse_bytes() leaves it at [row_start, old_bytes_read); scanner_pre_parse(), at a read that found
+ * no more input, moved it to [0, partial_row_length)
+ */
+static enum zsv_status zsv_finish_fixed(struct zsv_scanner *scanner) {
+  size_t row_end = scanner->old_bytes_read ? scanner->old_bytes_read : scanner->partial_row_length;
+  if (row_end > scanner->row_start && row_fx_counted(scanner, scanner->buff.buff, scanner->row_start, row_end)) {
+    enum zsv_status stat = zsv_fixed_stop_status(scanner);
+    return stat == zsv_status_cancelled ? zsv_cancelled_status(scanner) : stat;
+  }
+  return zsv_status_ok;
+}
+
 ZSV_EXPORT
 enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
   enum zsv_status stat = zsv_status_ok;
   if (!scanner)
     return zsv_status_error;
   size_t cell_end = scanner->scanned_length; // the last cell's end; the EOF fix-up below may move it
-  if (!scanner->abort) {
-    if (scanner->mode == ZSV_MODE_FIXED) {
-      if (scanner->partial_row_length && memchr("\n\r", scanner->buff.buff[scanner->partial_row_length - 1], 2))
-        scanner->partial_row_length--;
-      if (scanner->partial_row_length && row_fx(scanner, scanner->buff.buff, 0, scanner->partial_row_length))
-        return zsv_cancelled_status(scanner);
-      return zsv_status_ok;
-    }
-
+  if (!scanner->abort && scanner->mode != ZSV_MODE_FIXED) {
     /* EOF fix-up: if we ran out of input while still inside an unclosed
      * quoted cell, virtually close it so cell_dl sees a consistent state.
      * `pending` is the cell length signaled by whichever counter is set:
@@ -662,7 +668,9 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
 finish:
   if (!scanner->finished) {
     scanner->finished = 1;
-    if (!scanner->abort) {
+    if (!scanner->abort && scanner->mode == ZSV_MODE_FIXED)
+      stat = zsv_finish_fixed(scanner);
+    else if (!scanner->abort) {
       // at cell_start: an empty last cell after a delimiter (a stored cell), or nothing after a row end
       if (cell_end > scanner->cell_start || (cell_end == scanner->cell_start && scanner->row.used)) {
 #ifdef ZSV_FAST_PARSER_AVAILABLE

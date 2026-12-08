@@ -65,9 +65,9 @@ endif
 help:
 	@echo "# targets:"
 	@echo "#    make test # run all tests"
-	@echo "#    make test-parallel-N # run one test, N = 1 to 9"
+	@echo "#    make test-parallel-N # run one test, N = 1 to 10"
 
-test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8 test-parallel-9
+test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8 test-parallel-9 test-parallel-10
 
 test-parallel-1: $(SELECT_EXE) ../worldcitiespop_mil.csv
 	@${TEST_INIT}
@@ -170,6 +170,28 @@ test-parallel-9: $(SELECT_EXE) $(COUNT_EXE) ../worldcitiespop_mil.csv
 	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel || exit 1; \
 	done; done) && ${TEST_PASS} || ${TEST_FAIL}
 	@rm -f ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
+
+# select --fixed / --fixed-auto -j N gives the serial output: every chunk parses fixed-width. LF and CRLF row
+# ends, with blank rows. With -B, each chunk's buffer is the main parser's: rows over the default buffer size are
+# not cut, and a --fixed offset past it is accepted
+test-parallel-10: $(SELECT_EXE)
+	@${TEST_INIT}
+	@awk 'BEGIN { print "name val"; for (i = 0; i < 400000; i++) { printf "%-5s%-4d\n", "n" (i % 1000), i % 10000; \
+	  if (i % 7 == 0) print "" } }' > ${TMP_DIR}/$@.txt
+	@sed 's/$$/\r/' ${TMP_DIR}/$@.txt > ${TMP_DIR}/$@.crlf.txt
+	@(for f in ${TMP_DIR}/$@.txt ${TMP_DIR}/$@.crlf.txt; do for o in "--fixed 5,9" "--fixed-auto"; do \
+	  ${SELECT_EXE} $$o $$f > ${TMP_DIR}/$@.serial || exit 1; \
+	  ${SELECT_EXE} $$o -j 3 $$f > ${TMP_DIR}/$@.parallel || exit 1; \
+	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel || exit 1; \
+	done; done) && ${TEST_PASS} || ${TEST_FAIL}
+	@awk 'BEGIN { for (i = 0; i < 400; i++) { printf "%d,", i; \
+	  if (i % 20 == 0) for (k = 0; k < 20000; k++) printf "abcdefghij"; print "" } }' > ${TMP_DIR}/$@.long.txt
+	@(for o in "" "--fixed 5,150000"; do \
+	  ${SELECT_EXE} -B 1048576 $$o ${TMP_DIR}/$@.long.txt > ${TMP_DIR}/$@.serial || exit 1; \
+	  ${SELECT_EXE} -B 1048576 $$o -j 2 ${TMP_DIR}/$@.long.txt > ${TMP_DIR}/$@.parallel || exit 1; \
+	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
+	@rm -f ${TMP_DIR}/$@.txt ${TMP_DIR}/$@.crlf.txt ${TMP_DIR}/$@.long.txt ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
 
 clean:
 	rm -rf ${TMP_DIR}

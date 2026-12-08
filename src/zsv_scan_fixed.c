@@ -28,10 +28,39 @@ static inline char row_fx(struct zsv_scanner *scanner, unsigned char *buff, size
   return scanner->abort;
 }
 
-// Not inlined: inside zsv_scan() its code changed the register allocation of the fast engine there, costing
-// --parser fast about 0.8% more instructions
-ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, unsigned char *buff,
-                                                   size_t bytes_read) {
+/*
+ * row_fx(), then the row count toward max_rows, as row_dl() counts: every row, header phases included
+ */
+static char row_fx_counted(struct zsv_scanner *scanner, unsigned char *buff, size_t row_start, size_t row_end) {
+  char abort = row_fx(scanner, buff, row_start, row_end);
+#ifdef ZSV_EXTRAS
+  if (++scanner->progress.cum_row_count == scanner->progress.max_rows)
+    scanner->abort = abort = 1;
+#endif
+  return abort;
+}
+
+/*
+ * The status of a parse that row_fx_counted() stopped: zsv_status_max_rows_read at the max_rows limit (also after an
+ * abort in that row, as row_dl()), else zsv_status_cancelled
+ */
+ZSV_NOINLINE ZSV_COLD static enum zsv_status zsv_fixed_stop_status(const struct zsv_scanner *scanner) {
+#ifdef ZSV_EXTRAS
+  if (scanner->progress.max_rows && scanner->progress.cum_row_count == scanner->progress.max_rows)
+    return zsv_status_max_rows_read;
+#else
+  (void)scanner;
+#endif
+  return zsv_status_cancelled;
+}
+
+/*
+ * The fixed-width scan loop. count_rows (a constant in each caller) selects row_fx_counted(), so that without
+ * max_rows a row costs only row_fx()
+ */
+__attribute__((always_inline)) static inline enum zsv_status zsv_scan_fixed_rows(struct zsv_scanner *scanner,
+                                                                                 unsigned char *buff, size_t bytes_read,
+                                                                                 const char count_rows) {
   bytes_read += scanner->partial_row_length;
   unsigned char c;
   size_t bytes_chunk_end = bytes_read >= sizeof(zsv_uc_vector) ? bytes_read - sizeof(zsv_uc_vector) + 1 : 0;
@@ -76,14 +105,16 @@ ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, 
       } else {
         // this is a row end
         scanner->scanned_length = i;
-        if (VERY_UNLIKELY(row_fx(scanner, buff, scanner->row_start, i)))
-          return zsv_status_cancelled; // abort
+        if (VERY_UNLIKELY(count_rows ? row_fx_counted(scanner, buff, scanner->row_start, i)
+                                     : row_fx(scanner, buff, scanner->row_start, i)))
+          return count_rows ? zsv_fixed_stop_status(scanner) : zsv_status_cancelled;
         scanner->row_start = i + 1;
       }
     } else if (UNLIKELY(c == '\r')) {
       scanner->scanned_length = i;
-      if (VERY_UNLIKELY(row_fx(scanner, buff, scanner->row_start, i)))
-        return zsv_status_cancelled;
+      if (VERY_UNLIKELY(count_rows ? row_fx_counted(scanner, buff, scanner->row_start, i)
+                                   : row_fx(scanner, buff, scanner->row_start, i)))
+        return count_rows ? zsv_fixed_stop_status(scanner) : zsv_status_cancelled;
       scanner->row_start = i + 1;
     }
   }
@@ -96,4 +127,22 @@ ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, 
   // of all rows parsed thus far are still available until that next call
   scanner->old_bytes_read = bytes_read;
   return zsv_status_ok;
+}
+
+#ifdef ZSV_EXTRAS
+ZSV_NOINLINE static enum zsv_status zsv_scan_fixed_counted(struct zsv_scanner *scanner, unsigned char *buff,
+                                                           size_t bytes_read) {
+  return zsv_scan_fixed_rows(scanner, buff, bytes_read, 1);
+}
+#endif
+
+// Not inlined: inside zsv_scan() its code changed the register allocation of the fast engine there, costing
+// --parser fast about 0.8% more instructions
+ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, unsigned char *buff,
+                                                   size_t bytes_read) {
+#ifdef ZSV_EXTRAS
+  if (VERY_UNLIKELY(scanner->progress.max_rows))
+    return zsv_scan_fixed_counted(scanner, buff, bytes_read);
+#endif
+  return zsv_scan_fixed_rows(scanner, buff, bytes_read, 0);
 }
