@@ -167,7 +167,7 @@ static enum zsv_status zsv_echo_parse(zsv_parser parser) {
   enum zsv_status finish_stat = zsv_finish(parser);
   if (stat == zsv_status_overflow || finish_stat == zsv_status_overflow)
     return zsv_status_overflow;
-  return stat == zsv_status_memory || stat == zsv_status_error ? stat : zsv_status_ok;
+  return zsv_parse_failed(stat) ? stat : zsv_status_ok;
 }
 
 static int zsv_echo_usage(void) {

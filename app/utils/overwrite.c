@@ -248,7 +248,10 @@ static enum zsv_status zsv_overwrite_init_sqlite3(struct zsv_overwrite_ctx *ctx,
     ok = 1;
   } else if (len > strlen(".sqlite3") && !strcmp(source + len - strlen(".sqlite3"), ".sqlite3")) {
     ctx->sqlite3.filename = strdup(source);
-    ctx->sqlite3.sql = "select * from overwrites order by row, column";
+    // rows in unsigned order: a row above INT64_MAX is stored as the negative int64 with the same bits, so those come
+    // last. Each half is a range of the (row, column) index, so neither needs a sort
+    ctx->sqlite3.sql = "select * from (select * from overwrites where row >= 0 order by row, column) "
+                       "union all select * from (select * from overwrites where row < 0 order by row, column)";
     ok = 1;
   }
 

@@ -911,12 +911,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         err = data.cancelled = zsv_printerr(1, "Unable to create csv parser");
       else {
         zsv_set_scan_filter(handle, zsv_filter_write, tmp_f);
-        enum zsv_status status;
+        enum zsv_status status = zsv_status_ok;
         while (!data.cancelled && !zsv_signal_interrupted && (status = zsv_parse_more(handle)) == zsv_status_ok)
           ;
         zsv_finish(handle);
         zsv_delete(handle);
-        if (fflush(tmp_f))
+        if (zsv_parse_failed(status))
+          err = data.cancelled = 1;
+        else if (fflush(tmp_f))
           err = data.cancelled = zsv_printerr(1, "Unable to write to temporary file %s", tmp_fn);
         rewind(tmp_f);
       }

@@ -198,9 +198,13 @@ static void *zsvsheet_run_buffer_transformation(void *arg) {
   uib->write_done = 1;
   zsv_index_commit_rows(uib->index);
   uib->index_ready = 1;
-  // end the "(working) " note, but only while it is still this worker's: a newer status took
-  // ownership when it replaced (and freed) the note
-  if (uib->status_owner == zsvsheet_status_owner_transformation)
+  if (zsv_parse_failed(zst)) { // e.g. the overwrite source (-1) failed: say the result is short
+    zsvsheet_ui_buffer_status_clear_locked(uib);
+    uib->status = strdup("Error: the input stopped early; the result is incomplete ");
+    uib->status_set_ms = uib->status ? zsv_now_ms() : 0;
+  } else if (uib->status_owner == zsvsheet_status_owner_transformation)
+    // end the "(working) " note, but only while it is still this worker's: a newer status took
+    // ownership when it replaced (and freed) the note
     zsvsheet_ui_buffer_status_clear_locked(uib);
   pthread_mutex_unlock(mutex);
 

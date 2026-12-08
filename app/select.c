@@ -888,7 +888,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     while (p_stat == zsv_status_ok && !zsv_signal_interrupted && !data.cancelled)
       p_stat = zsv_parse_more(data.parser);
     // the parse stopped on an error (e.g. an overwrite source that could not supply an entry), which it printed
-    if ((p_stat == zsv_status_memory || p_stat == zsv_status_error) && stat == zsv_status_ok)
+    if (zsv_parse_failed(p_stat) && stat == zsv_status_ok)
       stat = p_stat;
 
     if (p_stat == zsv_status_no_more_input) {

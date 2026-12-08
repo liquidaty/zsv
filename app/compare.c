@@ -802,6 +802,7 @@ static int zsv_compare_cell(void *ctx, struct zsv_cell c1, struct zsv_cell c2, v
 static enum zsv_compare_status zsv_compare_advance(struct zsv_compare_data *data) {
   // advance each input (if not row_loaded) to their next row
   char got = 0;
+  char failed = 0; // an input whose parse stopped on an error
   for (unsigned i = 0; i < data->input_count; i++) {
     struct zsv_compare_input *input = &data->inputs[i];
     if (input->done)
@@ -811,15 +812,20 @@ static enum zsv_compare_status zsv_compare_advance(struct zsv_compare_data *data
       got = 1;
       continue;
     }
-    if (data->next_row(input) != zsv_status_row)
+    enum zsv_status stat = data->next_row(input);
+    if (stat != zsv_status_row) {
       input->done = 1;
-    else {
+      if (zsv_parse_failed(stat))
+        failed = 1;
+    } else {
       for (unsigned idx = 0; idx < input->key_count; idx++)
         input->keys[idx].value = data->get_cell(input, input->keys[idx].col_ix);
       input->row_loaded = 1;
       got = 1;
     }
   }
+  if (failed)
+    return zsv_compare_status_error;
   return got ? zsv_compare_status_ok : zsv_compare_status_no_more_input;
 }
 

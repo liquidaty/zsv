@@ -13,6 +13,8 @@
 # - bulk operations save all of their entries or none, and name the entry that failed; bulk-add stores no entry for
 #   a skipped row; an entry's old value (the file's "old value" column, else --old-value) must match the value of
 #   its target cell; a sqlite3 bulk file is read on its own connection
+# - a saved overwrite source (-1) applies in unsigned row order; one that fails on an entry fails each command that
+#   reads with it
 # - an empty or NULL overwrite value is a value
 #
 # Usage: overwrite-apply.sh <bin_dir> <tmp_dir> <exe suffix> [runner] (see lib-regress.sh)
@@ -355,14 +357,71 @@ check_fail "bulk-add from sqlite3, conflict" - 'Value already exists at row 0 an
 Saved no entries from .zsv/data/u.csv/overwrite.sqlite3: its entry for row 0, column 1 failed
 ' overwrite from-db.csv bulk-add .zsv/data/u.csv/overwrite.sqlite3
 
-# indexes above INT64_MAX are distinct entries, from a file out of row order too
+# indexes above INT64_MAX are distinct entries, from a file out of row order too; list shows them in unsigned order
 check_err "bulk-add indexes above INT64_MAX" '' '' overwrite h.csv bulk-add h-src.csv
 check_err "bulk-add indexes above INT64_MAX: list" 'row,column,value,timestamp,author
+1,1,one,,
 9223372036854775808,1,big1,,
 9223372036854775809,1,big2,,
 18446744073709551615,0,max,,
-1,1,one,,
 ' '' overwrite h.csv list
+# the saved overwrites apply in unsigned row order too: the rows above INT64_MAX come after row 1
+check_err "bulk-add indexes above INT64_MAX: apply" 'a,b
+1,one
+' '' echo --apply-overwrites h.csv
+check_err "bulk-add indexes above INT64_MAX: select -1" 'a,b
+1,one
+' '' select -1 h.csv
+
+### a saved overwrite source (-1) that fails on an entry fails each command that reads with it
+
+# the saved "overwrites" is a view whose value fails with "integer overflow" (abs() of the lowest integer) at the
+# entry "bad": the first entry of first.csv, and the second of mid.csv. The (row, column) index lets the source read
+# the view an entry at a time, so mid.csv fails after its first data row
+if [ -n "$RUN" ] || ! command -v sqlite3 > /dev/null; then
+  echo "  overwrite-apply: failing -1 source checks skipped (no sqlite3 command)"
+else
+  for f in first mid; do
+    printf 'k,b\n1,2\n3,4\n5,6\n' > "$f.csv"
+    if [ "$f" = first ]; then
+      entries="(1, 1, 'bad', null, null)"
+    else
+      entries="(1, 1, 'ok', null, null), (2, 1, 'bad', null, null)"
+    fi
+    mkdir -p ".zsv/data/$f.csv"
+    sqlite3 ".zsv/data/$f.csv/overwrite.sqlite3" "create table ow(row integer, column integer, value string,
+      timestamp varchar(25), author varchar(25)); create unique index ow_uix on ow(row, column);
+      insert into ow values $entries; create view overwrites as select row, column, case when value = 'bad'
+      then abs(-9223372036854775807 - 1 - row * 0) else value end as value, timestamp, author from ow"
+  done
+  # a sheet that does not fail would wait for keys: perl ends any command after 20 s (exit 142)
+  ALARM=
+  command -v perl > /dev/null && ALARM="perl -e alarm(20);exec(@ARGV)"
+  # mid.csv: the commands whose output uses the overwrites. count, desc and flatten load none past the first
+  for args in 'select -1 F' 'select-pull -1 F' 'echo -1 F' '2json -1 F' '2toon -1 F' '2tsv -1 F' 'check -1 F' \
+    'pretty -1 F' 'serialize -1 F' 'stack -1 F F' 'paste -1 F F' 'compare -1 F F' '2db -1 -o out.db F' 'sheet -1 F' \
+    'count -1 F' 'count-pull -1 F' 'desc -1 F' 'flatten -1 F --row-id k --col-name b -V b'; do
+    for f in first mid; do
+      case "$f $args" in "mid count"* | "mid desc"* | "mid flatten"*) continue ;; esac
+      # shellcheck disable=SC2046 # one command's words
+      set -- $(echo "$args" | sed "s/F/$f.csv/g")
+      cmd=$1
+      shift
+      [ -f "$BIN/zsv_$cmd$EXE" ] || continue # e.g. sheet, in a build without curses
+      [ "$cmd" = sheet ] && [ -z "$ALARM" ] && continue
+      n=$((n + 1))
+      rm -f out.db
+      $ALARM "$BIN/zsv_$cmd$EXE" "$@" < /dev/null > "$TMP/out" 2> "$TMP/err"
+      code=$?
+      # 255: sheet exits -1 on any failure; 128-254: a signal or the alarm
+      if [ "$code" = 0 ] || { [ "$code" -ge 128 ] && [ "$code" != 255 ]; } ||
+        ! grep -qx "Overwrite source .zsv/data/$f.csv/overwrite.sqlite3: integer overflow" "$TMP/err"; then
+        echo "  FAIL [failing -1 source, $f entry: $cmd]: exit $code, stderr: $(head -c 300 "$TMP/err")"
+        rc=1
+      fi
+    done
+  done
+fi
 
 ### the row buffer
 

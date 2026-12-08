@@ -279,7 +279,9 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
     opts.errf = &parse_errs;
 
   if (zsv_new_with_properties(&opts, custom_prop_handler, filename, &parser) != zsv_status_ok) {
-    rc = errno ? errno : -1;
+    // errno may be stale (a properties file that does not exist): report the read as failed. The usual cause is an
+    // overwrite source (-1) that failed, and printed why
+    rc = EIO;
     goto done;
   }
 
@@ -345,7 +347,8 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
   if (uibuff && uibuff->has_row_num)
     zsvsheet_opts->hide_row_nums = 1;
 
-  while (zsv_next_row(parser) == zsv_status_row &&
+  enum zsv_status row_stat;
+  while ((row_stat = zsv_next_row(parser)) == zsv_status_row &&
          (rows_read == 0 || rows_read < zsvsheet_screen_buffer_rows(buffer))) { // for each row
 
     size_t col_count = zsv_cell_count(parser);
@@ -455,6 +458,10 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
     }
 
     rows_read++;
+  }
+  if (zsv_parse_failed(row_stat)) { // e.g. the overwrite source (-1) failed, and printed the cause
+    rc = EIO;
+    goto done;
   }
   if (uibuff && !zsvsheet_opts->find && zsvsheet_ui_buffer_apply_edits(uibuff, start_row, rows_read)) {
     rc = -1;

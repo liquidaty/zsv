@@ -1589,8 +1589,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   if (filename_arg) {
     if ((err =
            zsvsheet_ui_buffer_open_file(filename_arg, optsp, custom_prop_handler, &ui_buffers, &current_ui_buffer))) {
-      if (err > 0)
-        perror(filename_arg);
+      if (err > 0) // an errno value, which errno itself may no longer hold
+        fprintf(stderr, "%s: %s\n", filename_arg, strerror(err));
       else
         fprintf(stderr, "%s: no data found\n", filename_arg); // to do: change this to a base-buff status msg
 

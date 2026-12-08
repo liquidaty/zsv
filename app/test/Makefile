@@ -420,7 +420,9 @@ ifneq ($(ZSV_EXTRAS),)
 	@${CC} ${CFLAGS} -I../../include test_overwrite_api.c -L${BUILD_DIR}/lib -lzsv -o $@
 
   # overwrites applied in any cell read order, in fixed-width mode, and from a CSV source
-  test-overwrite-apply: $(foreach c,select select-pull 2tsv echo overwrite,${BUILD_DIR}/bin/zsv_$c${EXE})
+  OVERWRITE_APPLY_CMDS=select select-pull 2tsv echo overwrite 2json check count desc flatten pretty serialize stack paste \
+    compare 2db
+  test-overwrite-apply: $(foreach c,${OVERWRITE_APPLY_CMDS},${BUILD_DIR}/bin/zsv_$c${EXE})
 	@${TEST_INIT}
 	@sh overwrite-apply.sh "${BUILD_DIR}/bin" "${TMP_DIR}" "${EXE}" ${RC_PREFIX} && ${TEST_PASS} || ${TEST_FAIL}
 endif

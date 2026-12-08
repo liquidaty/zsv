@@ -395,12 +395,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       fprintf(stderr, "Unable to initialize parser\n");
       err = 1;
     } else {
-      enum zsv_status status;
+      enum zsv_status status = zsv_status_ok;
 
       /* Main Parse Loop */
       while (!data.cancelled && (status = zsv_parse_more(data.parser)) == zsv_status_ok)
         ;
       zsv_finish(data.parser);
+      if (zsv_parse_failed(status)) // the count is incomplete: print none
+        err = 1;
 
 #ifndef ZSV_NO_PARALLEL
       if (data.run_in_parallel) {
@@ -432,13 +434,15 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           total_rows += curr_chunk->row_count;
         }
 
-        fprintf(data.output_stream, "%zu\n", total_rows);
+        if (!err)
+          fprintf(data.output_stream, "%zu\n", total_rows);
         parallel_data_delete(data.pdata);
 
       } else
 #endif
         // result from running serially
-        fprintf(data.output_stream, "%zu\n", data.rows);
+        if (!err)
+          fprintf(data.output_stream, "%zu\n", data.rows);
       zsv_delete(data.parser);
     }
   }

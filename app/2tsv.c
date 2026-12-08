@@ -252,13 +252,16 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     data.out.buff = output;
 
     zsv_handle_ctrl_c_signal();
-    enum zsv_status status;
+    enum zsv_status status = zsv_status_ok;
     while (!zsv_signal_interrupted && (status = zsv_parse_more(data.parser)) == zsv_status_ok)
       ;
     zsv_finish(data.parser);
     zsv_delete(data.parser);
     zsv_2tsv_flush(&data.out);
-  }
+    if (zsv_parse_failed(status))
+      err = 1;
+  } else
+    err = 1;
 
 exit_2tsv:
   if (opts.stream && opts.stream != stdin)

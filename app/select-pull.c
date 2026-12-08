@@ -800,6 +800,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         while ((status = zsv_next_row(parser)) == zsv_status_row)
           zsv_select_data_row(&data, parser);
         zsv_delete(parser);
+        if (zsv_parse_failed(status))
+          stat = status;
       }
     }
   }
