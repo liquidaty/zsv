@@ -395,6 +395,8 @@ __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *sc
           s++;
           n--;
           // remove dbl-quotes. TO DO: consider adding option to skip this
+          // Inline (a common case), and unlike zsv_collapse_quote_pairs() no quote after the value: the bytes it
+          // vacates end at the closing quote, so each holds a '"'
           for (size_t i = 0; i + 1 < n; i++) {
             if (s[i] == '"' && s[i + 1] == '"') {
               if (n > i + 2)

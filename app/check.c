@@ -140,11 +140,11 @@ ZSV_NOINLINE ZSV_COLD static void zsv_check_row_cells(void *ctx) {
 }
 
 // a row whose cells are all in the parse buffer: one utf8 check over the span from its first cell to its last.
-// A row that fails a check goes to zsv_check_row_cells()
-static void zsv_check_row(void *ctx) {
+// A row that fails a check goes to zsv_check_row_cells(). Inlined into each row handler that checks rows
+static ZSV_ALWAYS_INLINE void zsv_check_row_span(void *ctx) {
   struct zsv_check_data *data = ctx;
-  size_t column_count = zsv_cell_count(data->parser);
-  if (VERY_UNLIKELY(column_count != data->column_count)) {
+  size_t column_count = data->column_count; // equal to the row's cell count past the next test
+  if (VERY_UNLIKELY(zsv_cell_count(data->parser) != column_count)) {
     zsv_check_row_cells(ctx);
     return;
   }
@@ -161,13 +161,17 @@ static void zsv_check_row(void *ctx) {
   data->row_ix++;
 }
 
-// zsv_check_row() for a parser with an overwrite source. A row with no overwrite goes to zsv_check_row(), whose
-// single span is valid for it; once no overwrites are left, zsv_check_row() becomes the row handler
+static void zsv_check_row(void *ctx) {
+  zsv_check_row_span(ctx);
+}
+
+// zsv_check_row() for a parser with an overwrite source. A row with no overwrite goes to zsv_check_row_span(),
+// whose single span is valid for it; once no overwrites are left, zsv_check_row() becomes the row handler
 static void zsv_check_row_overwrite(void *ctx) {
   struct zsv_check_data *data = ctx;
   enum zsv_row_overwrite s = zsv_row_overwrite_status(data->parser);
   if (VERY_LIKELY(s == zsv_row_overwrite_none))
-    zsv_check_row(ctx);
+    zsv_check_row_span(ctx);
   else if (s == zsv_row_overwrite_none_left) {
     zsv_set_row_handler(data->parser, zsv_check_row);
     zsv_check_row(ctx);
@@ -203,12 +207,19 @@ static int zsv_check_usage(void) {
   return 1;
 }
 
-static void zsv_check_cleanup(struct zsv_check_data *data) {
+// returns nonzero if writing the output failed
+static int zsv_check_cleanup(struct zsv_check_data *data) {
+  int err = 0;
   free(data->row_text);
   if (data->in && data->in != stdin)
     fclose(data->in);
-  if (data->out && data->out != stdout)
-    fclose(data->out);
+  if (data->out) {
+    if (fflush(data->out) == EOF || ferror(data->out)) // ferror: an earlier write failed
+      err = zsv_printerr(1, "Error writing output");
+    if (data->out != stdout && fclose(data->out) == EOF && !err)
+      err = zsv_printerr(1, "Error writing output: %s", strerror(errno));
+  }
+  return err;
 }
 
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *optsp,
@@ -268,7 +279,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   }
 
   if (err) {
-    zsv_check_cleanup(&data);
+    (void)zsv_check_cleanup(&data);
     return 1;
   }
 
@@ -291,8 +302,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     zsv_finish(data.parser);
     zsv_delete(data.parser);
   }
-  zsv_check_cleanup(&data);
+  int write_err = zsv_check_cleanup(&data);
   if (!err)
     err = data.err;
+  if (!err)
+    err = write_err;
   return err;
 }

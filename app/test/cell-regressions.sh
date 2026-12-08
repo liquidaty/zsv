@@ -200,6 +200,30 @@ Row 1 invalid utf8: \0377,x,y
     -t --display-row "$TMP/display-row-tab.tsv"
 done
 
+# a failed write to -o is an error: a file size limit of 0 makes each write to a file fail (EFBIG once SIGXFSZ is
+# ignored). The limit covers every file the subshell writes, so stderr and the exit code leave through pipes.
+# Native builds only: a runner would write under the same limit
+if [ -z "$RUN" ]; then
+  for out in -o stdout; do
+    n=$((n + 1))
+    code=$({ (
+      trap '' XFSZ
+      ulimit -f 0 || exit 2
+      if [ $out = -o ]; then
+        "$BIN/zsv_check$EXE" -o "$TMP/write-error.out" "$TMP/split-utf8-3.csv" 2>&1 > /dev/null
+      else
+        "$BIN/zsv_check$EXE" "$TMP/split-utf8-3.csv" 2>&1 > "$TMP/write-error.out"
+      fi
+      echo $? >&3
+    ) | cat > "$TMP/err"; } 3>&1)
+    if [ "$code" = 0 ] || ! grep -q "Error writing output" "$TMP/err"; then
+      echo "  FAIL [check write error, $out]: exit $code"
+      echo "    stderr: $(head -c 300 "$TMP/err")"
+      rc=1
+    fi
+  done
+fi
+
 # overwrites: needs a build with overwrite support and the sqlite3 command (-f: wasm outputs are not executable)
 if ! [ -f "$BIN/zsv_overwrite$EXE" ]; then
   echo "  cell-regressions: overwrite checks skipped (no zsv_overwrite)"

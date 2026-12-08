@@ -85,6 +85,17 @@
 #endif
 #endif
 
+/* Inline a function at every call site, whatever the optimizer's size heuristics decide; use after `static` */
+#ifndef ZSV_ALWAYS_INLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define ZSV_ALWAYS_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define ZSV_ALWAYS_INLINE __forceinline
+#else
+#define ZSV_ALWAYS_INLINE inline
+#endif
+#endif
+
 /* Check a printf-style call's arguments against its format: fmt_idx is the format's 1-based
  * parameter position, arg_idx that of the first variadic argument */
 #ifndef ZSV_PRINTF_FORMAT
