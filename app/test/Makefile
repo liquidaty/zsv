@@ -2042,6 +2042,11 @@ test-2json: test-%: ${BUILD_DIR}/bin/zsv_%${EXE} ${BUILD_DIR}/bin/zsv_2db${EXE} 
 	${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --table data --overwrite
 	@(${PREFIX} $< --from-db ${TMP_DIR}/$@.db ${REDIRECT1} ${TMP_DIR}/$@.out7 && \
 	${CMP} ${TMP_DIR}/$@.out7 expected/$@.out7 && ${TEST_PASS} || ${TEST_FAIL})
+
+	@# a row that cannot be read (table page 10 zeroed) ends the output early with a non-zero exit
+	@cp ${TMP_DIR}/$@.db ${TMP_DIR}/$@.damaged.db && \
+	dd if=/dev/zero of=${TMP_DIR}/$@.damaged.db bs=4096 seek=9 count=1 conv=notrunc 2>/dev/null
+	@($< --from-db ${TMP_DIR}/$@.damaged.db >/dev/null 2>&1 && ${TEST_FAIL} || ${TEST_PASS})
 #	ajv validate --strict-tuples=false -s ${THIS_MAKEFILE_DIR}/../../docs/db.schema.json -d expected/$@.out7.json [suffix must be json]
 
 ifneq ($(ZSV_NO_TOON),1)
@@ -2085,6 +2090,11 @@ test-2toon: test-%: ${BUILD_DIR}/bin/zsv_%${EXE} ${BUILD_DIR}/bin/zsv_2db${EXE} 
 	${PREFIX} ${BUILD_DIR}/bin/zsv_2db${EXE} -o ${TMP_DIR}/$@.db --table data --overwrite
 	@(${PREFIX} $< --from-db ${TMP_DIR}/$@.db ${REDIRECT1} ${TMP_DIR}/$@.out7 && \
 	${CMP} ${TMP_DIR}/$@.out7 expected/$@.out7 && ${TEST_PASS} || ${TEST_FAIL})
+
+	@# a row that cannot be read (table page 10 zeroed) ends the output early with a non-zero exit
+	@cp ${TMP_DIR}/$@.db ${TMP_DIR}/$@.damaged.db && \
+	dd if=/dev/zero of=${TMP_DIR}/$@.damaged.db bs=4096 seek=9 count=1 conv=notrunc 2>/dev/null
+	@($< --from-db ${TMP_DIR}/$@.damaged.db >/dev/null 2>&1 && ${TEST_FAIL} || ${TEST_PASS})
 
 	@# --from-json: convert a JSON document to TOON
 	@(printf '[{"a":1,"b":"x"},{"a":2,"b":"y,z"}]' | ${PREFIX} $< --from-json ${REDIRECT1} ${TMP_DIR}/$@.from-json && \

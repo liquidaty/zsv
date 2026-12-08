@@ -241,7 +241,8 @@ static int zsv_dbtable2toon(sqlite3 *db, const char *tname, toonwriter_handle to
       toonwriter_start_array(toonw);
       // for each row
       size_t count = 0;
-      while (sqlite3_step(data_stmt) == SQLITE_ROW) {
+      int rc;
+      while ((rc = sqlite3_step(data_stmt)) == SQLITE_ROW) {
         toonwriter_start_array(toonw); // start row
         for (int i = 0; i < colcount; i++) {
           const unsigned char *text = sqlite3_column_text(data_stmt, i);
@@ -258,6 +259,10 @@ static int zsv_dbtable2toon(sqlite3 *db, const char *tname, toonwriter_handle to
       toonwriter_end_array(toonw);
 
       toonwriter_end_array(toonw); // end of output
+      if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        fprintf(stderr, "Query of %s ended early: %s\n", tname, sqlite3_errmsg(db));
+        err = 1;
+      }
     }
     if (data_stmt)
       sqlite3_finalize(data_stmt);

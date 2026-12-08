@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 #include <jsonwriter.h>
 #include <zsv/utils/string.h>
+#include <zsv/utils/db.h>
 
 // starts_w_str_underscore(): helper function
 // returns 1 if s starts with prefix (case-insensitive), followed by underscore
@@ -117,7 +118,8 @@ int zsv_dbtable2json(sqlite3 *db, const char *tname, jsonwriter_handle jsw, size
       jsonwriter_start_array(jsw);
       // for each row
       size_t count = 0;
-      while (sqlite3_step(data_stmt) == SQLITE_ROW) {
+      int rc;
+      while ((rc = sqlite3_step(data_stmt)) == SQLITE_ROW) {
         jsonwriter_start_array(jsw); // start row
         for (int i = 0; i < colcount; i++) {
           const unsigned char *text = sqlite3_column_text(data_stmt, i);
@@ -134,6 +136,10 @@ int zsv_dbtable2json(sqlite3 *db, const char *tname, jsonwriter_handle jsw, size
       jsonwriter_end_array(jsw);
 
       jsonwriter_end_array(jsw); // end of output
+      if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        fprintf(stderr, "Query of %s ended early: %s\n", tname, sqlite3_errmsg(db));
+        err = zsv_dbtable2json_incomplete;
+      }
     }
     if (data_stmt)
       sqlite3_finalize(data_stmt);
