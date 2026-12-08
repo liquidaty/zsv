@@ -195,7 +195,8 @@ struct zsv_scanner {
     unsigned char *buff;
     size_t bytes_read;
     size_t row_used;
-    size_t inserted_len; // the inserted header row's bytes, out of cum_scanned_length before the next input read
+    size_t cum_adjust; // added to cum_scanned_length before the next input read, after a returned row:
+                       // minus an inserted header row's bytes (wraps), plus a cut row's dropped bytes
     unsigned char now;
   } pull;
 
@@ -788,7 +789,7 @@ static void collate_header_row(void *ctx) {
     // save this row
 
     // first, make sure this row has at least as many cells as the largest prior row
-    if (scanner->collate_header) {
+    if (scanner->collate_header && zsv_cell_count(scanner) < scanner->collate_header->column_count) {
       for (size_t i = zsv_cell_count(scanner); i < scanner->row.allocated && i < scanner->collate_header->column_count;
            i++)
         memset(&scanner->row.cells[i], 0, sizeof(scanner->row.cells[i]));
@@ -835,7 +836,7 @@ static void set_callbacks(struct zsv_scanner *scanner, char enter_data) {
     scanner->opts.row_handler = skip_to_first_row_w_data;
     scanner->opts.cell_handler = NULL;
     scanner->opts.ctx = scanner;
-  } else if (scanner->opts.header_span > 1) {
+  } else if (scanner->opts.header_span) { // header rows left to collate
     scanner->opts.row_handler = collate_header_row;
     scanner->opts.cell_handler = NULL;
     scanner->opts.ctx = scanner;
@@ -975,6 +976,8 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
   if (scanner->buff.buff) {
     scanner->opts = *opts;
     scanner->opts_orig = *opts;
+    if (scanner->opts.header_span == 1) // a one-row header: nothing to collate
+      scanner->opts.header_span = 0;
     if (!scanner->opts.max_columns)
       scanner->opts.max_columns = 1024;
     scanner->get_cell = zsv_get_cell_1; // header phases: overflow_row_handler can read a cut row's cells

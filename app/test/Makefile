@@ -120,6 +120,7 @@ TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
+TESTS+=test-header-span-cut
 TESTS+=test-tab-auto-recognize
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
@@ -916,6 +917,21 @@ test-cut-row-numbers: ${BUILD_DIR}/bin/zsv_select${EXE}
 	  ${PREFIX} $< ${TEST_DATA_DIR}/test/cut_rows.csv --parser $$p -r 1024 -B 4096 2>${TMP_DIR}/$@.$$p >/dev/null && \
 	  ${CMP} ${TMP_DIR}/$@.$$p expected/$@.out || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
+
+# --header-row-span counts a header row cut at the buffer size (its head joins the header, its rest is dropped)
+# and keeps the cells of a header row longer than the first; select and select-pull, both parsers
+test-header-span-cut: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_select-pull${EXE}
+	@${TEST_INIT}
+	@(printf 'a,b\n'; awk 'BEGIN { while (n++ < 5000) printf "x"; print ",y" }'; printf 'e,f\n1,2\n3,4\n') > ${TMP_DIR}/$@.csv
+	@printf 'a\nc,d\ne,f\n1,2\n' > ${TMP_DIR}/$@.grow.csv
+	@(printf 'a '; awk 'BEGIN { while (n++ < 4096) printf "x"; print " e,b f" }'; printf '1,2\n3,4\na c e,d f\n1,2\n') \
+	  > ${TMP_DIR}/$@.expected
+	@(for c in select select-pull; do for p in fast compat; do \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} --parser $$p -d 3 -r 1024 -B 4096 ${TMP_DIR}/$@.csv 2>/dev/null \
+	    > ${TMP_DIR}/$@.out && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_$$c${EXE} --parser $$p -d 3 ${TMP_DIR}/$@.grow.csv >> ${TMP_DIR}/$@.out && \
+	  ${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected || exit 1; \
+	done; done) && ${TEST_PASS} || ${TEST_FAIL}
 
 # The standalone select help lists only options select accepts (-C and -L,--max-row-size are not)
 test-select-help-options: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_select-pull${EXE}

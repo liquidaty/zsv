@@ -65,9 +65,9 @@ endif
 help:
 	@echo "# targets:"
 	@echo "#    make test # run all tests"
-	@echo "#    make test-parallel-1|test-parallel-2|test-parallel-3 # run individual tests"
+	@echo "#    make test-parallel-N # run one test, N = 1 to 9"
 
-test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8
+test: test-parallel-1 test-parallel-2 test-parallel-3 test-parallel-4 test-parallel-5 test-parallel-6 test-parallel-7 test-parallel-8 test-parallel-9
 
 test-parallel-1: $(SELECT_EXE) ../worldcitiespop_mil.csv
 	@${TEST_INIT}
@@ -157,6 +157,19 @@ test-parallel-8: $(SELECT_EXE) ../worldcitiespop_mil.csv
 	@${CMP} ${TMP_DIR}/$@.fast.serial ${TMP_DIR}/$@.fast.parallel && ${TEST_PASS} || ${TEST_FAIL}
 	@${CMP} ${TMP_DIR}/$@.compat.serial ${TMP_DIR}/$@.compat.parallel && ${TEST_PASS} || ${TEST_FAIL}
 	@rm -f ${TMP_DIR}/$@.fast.serial ${TMP_DIR}/$@.fast.parallel ${TMP_DIR}/$@.compat.serial ${TMP_DIR}/$@.compat.parallel
+
+# select and count -j N give the serial result after a row longer than the parse buffer: the offsets that
+# end each chunk count the cut row's bytes. Under either parser
+test-parallel-9: $(SELECT_EXE) $(COUNT_EXE) ../worldcitiespop_mil.csv
+	@${TEST_INIT}
+	@head -100000 ../worldcitiespop_mil.csv | \
+	  awk 'NR == 11 { s = "x"; while (length(s) < 5000) s = s s; print s } { print }' > ${TMP_DIR}/$@.csv
+	@(for p in fast compat; do for x in "$(SELECT_EXE)" "$(COUNT_EXE)"; do \
+	  $$x --parser $$p -r 1024 -B 4096 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@.serial 2>/dev/null || exit 1; \
+	  $$x --parser $$p -r 1024 -B 4096 -j 4 ${TMP_DIR}/$@.csv > ${TMP_DIR}/$@.parallel 2>/dev/null || exit 1; \
+	  ${CMP} ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel || exit 1; \
+	done; done) && ${TEST_PASS} || ${TEST_FAIL}
+	@rm -f ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.serial ${TMP_DIR}/$@.parallel
 
 clean:
 	rm -rf ${TMP_DIR}

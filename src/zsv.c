@@ -111,11 +111,15 @@ inline static enum zsv_status scanner_pre_parse(struct zsv_scanner *scanner, siz
     scanner->opts.cell_handler = NULL; // its ctx is not the parser; zsv_throwaway_row() restores it
     scanner->opts.ctx = scanner;
 
+    size_t cut = scanner->partial_row_length; // the cut row's bytes, dropped from the buffer
     scanner->partial_row_length = 0;
     scanner->cell_start = 0;
     capacity = scanner->buff.size;
-    if (scanner->pull.now) // zsv_pull_row() took the cut row: zsv_next_row() returns it before the next read
+    if (scanner->pull.now) { // zsv_pull_row() took the cut row: zsv_next_row() returns it before the next read
+      scanner->pull.cum_adjust += cut; // its offsets stay those of the cut row until then
       return zsv_status_row;
+    }
+    scanner->cum_scanned_length += cut;
   }
   if (capacityp)
     *capacityp = capacity;
@@ -145,9 +149,9 @@ static enum zsv_status zsv_insert_string(struct zsv_scanner *scanner) {
   // zsv_scan() adds partial_row_length
   enum zsv_status stat = zsv_scan(scanner, scanner->buff.buff, len + 1);
   // the inserted row is not input: scanner_pre_parse() adds its bytes back (size_t wraps). Pull mode: a
-  // pulled row may still be current, so zsv_next_row_more() takes them out before the next read
+  // pulled row may still be current, so the subtraction waits in pull.cum_adjust for zsv_next_row_more()
   if (scanner->mode == ZSV_MODE_DELIM_PULL)
-    scanner->pull.inserted_len = len + 1;
+    scanner->pull.cum_adjust -= len + 1;
   else
     scanner->cum_scanned_length -= len + 1;
   scanner->insert_string = NULL;
@@ -279,8 +283,8 @@ ZSV_NOINLINE static enum zsv_status zsv_next_row_more(zsv_parser parser) {
     parser->pull.stat = zsv_status_cancelled;
   }
   if (VERY_UNLIKELY(parser->pull.stat == zsv_status_ok)) {
-    parser->cum_scanned_length -= parser->pull.inserted_len; // see zsv_insert_string()
-    parser->pull.inserted_len = 0;
+    parser->cum_scanned_length += parser->pull.cum_adjust; // deferred by zsv_insert_string(), scanner_pre_parse()
+    parser->pull.cum_adjust = 0;
     if (VERY_UNLIKELY(parser->pull.now)) { // the cut row below was returned: read on, past scanner_pre_parse()
       parser->pull.now = 0;
       parser->row.used = 0;
@@ -539,6 +543,7 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
   enum zsv_status stat = zsv_status_ok;
   if (!scanner)
     return zsv_status_error;
+  size_t cell_end = scanner->scanned_length; // the last cell's end; the EOF fix-up below may move it
   if (!scanner->abort) {
     if (scanner->mode == ZSV_MODE_FIXED) {
       if (scanner->partial_row_length && memchr("\n\r", scanner->buff.buff[scanner->partial_row_length - 1], 2))
@@ -590,7 +595,7 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
           scanner->quoted =
             (scanner->quoted & ~(ZSV_PARSER_QUOTE_UNCLOSED | ZSV_PARSER_QUOTE_PENDING)) | ZSV_PARSER_QUOTE_CLOSED;
           scanner->quote_close_position = pending - 1;
-          scanner->scanned_length = scanner->cell_start + pending;
+          cell_end = scanner->cell_start + pending;
         } else if ((scanner->quoted & ZSV_PARSER_QUOTE_EMBEDDED) ||
                    (scanner->mode == ZSV_MODE_DELIM_FAST && zsv_has_quote_pair(scanner, pending))) {
           /* for an unfinished cell the fast engine sets only UNCLOSED: look for a `""` pair itself */
@@ -608,7 +613,7 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
             if (i + 1 < inner_len && inner[i] == '"' && inner[i + 1] == '"')
               i++;
           }
-          scanner->scanned_length = scanner->cell_start + 2 + out;
+          cell_end = scanner->cell_start + 2 + out;
           scanner->quote_close_position = 1 + out;
           /* Drop EMBEDDED so cell_dl picks the easy path; keep CLOSED
            * and NEEDED so writers see the cell as needing re-quoting. */
@@ -620,7 +625,7 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
           scanner->quoted &= ~ZSV_PARSER_QUOTE_UNCLOSED;
           scanner->quote_close_position = pending;
           if (scanner->buff.buff[scanner->cell_start + pending - 1] != quote)
-            scanner->scanned_length++;
+            cell_end++;
         }
       }
     }
@@ -636,14 +641,16 @@ enum zsv_status zsv_finish(struct zsv_scanner *scanner) {
           goto finish;
         new_end = scanner->buff.size - 1;
       } else {
+        size_t shift = scanner->row_start;
         stat = scanner_pre_parse(scanner, NULL);
         if (stat != zsv_status_ok)
           return stat;
+        scanner->scanned_length -= shift; // the row moved to the buffer start
       }
-      // qcp is relative to cell_start; scanned_length must not exceed new_end+1
-      // so that cell_dl's easy path (qcp+1 == n) is taken and no read past buffer
-      if (scanner->scanned_length > new_end + 1)
-        scanner->scanned_length = new_end + 1;
+      // qcp is relative to cell_start; cell_end (here at or past new_end+1, also when the row moved) must not
+      // exceed new_end+1 so that cell_dl's easy path (qcp+1 == n) is taken and no read past buffer
+      if (cell_end > new_end + 1)
+        cell_end = new_end + 1;
       scanner->quote_close_position = new_end - scanner->cell_start;
       scanner->buff.buff[new_end] = '"';
       /*
@@ -663,9 +670,8 @@ finish:
     scanner->finished = 1;
     if (!scanner->abort) {
       // at cell_start: an empty last cell after a delimiter (a stored cell), or nothing after a row end
-      if (scanner->scanned_length > scanner->cell_start ||
-          (scanner->scanned_length == scanner->cell_start && scanner->row.used))
-        cell_dl(scanner, scanner->buff.buff + scanner->cell_start, scanner->scanned_length - scanner->cell_start);
+      if (cell_end > scanner->cell_start || (cell_end == scanner->cell_start && scanner->row.used))
+        cell_dl(scanner, scanner->buff.buff + scanner->cell_start, cell_end - scanner->cell_start);
       // the fast engine's SIMD path leaves have_cell set after a block that ends a row: also require a
       // stored cell. buffer_exceeded: a cut row whose rest ended at a buffer end, where it was cut again:
       // its row end
@@ -748,8 +754,7 @@ size_t zsv_scanned_length(zsv_parser parser) {
 
 ZSV_EXPORT
 size_t zsv_cum_scanned_length(zsv_parser parser) {
-  return parser->cum_scanned_length + (parser->finished ? 0 : parser->scanned_length) +
-         (parser->had_bom ? strlen(ZSV_BOM) : 0);
+  return parser->cum_scanned_length + parser->scanned_length + (parser->had_bom ? strlen(ZSV_BOM) : 0);
 }
 
 ZSV_EXPORT
