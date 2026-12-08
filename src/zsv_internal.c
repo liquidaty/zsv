@@ -315,7 +315,10 @@ static int zsv_count_malformed(void *ctx, const unsigned char *s, size_t n, size
  * unsigned on some targets (e.g. gcc/ARM Linux): compare via signed char.
  * The handler is not fired for overflow cells (scanner->row.used is the index
  * this cell is about to occupy), though replacement still applies to them. */
-static inline size_t zsv_cell_encode_utf8(struct zsv_scanner *scanner, unsigned char *s, size_t n) {
+// always_inline: callers outside the hot path (zsv_cut_cell(), the pull parser) otherwise have gcc stop inlining it,
+// which costs ~4% cycles in the fast engine. do not remove without benchmarking!
+__attribute__((always_inline)) static inline size_t zsv_cell_encode_utf8(struct zsv_scanner *scanner, unsigned char *s,
+                                                                         size_t n) {
   signed char replace = (signed char)scanner->opts.malformed_utf8_replace;
   char count_it = scanner->opts.malformed_utf8_handler != NULL && scanner->row.used < scanner->row.allocated;
   size_t bad = 0;

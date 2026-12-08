@@ -2,7 +2,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-bool utf8_is_valid(const uint8_t *s, size_t len);
+// always_inline: check.c calls it from several row handlers, and gcc otherwise stops inlining it into zsv_check_row()
+__attribute__((always_inline)) static inline bool utf8_is_valid(const uint8_t *s, size_t len);
 
 /////
 static inline bool is_cont(uint8_t b) {
@@ -10,7 +11,7 @@ static inline bool is_cont(uint8_t b) {
   return (b & 0xC0) == 0x80;
 }
 
-bool utf8_is_valid(const uint8_t *s, size_t len) {
+__attribute__((always_inline)) static inline bool utf8_is_valid(const uint8_t *s, size_t len) {
   size_t i = 0;
 
   while (i < len) {
