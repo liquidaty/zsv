@@ -94,7 +94,6 @@ static void zsv_select_data_row_parallel_fast(void *ctx) {
 
 // data->cleaned is set only with a cleaner or a search, each of which falls back to compat
 ZSV_COLD static void zsv_select_data_row_parallel_clean_once(void *ctx) {
-  zsv_select_row_clean_overwrites(ctx);
   zsv_select_data_row_parallel_engine(ctx, 0, 1);
 }
 
@@ -371,7 +370,6 @@ static void zsv_select_data_row_fast(void *ctx) {
 
 // data->cleaned is set only with a cleaner or a search, each of which falls back to compat
 ZSV_COLD static void zsv_select_data_row_clean_once(void *ctx) {
-  zsv_select_row_clean_overwrites(ctx);
   zsv_select_data_row_engine(ctx, 0, 1);
 }
 
@@ -432,8 +430,7 @@ static int zsv_setup_parallel_chunks(struct zsv_select_data *data, const char *p
 /*
  * zsv_select_cleaned_new(): allocate data->cleaned if a data row can read a non-empty cell twice with a cleaner that
  * rewrites it in place (--unescape, -w, -e): a search, or an input column output more than once (--merge reads a
- * source column only for an empty output cell, and never outputs it); or if overwrites, a search and any cleaning
- * are all on (see struct zsv_select_cleaned). Returns nonzero if out of memory.
+ * source column only for an empty output cell, and never outputs it). Returns nonzero if out of memory.
  * Keep in step with zsv_select_cleaned_new() in select-pull.c. The repeated-column scan is not shared: the two
  * commands' out2in entries are different types
  */
@@ -479,14 +476,7 @@ static void zsv_select_header_finish(struct zsv_select_data *data) {
     return;
   }
 
-  if ((data->unescape || data->clean_white || data->embedded_lineend ||
-       (data->any_clean && zsv_select_overwrites_on(data->opts) &&
-        (data->search_strings
-#ifdef HAVE_PCRE2_8
-         || data->search_regexs
-#endif
-         ))) &&
-      zsv_select_cleaned_new(data)) {
+  if ((data->unescape || data->clean_white || data->embedded_lineend) && zsv_select_cleaned_new(data)) {
     zsv_printerr(1, "Out of memory!");
     data->header_failed = 1;
     data->cancelled = 1;

@@ -330,6 +330,5 @@ static void zsv_select_data_row_sample(void *ctx) {
 }
 
 ZSV_COLD static void zsv_select_data_row_sample_clean_once(void *ctx) {
-  zsv_select_row_clean_overwrites(ctx);
   zsv_select_data_row_sample_engine(ctx, 1);
 }

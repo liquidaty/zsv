@@ -73,26 +73,14 @@ static inline struct zsv_cell zsv_select_strip_nul_ends(struct zsv_cell cell) {
   return cell;
 }
 
-// zsv_select_search_reads_raw(): whether the search of the current data row reads each cell as zsv_get_cell() returns
-// it: the per-cell pass of zsv_select_row_search_hit(), for a row with an overwrite
-static char zsv_select_search_reads_raw(struct zsv_select_data *data) {
-  return (data->search_strings
-#ifdef HAVE_PCRE2_8
-          || data->search_regexs
-#endif
-          ) &&
-         zsv_row_overwrite_status(data->parser) == zsv_row_overwrite_this_row;
-}
-
 /*
  * zsv_select_cell_clean_entry(): fill cache entry c for the data row numbered row with cell, as the input cell (or
- * overwrite value) zsv_get_cell() returns. The search value is cleaned in place; with pad, the cell's other bytes are
- * then set to NUL, so a search that reads the cell as zsv_get_cell() returns it sees only the cleaned value. The output
- * value of a cell with a NUL byte at an end (possible with -W, which keeps the bytes trimming would remove) differs, so
- * it is cleaned from a copy in the entry's own buffer
+ * overwrite value) zsv_get_cell() returns. The search value is cleaned in place. The output value of a cell with a NUL
+ * byte at an end (possible with -W, which keeps the bytes trimming would remove) differs, so it is cleaned from a copy
+ * in the entry's own buffer
  */
 static void zsv_select_cell_clean_entry(struct zsv_select_data *data, struct zsv_select_cleaned *c, size_t row,
-                                        struct zsv_cell cell, char pad) {
+                                        struct zsv_cell cell) {
   c->row = row;
   struct zsv_cell out = cell;
   char copied = 0;
@@ -114,14 +102,7 @@ static void zsv_select_cell_clean_entry(struct zsv_select_data *data, struct zsv
     out.str = zsv_select_cell_clean(data, out.str, &out.quoted, &out.len);
     copied = 1;
   }
-  unsigned char *raw = cell.str; // NULL for an empty cell
-  size_t raw_len = cell.len;
   cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
-  if (pad && raw) { // the cleaned value lies within the raw bytes
-    size_t before = cell.str - raw;
-    memset(raw, 0, before);
-    memset(cell.str + cell.len, 0, raw_len - before - cell.len);
-  }
   c->cell = cell;
   c->out = copied ? out : cell;
 }
@@ -144,25 +125,41 @@ ZSV_NOINLINE ZSV_COLD static struct zsv_cell zsv_select_cell_clean_once(struct z
     return cell;
   }
   if (c->row != data->data_row_count)
-    zsv_select_cell_clean_entry(data, c, data->data_row_count, cell, zsv_select_search_reads_raw(data));
+    zsv_select_cell_clean_entry(data, c, data->data_row_count, cell);
   return output ? c->out : c->cell;
 }
 
 /*
- * zsv_select_row_clean_overwrites(): before a data row handler with data->cleaned processes the row: if its search
- * reads each cell raw (zsv_select_search_reads_raw()), clean the row's overwritten cells into the cache. The first
- * pass of zsv_select_row_search_hit() skips them, and its per-cell pass reads them raw. An overwrite value is the
- * parser's copy for this row, so cleaning it in place is safe
+ * zsv_select_row_search_overwritten(): zsv_select_row_search_hit() for a row with an overwrite. Matches each cell on
+ * its own, cleaned as output reads it. The first pass of zsv_select_row_search_hit() cleaned each other cell (into the
+ * cache with clean_once) and set the bytes between the cleaned values to NUL; without the cache, this pass strips
+ * those NUL bytes and cleans again, which trimming permits. Each overwritten cell is cleaned here: an overwrite value
+ * is the parser's copy for this row, so cleaning it in place is safe
  */
-ZSV_NOINLINE ZSV_COLD static void zsv_select_row_clean_overwrites(struct zsv_select_data *data) {
-  if (!zsv_select_search_reads_raw(data))
-    return;
-  unsigned j = zsv_cell_count(data->parser);
-  for (unsigned i = 0; i < j && i < data->opts->max_columns; i++) {
+ZSV_NOINLINE ZSV_COLD static char zsv_select_row_search_overwritten(struct zsv_select_data *data,
+                                                                    const char clean_once) {
+  unsigned int j = zsv_cell_count(data->parser);
+  for (unsigned int i = 0; i < j; i++) {
     struct zsv_cell cell = zsv_get_cell(data->parser, i);
-    if (cell.overwritten) // the row handler counts the row next
-      zsv_select_cell_clean_entry(data, data->cleaned + i, data->data_row_count + 1, cell, 1);
+    if (clean_once)
+      cell = zsv_select_cell_clean_once(data, i, cell, 0);
+    else if (data->any_clean) {
+      if (!cell.overwritten)
+        cell = zsv_select_strip_nul_ends(cell);
+      cell.str = zsv_select_cell_clean(data, cell.str, &cell.quoted, &cell.len);
+    }
+    if (!cell.len)
+      continue;
+    for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
+      if (ss->value && *ss->value && memmem(cell.str, cell.len, ss->value, ss->len))
+        return 1;
+#ifdef HAVE_PCRE2_8
+    for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
+      if (rs->regex && zsv_pcre2_8_match(rs->regex, cell.str, cell.len))
+        return 1;
+#endif
   }
+  return 0;
 }
 
 // zsv_select_row_search_hit(): whether the current data row matches a -s or --regex-search (1 without either).
@@ -202,34 +199,18 @@ static inline char zsv_select_row_search_hit(struct zsv_select_data *data, const
     end = cell.str + cell.len;
   }
 
-  if (have_overwrite) {
-    for (unsigned int i = 0; i < j; i++) {
-      struct zsv_cell cell = zsv_get_cell(data->parser, i);
-      if (cell.len) {
-        start = cell.str;
-        end = cell.str + cell.len;
-        for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
-          if (ss->value && *ss->value && end > start && memmem(start, end - start, ss->value, ss->len))
-            return 1;
-#ifdef HAVE_PCRE2_8
-        for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
-          if (rs->regex && zsv_pcre2_8_match(rs->regex, start, end - start))
-            return 1;
-#endif
-      }
-    }
-  } else {
-    if (end > start) {
-      for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
-        if (ss->value && *ss->value && end > start && memmem(start, end - start, ss->value, ss->len))
-          return 1;
+  if (UNLIKELY(have_overwrite))
+    return zsv_select_row_search_overwritten(data, clean_once);
+  if (end > start) {
+    for (struct zsv_select_search_str *ss = data->search_strings; ss; ss = ss->next)
+      if (ss->value && *ss->value && end > start && memmem(start, end - start, ss->value, ss->len))
+        return 1;
 
 #ifdef HAVE_PCRE2_8
-      for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
-        if (rs->regex && zsv_pcre2_8_match(rs->regex, start, end - start))
-          return 1;
+    for (struct zsv_select_regex *rs = data->search_regexs; rs; rs = rs->next)
+      if (rs->regex && zsv_pcre2_8_match(rs->regex, start, end - start))
+        return 1;
 #endif
-    }
   }
   return 0;
 }

@@ -135,10 +135,9 @@ struct zsv_select_data {
 
   // a cache of the current data row's cleaned cells, by input index (below max_columns). --unescape, -w and -e
   // rewrite a cell's bytes in place, so a cell read twice in a row (a repeated input column, or a search) is cleaned
-  // once; a search of a row with an overwrite reads each cell cleaned, as select-pull's search does. An entry is valid
-  // while its row equals data_row_count. NULL unless a cell can be read twice with such a cleaner on, or overwrites, a
-  // search and any cleaning (trimming included) are all on; then select installs the clean_once row handlers. One per
-  // thread. Keep in step with select-pull.c's copy
+  // once. An entry is valid while its row equals data_row_count. NULL unless a cell can be read twice with such a
+  // cleaner on; then select installs the clean_once row handlers. One per thread. Keep in step with select-pull.c's
+  // copy
   struct zsv_select_cleaned {
     size_t row;
     struct zsv_cell cell; // as a search and --merge read it: cleaned
