@@ -118,6 +118,7 @@ struct zsv_overwrite {
     size_t values_allocated;
   } row_buf;
   unsigned char out_of_memory : 1; // set with abort; see zsv_cancelled_status()
+  unsigned char source_failed : 1; // the source could not supply its next entry; set with abort
 };
 #endif
 
@@ -552,12 +553,15 @@ ZSV_NOINLINE ZSV_COLD static void zsv_row_overflow(struct zsv_scanner *scanner) 
 
 /*
  * The status to report for an aborted parse: zsv_status_memory if buffering a row's overwrites ran out of memory,
- * zsv_status_overflow if zsv_overflow_fail() caused the abort, otherwise zsv_status_cancelled
+ * zsv_status_error if the overwrite source could not supply an entry, zsv_status_overflow if zsv_overflow_fail()
+ * caused the abort, otherwise zsv_status_cancelled
  */
 static enum zsv_status zsv_cancelled_status(const struct zsv_scanner *scanner) {
 #ifdef ZSV_EXTRAS
   if (scanner->overwrite.out_of_memory)
     return zsv_status_memory;
+  if (scanner->overwrite.source_failed)
+    return zsv_status_error;
 #endif
   return scanner->overflow_failed ? zsv_status_overflow : zsv_status_cancelled;
 }
@@ -1038,8 +1042,9 @@ static int zsv_scanner_init(struct zsv_scanner *scanner, struct zsv_opts *opts) 
       scanner->overwrite.next = scanner->opts.overwrite.next;
       scanner->overwrite.close = scanner->opts.overwrite.close;
       scanner->overwrite.ctx = scanner->opts.overwrite.ctx;
-      // load the first overwrite
-      scanner->overwrite.next(scanner->overwrite.ctx, &scanner->overwrite.odata);
+      // load the first overwrite; a source that cannot supply it fails like one that cannot open
+      if (scanner->overwrite.next(scanner->overwrite.ctx, &scanner->overwrite.odata) != zsv_status_ok)
+        return 1;
       if (scanner->overwrite.odata.have)
         scanner->overwrite.next_row = scanner->overwrite.odata.row_ix;
     }

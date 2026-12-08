@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regression tests for applying overwrites (-1, echo --overwrite):
+# Regression tests for applying overwrites (-1, echo --overwrite) and for bulk operations:
 # - cells read in any order or more than once get their overwrite: select with reordered or repeated columns,
 #   select -s / --regex-search (which read each row twice), under both engines and the pull parser
 # - fixed-width input (--fixed): each row gets its own overwrites, a cut row's warning names its row; -L counts
@@ -7,8 +7,12 @@
 # - row 0 is the header row after -R (also with --keep-blank-headers or --fixed), skipped blank rows and merged
 #   header rows (-d)
 # - a CSV overwrite source: blank rows and rows with an invalid row or column are skipped; columns within a row may
-#   come in any order; bulk-add stores no entry for them; rows may come in any order, also from a pipe
-# - bulk-add saves all of its entries or none
+#   come in any order; rows may come in any order, also from a pipe, including the raw order check's edge cases
+#   (long indexes, a line longer than its buffer or across two reads); indexes above INT64_MAX stay distinct
+# - a sqlite3 overwrite source whose query fails on an entry fails the command
+# - bulk operations save all of their entries or none, and name the entry that failed; bulk-add stores no entry for
+#   a skipped row; an entry's old value (the file's "old value" column, else --old-value) must match the value of
+#   its target cell; a sqlite3 bulk file is read on its own connection
 # - an empty or NULL overwrite value is a value
 #
 # Usage: overwrite-apply.sh <bin_dir> <tmp_dir> <exe suffix> [runner] (see lib-regress.sh)
@@ -29,7 +33,29 @@ add() {
   done
 }
 
+# check_fail <label> <want_stdout> <want_stderr> <command> <args...>: zsv_<command> exits with a failure status
+# (1-127, so not killed by a signal) and prints want_stdout (- for any) and want_stderr
+check_fail() {
+  label=$1 want_out=$2 want_err=$3 cmd=$4
+  shift 4
+  n=$((n + 1))
+  # shellcheck disable=SC2086
+  $RUN "$BIN/zsv_$cmd$EXE" "$@" > "$TMP/out" 2> "$TMP/err"
+  code=$?
+  printf '%s' "$want_out" > "$TMP/want-out"
+  printf '%s' "$want_err" > "$TMP/want-err"
+  if [ "$code" = 0 ] || [ "$code" -ge 128 ] || { [ "$want_out" != - ] && ! cmp -s "$TMP/out" "$TMP/want-out"; } ||
+    ! cmp -s "$TMP/err" "$TMP/want-err"; then
+    echo "  FAIL [$label]: exit $code"
+    echo "    stdout: $(head -c 300 "$TMP/out")"
+    echo "    stderr: $(head -c 300 "$TMP/err")"
+    rc=1
+  fi
+}
+
 cd "$TMP" || exit 1
+
+### applying overwrites in any cell read order
 
 # A2=X and C2=Z on the first data row, B3=Y on the second
 printf 'a,b,c\n1,2,3\n4,5,6\n' > t.csv
@@ -70,7 +96,9 @@ X	2	Z
 4	Y	6
 ' '' 2tsv -1 t.csv
 
-# fixed width: header overwrite B1=H, and B3=Q on the second data row
+### fixed width
+
+# header overwrite B1=H, and B3=Q on the second data row
 printf 'name val\nal   1  \nbo   2  \n' > f.txt
 add f.txt B1 H B3 Q
 check_err "fixed" 'name,H
@@ -106,6 +134,8 @@ ef,g
 ' 'Warning: row 1 truncated
 ' select --fixed 2,4 -r 1024 -B 4096 -L 3 cut.txt
 
+### the header row
+
 # row 0 is the header row: after -R, after skipped blank rows, and for merged header rows
 printf 'junk\na,b\n1,2\n' > r.csv
 add r.csv B1 H B2 Q
@@ -139,7 +169,9 @@ check_err "merged header fixed limit" 'name unit
 al
 ' '' select --fixed 4 -d 2 -L 3 mf.txt
 
-# CSV overwrite source: a blank row, an empty key, a non-numeric key, columns out of order within a row
+### CSV overwrite source
+
+# a blank row, an empty key, a non-numeric key, columns out of order within a row
 printf 'a,b,c\n1,2,3\n4,5,6\n' > d.csv
 printf 'row,col,value\n\n,1,E\nr1,1,N\n1,2,Z\n1,0,X\n2,1,\n' > src.csv
 check_err "csv source" 'a,b,c
@@ -148,28 +180,6 @@ X,2,Z
 ' "Warning: overwrite source row skipped: invalid row or column ',1'
 Warning: overwrite source row skipped: invalid row or column 'r1,1'
 " echo --overwrite src.csv d.csv
-printf 'a,b\n1,2\n' > bulk.csv
-printf 'row,col,value\n1,1,X\n\n' > bulk-src.csv
-check_err "bulk-add skips blank rows" '' '' overwrite bulk.csv bulk-add bulk-src.csv
-check_err "bulk-add list" 'row,column,value,timestamp,author
-1,1,X,,
-' '' overwrite bulk.csv list
-
-# a bulk operation saves all of its entries or none: a conflict in the middle fails the command and saves nothing
-printf 'a,b,c\n1,2,3\n4,5,6\n7,8,9\n' > atomic.csv
-add atomic.csv B3 existing
-printf 'row,col,value\n1,0,first\n2,1,conflict\n3,2,third\n' > atomic-src.csv
-n=$((n + 1))
-# shellcheck disable=SC2086
-$RUN "$BIN/zsv_overwrite$EXE" atomic.csv bulk-add atomic-src.csv > out 2> err
-code=$?
-if [ "$code" = 0 ] || [ "$code" -ge 128 ] || ! grep -q '^Saved no entries from atomic-src.csv' err; then
-  echo "  FAIL [bulk-add all or none]: exit $code, stderr: $(cat err)"
-  rc=1
-fi
-check_err "bulk-add all or none: list" 'row,column,value,timestamp,author
-2,1,existing,,
-' '' overwrite atomic.csv list
 
 # a CSV source in any row order gives the result of the same entries sorted: rows out of order, a cell given twice
 # (the first entry wins), an invalid row (warned about once)
@@ -199,6 +209,31 @@ printf '\r,\rrow,col,value\r3,2,R3\r2,1,first\r1,0,R1\r0,1,H\r' > u-cr.csv
 for f in u-crlf.csv u-crlf-sorted.csv u-quote-value.csv u-cr.csv; do
   check_err "csv source rows: $f" "$U_WANT" "$SKIP2" echo --overwrite "$f" u.csv
 done
+# the raw order check's edge cases. An index of 10 or more digits (leading zeros, one above 32 bits, one above
+# SIZE_MAX that is invalid); a line longer than the check's 64 KB buffer, which the parser then checks
+printf 'row,col,value\n0000000000,1,H\n1,0,R1\n5000000000,0,X\n00000000002,1,first\n3,2,R3\n99999999999999999999,1,N\n' \
+  > u-digits.csv
+check_err "unsorted csv source, long indexes" "$U_WANT" "Warning: overwrite source row skipped: invalid row or column '99999999999999999999,1'
+" echo --overwrite u-digits.csv u.csv
+LONG64K=$(awk 'BEGIN { while (k++ < 66000) printf "y" }')
+printf 'row,col,value\n0,1,H\n1,0,R1\n5,0,%s\n2,1,first\n3,2,R3\n' "$LONG64K" > u-long.csv
+printf 'row,col,value\n0,1,H\n1,0,R1\n2,1,first\n3,2,R3\n5,0,%s\n' "$LONG64K" > u-long-sorted.csv
+for f in u-long.csv u-long-sorted.csv; do
+  check_err "csv source, a line longer than the order check buffer: $f" "$U_WANT" '' echo --overwrite "$f" u.csv
+done
+# 16-byte lines after a 26-byte header: the line at byte 65530 spans the check's first two reads after its row
+# index, and is the one out of row order
+awk 'BEGIN {
+  print "row,col,value,author,note"
+  for (k = 0; k < 4094; k++) print "000002,1,first2"
+  print "000001,0,R1xxxx"
+  print "000003,2,R3xxxx"
+}' > u-split.csv
+check_err "unsorted csv source, a line across two reads" 'a,b,c
+R1xxxx,2,3
+4,first2,6
+7,8,R3xxxx
+' '' echo --overwrite u-split.csv u.csv
 if [ -z "$RUN" ] && mkfifo u-fifo 2> /dev/null; then # a stream that cannot be reread, sorted or not
   for f in u-src.csv u-sorted.csv; do
     cat "$f" > u-fifo &
@@ -208,6 +243,62 @@ if [ -z "$RUN" ] && mkfifo u-fifo 2> /dev/null; then # a stream that cannot be r
     wait "$writer"
   done
 fi
+# indexes above INT64_MAX are distinct, and sort after the others (none matches an input row)
+printf 'a,b\n1,2\n' > h.csv
+printf 'row,col,value\n9223372036854775809,1,big2\n1,1,one\n9223372036854775808,1,big1\n18446744073709551615,0,max\n' \
+  > h-src.csv
+check_err "unsorted csv source, indexes above INT64_MAX" 'a,b
+1,one
+' '' echo --overwrite h-src.csv h.csv
+
+### sqlite3 overwrite source
+
+# a query that fails on an entry fails the command: on its first entry (at the start), or on a later one (the rows
+# before it are written)
+printf 'a,b\n1,2\n3,4\n5,6\n' > e.csv
+add e.csv B2 ok B3 bad B4 z
+E_DB=.zsv/data/e.csv/overwrite.sqlite3
+# abs() of the lowest integer fails with "integer overflow" when the query reaches the entry whose value is "bad"
+E_SQL="select row, column, case when value = 'bad' then abs(-9223372036854775807 - 1 - row * 0) else value end from overwrites"
+check_fail "sqlite3 source fails on its first entry" '' "Overwrite source sqlite3://$E_DB?sql=$E_SQL order by value = 'bad' desc: integer overflow
+" echo --overwrite "sqlite3://$E_DB?sql=$E_SQL order by value = 'bad' desc" e.csv
+check_fail "sqlite3 source fails on a later entry" 'a,b
+1,ok
+' "Overwrite source sqlite3://$E_DB?sql=$E_SQL order by row: integer overflow
+" echo --overwrite "sqlite3://$E_DB?sql=$E_SQL order by row" e.csv
+
+# a NULL value from a sqlite3 source is an empty value
+printf 'a,b\n1,2\n' > nul.csv
+add nul.csv B2 V
+check_err "sqlite3 NULL value" 'a,b
+1,
+' '' echo --overwrite "sqlite3://.zsv/data/nul.csv/overwrite.sqlite3?sql=select row, column, NULL from overwrites order by row, column" nul.csv
+
+### bulk operations
+
+printf 'a,b\n1,2\n' > bulk.csv
+printf 'row,col,value\n1,1,X\n\n' > bulk-src.csv
+check_err "bulk-add skips blank rows" '' '' overwrite bulk.csv bulk-add bulk-src.csv
+check_err "bulk-add list" 'row,column,value,timestamp,author
+1,1,X,,
+' '' overwrite bulk.csv list
+
+# a bulk operation saves all of its entries or none: a failed entry fails the command, names the entry's data row
+# (in file order, also from a file out of row order) and saves nothing
+printf 'a,b,c\n1,2,3\n4,5,6\n7,8,9\n' > atomic.csv
+add atomic.csv B3 existing
+printf 'row,col,value\n1,0,first\n2,1,conflict\n3,2,third\n' > atomic-src.csv
+check_fail "bulk-add all or none" - 'Value already exists at row 2 and column 1, use --force to force insert
+Saved no entries from atomic-src.csv: its data row 2 (row 2, column 1) failed
+' overwrite atomic.csv bulk-add atomic-src.csv
+printf 'row,col,value\n3,2,third\n1,0\n2,2,x\n' > atomic-novalue.csv
+check_fail "bulk-add all or none, missing value" - 'No value for row 1 and column 0
+Saved no entries from atomic-novalue.csv: its data row 2 (row 1, column 0) failed
+' overwrite atomic.csv bulk-add atomic-novalue.csv
+check_err "bulk-add all or none: list" 'row,column,value,timestamp,author
+2,1,existing,,
+' '' overwrite atomic.csv list
+
 # bulk-add from a file out of row order stores every entry; the sqlite source then applies them the same way
 printf 'row,col,value,author\n3,2,R3,ann\n2,1,first,bo\n1,0,R1,cy\n0,1,H\n' > u-bulk.csv
 check_err "bulk-add unsorted" '' '' overwrite u.csv bulk-add u-bulk.csv
@@ -225,31 +316,55 @@ U_OLD_LIST='row,column,value,timestamp,author
 check_err "bulk-add unsorted old value: list" "$U_OLD_LIST" '' overwrite u.csv list
 
 # an old value must match the target cell, not any saved value: a mismatch fails add, and fails a bulk-add whole
-n=$((n + 1))
-# shellcheck disable=SC2086
-$RUN "$BIN/zsv_overwrite$EXE" u.csv add 2-1 X --old-value H --no-timestamp > out 2> err
-code=$?
-if [ "$code" = 0 ] || [ "$code" -ge 128 ] ||
-  [ "$(cat err)" != 'Old value does not match the value at row 2 and column 1' ]; then
-  echo "  FAIL [add old value of another cell]: exit $code, stderr: $(cat err)"
-  rc=1
-fi
+check_fail "add old value of another cell" - 'Old value does not match the value at row 2 and column 1
+' overwrite u.csv add 2-1 X --old-value H --no-timestamp
 printf 'row,col,value,old value\n3,1,Z,\n2,1,X,H\n' > u-old-bad.csv
-n=$((n + 1))
-# shellcheck disable=SC2086
-$RUN "$BIN/zsv_overwrite$EXE" u.csv bulk-add u-old-bad.csv > out 2> err
-code=$?
-if [ "$code" = 0 ] || [ "$code" -ge 128 ] || ! grep -q '^Old value does not match the value at row 2 and column 1$' err ||
-  ! grep -q '^Saved no entries from u-old-bad.csv' err; then
-  echo "  FAIL [bulk-add old value of another cell]: exit $code, stderr: $(cat err)"
-  rc=1
-fi
+check_fail "bulk-add old value of another cell" - 'Old value does not match the value at row 2 and column 1
+Saved no entries from u-old-bad.csv: its data row 2 (row 2, column 1) failed
+' overwrite u.csv bulk-add u-old-bad.csv
 check_err "old value mismatch: list unchanged" "$U_OLD_LIST" '' overwrite u.csv list
 
-# a sqlite3 bulk file is read on its own connection: its entries are added to the target's overwrites
+# an entry's old value comes from the bulk file's "old value" column when it has one (an empty cell: none), else from
+# --old-value
+printf 'a,b,c\n1,2,3\n4,5,6\n' > ov.csv
+add ov.csv B2 Y C2 Z
+printf 'row,col,value,old value\n1,1,Y2,Y\n2,0,new,\n' > ov-col.csv
+check_err "bulk-add old value column over --old-value" '' '' overwrite ov.csv bulk-add ov-col.csv --old-value nope
+printf 'row,col,value\n1,2,Z2\n' > ov-nocol.csv
+check_fail "bulk-add --old-value without the column, mismatch" - 'Old value does not match the value at row 1 and column 2
+Saved no entries from ov-nocol.csv: its data row 1 (row 1, column 2) failed
+' overwrite ov.csv bulk-add ov-nocol.csv --old-value nope
+check_err "bulk-add --old-value without the column" '' '' overwrite ov.csv bulk-add ov-nocol.csv --old-value Z
+# from a file out of row order too: the entry for 1-1 holds Y2 and passes, the one for 2-0 does not
+printf 'row,col,value\n2,0,new2\n1,1,Y3\n' > ov-nocol-unsorted.csv
+check_fail "bulk-add --old-value without the column, unsorted" - 'Old value does not match the value at row 2 and column 0
+Saved no entries from ov-nocol-unsorted.csv: its data row 1 (row 2, column 0) failed
+' overwrite ov.csv bulk-add ov-nocol-unsorted.csv --old-value Y2
+check_err "bulk-add old value: list" 'row,column,value,timestamp,author
+1,1,Y2,,
+1,2,Z2,,
+2,0,new,,
+' '' overwrite ov.csv list
+
+# a sqlite3 bulk file is read on its own connection: its entries are added to the target's overwrites; a failed
+# entry is named by its row and column
 printf 'a,b\n1,2\n' > from-db.csv
 check_err "bulk-add from sqlite3" '' '' overwrite from-db.csv bulk-add .zsv/data/u.csv/overwrite.sqlite3
 check_err "bulk-add from sqlite3: list" "$U_OLD_LIST" '' overwrite from-db.csv list
+check_fail "bulk-add from sqlite3, conflict" - 'Value already exists at row 0 and column 1, use --force to force insert
+Saved no entries from .zsv/data/u.csv/overwrite.sqlite3: its entry for row 0, column 1 failed
+' overwrite from-db.csv bulk-add .zsv/data/u.csv/overwrite.sqlite3
+
+# indexes above INT64_MAX are distinct entries, from a file out of row order too
+check_err "bulk-add indexes above INT64_MAX" '' '' overwrite h.csv bulk-add h-src.csv
+check_err "bulk-add indexes above INT64_MAX: list" 'row,column,value,timestamp,author
+9223372036854775808,1,big1,,
+9223372036854775809,1,big2,,
+18446744073709551615,0,max,,
+1,1,one,,
+' '' overwrite h.csv list
+
+### the row buffer
 
 # columns 63 (the last direct slot), 64 and 70 (the sorted entries above it) of an 80-column file. In row 1 a long
 # value grows the value buffer after other values are loaded, and a CSV source repeats a slot and an entry column
@@ -269,13 +384,6 @@ $LONGV,A64_v6,A63,B0,v1_1
 v2_70,C64_value_12,v2_63,v2_0,v2_1
 " '' select --parser $p -1 wide.csv -- h70 h64 h63 h0 h1
 done
-
-# a NULL value from a sqlite3 source is an empty value
-printf 'a,b\n1,2\n' > nul.csv
-add nul.csv B2 V
-check_err "sqlite3 NULL value" 'a,b
-1,
-' '' echo --overwrite "sqlite3://.zsv/data/nul.csv/overwrite.sqlite3?sql=select row, column, NULL from overwrites order by row, column" nul.csv
 
 echo "  overwrite-apply: $n checks"
 exit $rc

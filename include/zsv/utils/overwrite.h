@@ -13,18 +13,15 @@ struct zsv_overwrite_ctx {
   struct {
     FILE *f;
     zsv_parser parser;
-    struct { // entries of a source not in row order, sorted; apart from sqlite3, which bulk-add uses to write
-      sqlite3 *db;
-      sqlite3_stmt *stmt;
-    } sorted;
   } csv;
   struct {
     char *filename;
     sqlite3 *db;
-    sqlite3_stmt *stmt; // select row, column, overwrite
+    sqlite3_stmt *stmt; // select row, column, value, ...; for a CSV source not in row order, its sorted copy
     const char *sql;
   } sqlite3;
   size_t row_ix;
+  size_t data_row; // a CSV source's data row (1 = the row after the header) of the entry last read
 };
 
 /**

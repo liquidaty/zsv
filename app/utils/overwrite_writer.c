@@ -122,8 +122,10 @@ void zsv_overwrite_writer_delete(struct zsv_overwrite *data) {
 }
 
 enum zsv_status zsv_overwrite_writer_add(struct zsv_overwrite *data) {
-  if (!data->overwrite->val.str)
+  if (!data->overwrite->val.str) {
+    fprintf(stderr, "No value for row %zu and column %zu\n", data->overwrite->row_ix, data->overwrite->col_ix);
     return zsv_status_error;
+  }
   if (data->force)
     data->ctx->sqlite3.sql =
       "INSERT OR REPLACE INTO overwrites (row, column, value, timestamp, author) VALUES (?, ?, ?, ?, ?)";
@@ -239,17 +241,31 @@ enum zsv_status zsv_overwrite_writer_bulk(struct zsv_overwrite *data) {
     fprintf(stderr, "Could not begin transaction: %s\n", sqlite3_errmsg(db));
     err = zsv_status_error;
   } else {
-    while ((err = zsv_overwrite_next(src, data->overwrite)) == zsv_status_ok && data->overwrite->have &&
-           (err = data->next(data)) == zsv_status_ok)
+    char entry_failed = 0;
+    for (;;) {
+      if ((err = zsv_overwrite_next(src, data->overwrite)) != zsv_status_ok || !data->overwrite->have)
+        break;
+      if ((err = data->next(data)) != zsv_status_ok) {
+        entry_failed = 1;
+        break;
+      }
       data->overwrite->timestamp = 0;
+    }
     if (err == zsv_status_ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
       fprintf(stderr, "Could not commit changes: %s\n", sqlite3_errmsg(db));
       err = zsv_status_error;
     }
     if (err != zsv_status_ok) {
       sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-      fprintf(stderr, "Saved no entries from %s: a bulk operation saves all of its entries or none\n",
-              (const char *)data->bulk_file);
+      const char *bulk_file = (const char *)data->bulk_file;
+      if (!entry_failed)
+        fprintf(stderr, "Saved no entries from %s\n", bulk_file);
+      else if (src->data_row) // a CSV file
+        fprintf(stderr, "Saved no entries from %s: its data row %zu (row %zu, column %zu) failed\n", bulk_file,
+                src->data_row, data->overwrite->row_ix, data->overwrite->col_ix);
+      else
+        fprintf(stderr, "Saved no entries from %s: its entry for row %zu, column %zu failed\n", bulk_file,
+                data->overwrite->row_ix, data->overwrite->col_ix);
     }
   }
   zsv_overwrite_context_delete(src);

@@ -71,25 +71,42 @@ static inline void zsv_overwrite_copy(unsigned char *dst, const unsigned char *s
     memcpy(dst, src, n);
 }
 
+// zsv_overwrite_advance()'s failure path: the source printed the cause. Stop loading, and abort the parse (see
+// zsv_cancelled_status())
+ZSV_NOINLINE static void zsv_overwrite_source_failed(zsv_parser parser) {
+  parser->overwrite.odata.have = 0;
+  if (!parser->overwrite.source_failed) {
+    parser->overwrite.source_failed = 1;
+    zsv_abort(parser);
+  }
+}
+
+// read the source's next entry into odata
+static inline void zsv_overwrite_advance(zsv_parser parser) {
+  struct zsv_overwrite *ow = &parser->overwrite;
+  if (VERY_UNLIKELY(ow->next(ow->ctx, &ow->odata) != zsv_status_ok))
+    zsv_overwrite_source_failed(parser);
+}
+
 /*
  * Load row row_ix's overwrites: skip the source's entries for earlier rows, then copy each of this row's values into
  * row_buf.values. Columns 0-63 go to their slot and set their mask bit; higher columns are inserted into the sorted
  * entries. A later entry for a loaded column is dropped. Out of memory prints a message once and aborts the parse
- * (see zsv_cancelled_status()); the entries loaded so far stay. Sets next_row, and installs zsv_get_cell_1() when
- * no overwrites are left
+ * (see zsv_cancelled_status()), as does a source that cannot supply an entry; the entries loaded so far stay. Sets
+ * next_row, and installs zsv_get_cell_1() when no overwrites are left
  */
 ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
   struct zsv_overwrite *ow = &parser->overwrite;
   struct zsv_overwrite_data *od = &ow->odata;
   ow->row_buf.row_ix = row_ix;
   while (od->have && od->row_ix < row_ix)
-    ow->next(ow->ctx, od);
+    zsv_overwrite_advance(parser);
   size_t used = 0;
   uint64_t mask = 0;
   ow->row_buf.count = 0;
   unsigned char *values = ow->row_buf.values;
   size_t vroom = values ? ow->row_buf.values_allocated : 0;
-  for (; od->have && od->row_ix == row_ix; ow->next(ow->ctx, od)) {
+  for (; od->have && od->row_ix == row_ix; zsv_overwrite_advance(parser)) {
     size_t col = od->col_ix, len = od->val.len;
     struct zsv_overwrite_entry *e;
     if (VERY_LIKELY(col < 64)) {
