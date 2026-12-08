@@ -122,11 +122,12 @@ const unsigned char *zsv_strtrim_left(const char unsigned *restrict s, size_t *l
 const unsigned char *zsv_strtrim(const char unsigned *restrict s, size_t *lenp);
 
 /**
- * zsv_strunescape_backslash(): convert consecutive white to single space
+ * zsv_strunescape_backslash(): in place, replace each two-byte escape \t, \n
+ * and \r with a TAB, LF or CR. Any other backslash stays as it is
  *
  * @param s     string to convert
  * @param len   length of input string
- * @param flags bitfield of ZSV_STRWHITE_FLAG_XXX values
+ * @return      new length of s
  */
 size_t zsv_strunescape_backslash(unsigned char *s, size_t len);
 

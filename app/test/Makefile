@@ -123,7 +123,7 @@ TESTS+=test-fast-fallback test-fast-cut-row test-fast-quote-across-buffers test-
 TESTS+=test-fixed-max-columns
 TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-quoted test-fixed-auto-merged test-pretty-invalid-utf8
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
-TESTS+=test-tab-auto-recognize test-select-clean-once
+TESTS+=test-tab-auto-recognize test-select-clean-once test-select-pull-clean-once
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
 # minimal built-in ENV), and that multi-binary orchestration is not set up in the emcc/wasm
@@ -858,6 +858,23 @@ test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clea
 	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -j $$j -n -- 2 3 2 3 > ${TMP_DIR}/$@.j$$j || exit 1; done; \
 	  ${CMP} ${TMP_DIR}/$@.j1 ${TMP_DIR}/$@.j4 || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
 
+# select-pull with -w or -e, which rewrite a cell in place, cleans a cell once per row: a repeated column, a search
+# and --merge read the cleaned value. On the large file, select gives the expected output
+SELECT_PULL_CLEAN_ONCE_ARGS="-w -- b b" "-w -s q" "-e @ -- b a b" "-e @ -s q" "-w -e @ --merge" "-w -e @ --merge -s q"
+test-select-pull-clean-once: ${BUILD_DIR}/bin/zsv_select-pull${EXE} ${BUILD_DIR}/bin/zsv_select${EXE} \
+  ${TMP_DIR}/select-clean-once.csv
+	@${TEST_INIT}
+	@rm -f ${TMP_DIR}/$@.out
+	@printf 'a,b,a\n"x  y"," p\r\n  q  r",\n,"m  n","s \n t"\n' > ${TMP_DIR}/$@.csv
+	@(for a in ${SELECT_PULL_CLEAN_ONCE_ARGS}; do echo "== $$a" >> ${TMP_DIR}/$@.out; \
+	  ${PREFIX} $< ${TMP_DIR}/$@.csv $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; done) || ${TEST_FAIL}
+	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	@(for a in "-w" "-e @"; do \
+	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -n -- 3 2 3 > ${TMP_DIR}/$@.pull && \
+	  ${PREFIX} ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clean-once.csv $$a -n -- 3 2 3 > ${TMP_DIR}/$@.select && \
+	  ${CMP} ${TMP_DIR}/$@.pull ${TMP_DIR}/$@.select || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
+	@(${PREFIX} $< ${TMP_DIR}/$@.csv -w -s q -- b b ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
 ifneq ($(ZSV_NO_PARALLEL),1)
 # select built with ZSV_SELECT_TEST_CHUNK_ALLOC: ZSV_SELECT_TEST_FAIL=<site><chunk> fails that chunk's allocation
 SELECT_CHUNK_ALLOC_DIR=${TMP_DIR}/chunk-alloc/${BUILD_SUBDIR}/${CCBN}
@@ -867,8 +884,8 @@ ${SELECT_CHUNK_ALLOC_EXE}: ${BUILD_DIR}/bin/zsv_select${EXE}
 	  DEBUG=${DEBUG} STANDALONE_PFX=${SELECT_CHUNK_ALLOC_DIR}/zsv_ \
 	  CFLAGS_O="$(if $(filter 1,${DEBUG}),-O0,-O3) -DZSV_SELECT_TEST_CHUNK_ALLOC"
 
-# A parallel chunk whose writer (w), parser (p) or cleaned-cell cache (c) allocation fails: select prints an error
-# and exits nonzero
+# A parallel chunk whose writer (w), parser (p), cleaned-cell cache (c) or search regex (r) allocation fails: select
+# prints an error and exits nonzero
 test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.csv
 	@${TEST_INIT}
 	@(for f in w1 p2 c3; do \
@@ -883,6 +900,14 @@ test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.
 	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 	@(ZSV_SELECT_TEST_FAIL=c3 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 2>/dev/null \
 	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+ifeq ($(HAVE_PCRE2_8),1)
+	@(ZSV_SELECT_TEST_FAIL=r2 ${RC_PREFIX} $< ${TMP_DIR}/select-clean-once.csv --regex-search 'q +1' -j 4 \
+	    > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  ${EXIT_GRACEFUL_FAIL} && ${STRIP_CR} ${TMP_DIR}/$@.err | grep -qx "Chunk 2: out of memory") \
+	  && ${TEST_PASS} || ${TEST_FAIL}
+	@(ZSV_SELECT_TEST_FAIL=r2 ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv --regex-search 'q +1' -j 4 2>/dev/null \
+	  ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+endif
 endif
 
 # A quoted header cell: select --parser fast writes and matches it unquoted, as compat does, also

@@ -33,6 +33,7 @@ static void zsv_select_add_regex(struct zsv_select_data *data, const char *patte
 
 /**
  * @brief create a full, independent duplicate of the regex list
+ * @return the duplicate, or NULL if out of memory
  */
 static struct zsv_select_regex *zsv_select_regexs_dup(struct zsv_select_regex *src) {
   struct zsv_select_regex *head = NULL;
@@ -53,6 +54,10 @@ static struct zsv_select_regex *zsv_select_regexs_dup(struct zsv_select_regex *s
     new_node->regex = zsv_pcre2_8_new(src->pattern);
 
     *tail = new_node;
+    if (!new_node->regex) { // the pattern compiled once already, so this is out of memory
+      zsv_select_regexs_delete(head);
+      return NULL;
+    }
     tail = &new_node->next;
     src = src->next;
   }

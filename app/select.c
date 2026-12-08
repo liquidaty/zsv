@@ -149,7 +149,7 @@ static char zsv_select_test_chunk_alloc_fails(char site, int chunk_id) {
 #define ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc)                                                                  \
   (zsv_select_test_chunk_alloc_fails(site, chunk_id) ? NULL : (alloc))
 #else
-// a chunk allocation: site is 'w' (writer), 'p' (parser) or 'c' (cleaned-cell cache)
+// a chunk allocation: site is 'w' (writer), 'p' (parser), 'c' (cleaned-cell cache) or 'r' (search regexs)
 #define ZSV_SELECT_CHUNK_ALLOC(site, chunk_id, alloc) (alloc)
 #endif
 
@@ -168,12 +168,6 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   data.out_of_memory = 0;
   data.raw_cell_size = 0;
   data.cancelled = 0; // necessary in case we are re-running due to incorrect chunk start
-
-#ifdef HAVE_PCRE2_8
-  // duplicate data.search_regexs for thread safety
-  if (data.search_regexs)
-    data.search_regexs = zsv_select_regexs_dup(data.search_regexs);
-#endif
 
   struct zsv_opts opts = {0};
   opts.max_columns = cdata->opts->max_columns;
@@ -227,6 +221,13 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
   char cleaned_ok =
     !data.cleaned ||
     (data.cleaned = ZSV_SELECT_CHUNK_ALLOC('c', cdata->id, calloc(data.opts->max_columns, sizeof(*data.cleaned))));
+  char regexs_ok = 1;
+#ifdef HAVE_PCRE2_8
+  // the copy's own compiled regexs, for thread safety; freed below
+  if (data.search_regexs)
+    regexs_ok =
+      !!(data.search_regexs = ZSV_SELECT_CHUNK_ALLOC('r', cdata->id, zsv_select_regexs_dup(data.search_regexs)));
+#endif
 
   // initialize parser
   opts.stream = stream;
@@ -237,7 +238,7 @@ static void *zsv_select_process_chunk_internal(struct zsv_chunk_data *cdata) {
 
   // process
   enum zsv_status setup_stat;
-  if (!cleaned_ok || !data.csv_writer || !data.parser) {
+  if (!cleaned_ok || !regexs_ok || !data.csv_writer || !data.parser) {
     zsv_select_chunk_errprintf(&err, "Chunk %d: out of memory\n", cdata->id);
     setup_stat = zsv_status_memory;
   } else
