@@ -675,10 +675,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *pa
     struct zsv_pretty_data *h = zsv_pretty_init(&opts, parser_opts, custom_prop_handler, input_path);
     if (!h)
       rc = 1;
-    else {
+    else if (!h->parser) {
+      zsv_pretty_destroy(h);
+      rc = 1;
+    } else {
       zsv_handle_ctrl_c_signal();
       enum zsv_status status;
-      while (zsv_parse_more(h->parser) == zsv_status_ok)
+      while ((status = zsv_parse_more(h->parser)) == zsv_status_ok)
         ;
 
       while (!rc && !zsv_signal_interrupted && (status = zsv_parse_more(h->parser)) == zsv_status_ok)
@@ -686,6 +689,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *pa
 
       zsv_pretty_flush(h);
       zsv_pretty_destroy(h);
+      if (zsv_parse_failed(status))
+        rc = 1;
     }
   }
   if (opts.out && opts.out != stdout)

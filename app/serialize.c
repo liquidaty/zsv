@@ -362,7 +362,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
     // process the input data
     zsv_handle_ctrl_c_signal();
-    while (!zsv_signal_interrupted && zsv_parse_more(data.parser) == zsv_status_ok)
+    enum zsv_status status = zsv_status_ok;
+    while (!zsv_signal_interrupted && (status = zsv_parse_more(data.parser)) == zsv_status_ok)
       ;
 
     if (data.err_msg)
@@ -370,6 +371,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     zsv_finish(data.parser);
     zsv_delete(data.parser);
     serialize_cleanup(&data);
+    if (zsv_parse_failed(status))
+      return 1;
   }
   return 0;
 }

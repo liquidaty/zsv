@@ -296,11 +296,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     data.delimiter = (unsigned char)(opts.delimiter ? opts.delimiter : ',');
     // process the input data
     zsv_handle_ctrl_c_signal();
-    enum zsv_status status;
+    enum zsv_status status = zsv_status_ok;
     while (!zsv_signal_interrupted && (status = zsv_parse_more(data.parser)) == zsv_status_ok)
       ;
     zsv_finish(data.parser);
     zsv_delete(data.parser);
+    if (zsv_parse_failed(status))
+      err = 1;
   }
   int write_err = zsv_check_cleanup(&data);
   if (!err)

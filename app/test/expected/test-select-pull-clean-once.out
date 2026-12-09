@@ -1,0 +1,24 @@
+== -w -- b b
+b,b
+"p
+q r","p
+q r"
+m n,m n
+== -w -s q
+a,b,a
+x y,"p
+q r",
+== -e @ -- b a b
+b,a,b
+p@  q  r,x  y,p@  q  r
+m  n,,m  n
+== -e @ -s q
+a,b,a
+x  y,p@  q  r,
+== -w -e @ --merge
+a,b
+x y,p@q r
+s@t,m n
+== -w -e @ --merge -s q
+a,b
+x y,p@q r

@@ -1,0 +1,61 @@
+== --unescape -- b a a b
+b,a,a,b
+"p
+  q  r",x	y,x	y,"p
+  q  r"
+z,"foo
+bar","foo
+bar",z
+== --unescape -n -- 1 2000 1 2000
+a,,a,
+x	y,,x	y,
+"foo
+bar",,"foo
+bar",
+== --unescape -s y
+a,b
+x	y,"p
+  q  r"
+== -w -- b b
+b,b
+"p
+q r","p
+q r"
+z,z
+== -w -s q
+a,b
+x\ty,"p
+q r"
+== -e @ -- b b
+b,b
+p@  q  r,p@  q  r
+z,z
+== -e @ -s q
+a,b
+x\ty,p@  q  r
+== -W --unescape -- a a
+a,a
+x	y,x	y
+"foo
+bar","foo
+bar"
+== --unescape --sample-size 5 --seed 1 -- a a
+a,a
+x	y,x	y
+"foo
+bar","foo
+bar"
+== --unescape --merge 
+a,b
+x	y,p	q
+"m
+n",
+== -W --unescape (NUL first byte) 
+a,b
+x	y,1
+== --unescape --merge -s y
+a,b
+x	y,p	q
+== -W --unescape (NUL first byte) -s y
+a,b
+x	y,1

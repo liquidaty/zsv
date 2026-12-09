@@ -40,6 +40,7 @@ static void zsv_parallel_data_delete(struct zsv_parallel_data *pdata) {
     }
     free(pdata->threads);
     free(pdata->chunk_data);
+    free(pdata->setup);
     free(pdata);
   }
 }

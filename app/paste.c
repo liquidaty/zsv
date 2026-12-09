@@ -162,6 +162,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     // print one row at a time
     while (zsv_paste_load_row(inputs))
       zsv_paste_print_row(writer, inputs);
+    for (struct zsv_paste_input_file *pf = inputs; pf; pf = pf->next)
+      if (zsv_parse_failed(pf->zsv_status))
+        status = zsv_paste_status_error;
   }
 
 zsv_paste_done:

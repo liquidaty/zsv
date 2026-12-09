@@ -149,21 +149,25 @@ const char *zsv_echo_usage_msg[] = {
   "  e.g. sqlite3://overwrites.db?sql=select row, column, value from overwrites order by row, column",
   "",
   "- /path/to/file.csv",
-  "  path to CSV file with columns row,col,val (in that order) and rows pre-sorted by row and column",
+  "  path to CSV file with columns row,col,val (in that order) and rows in any order",
 #endif
   NULL,
 };
 
 /*
  * Parse all input and finish. Returns zsv_status_overflow if a row failed the
- * overflow_error check, otherwise zsv_status_ok
+ * overflow_error check, zsv_status_memory or zsv_status_error if the parse stopped
+ * on that error (e.g. an overwrite source that could not supply an entry), otherwise
+ * zsv_status_ok
  */
 static enum zsv_status zsv_echo_parse(zsv_parser parser) {
   enum zsv_status stat = zsv_status_ok;
   while (!zsv_signal_interrupted && (stat = zsv_parse_more(parser)) == zsv_status_ok)
     ;
   enum zsv_status finish_stat = zsv_finish(parser);
-  return stat == zsv_status_overflow || finish_stat == zsv_status_overflow ? zsv_status_overflow : zsv_status_ok;
+  if (stat == zsv_status_overflow || finish_stat == zsv_status_overflow)
+    return zsv_status_overflow;
+  return zsv_parse_failed(stat) ? stat : zsv_status_ok;
 }
 
 static int zsv_echo_usage(void) {

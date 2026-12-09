@@ -134,7 +134,10 @@ struct zsv_opt_overwrite {
   void *ctx;
   enum zsv_status (*open)(void *ctx);
   /* next(): the next entry, in ascending row order (any column order within a row); odata->val need only stay valid
-   * until the following call */
+   * until the following call. After the last entry, set odata->have to 0 and return zsv_status_ok. On failure (after
+   * printing the cause), set odata->have to 0 and return an error status: the parser then stops, and the parse
+   * returns zsv_status_error (zsv_new() fails if it is the first call). The parser reads the status only when have
+   * is 0, so a failure that leaves have set goes unnoticed */
   enum zsv_status (*next)(void *ctx, struct zsv_overwrite_data *odata);
   enum zsv_status (*close)(void *ctx);
   char cancel; // explicitly cancel application of overwrites

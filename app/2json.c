@@ -389,12 +389,16 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         opts.ctx = &data;
         if (zsv_new_with_properties(&opts, custom_prop_handler, input_path, &data.parser) == zsv_status_ok) {
           zsv_handle_ctrl_c_signal();
-          while (!data.err && !zsv_signal_interrupted && zsv_parse_more(data.parser) == zsv_status_ok)
+          enum zsv_status stat = zsv_status_ok;
+          while (!data.err && !zsv_signal_interrupted && (stat = zsv_parse_more(data.parser)) == zsv_status_ok)
             ;
           zsv_finish(data.parser);
           zsv_delete(data.parser);
           jsonwriter_end_all(data.jsw);
-        }
+          if (zsv_parse_failed(stat))
+            data.err = 1;
+        } else
+          data.err = 1;
         err = data.err;
       }
     }

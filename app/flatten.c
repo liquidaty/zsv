@@ -842,6 +842,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       data.input_path = argv[arg_i];
   }
 
+  // flatten reads raw cells (a cell handler), which overwrites do not reach
+  if (!err && opts.overwrite_auto)
+    err = zsv_printerr(1, "cannot apply overwrites (-1, --apply-overwrites)");
+
   if (!data.in) {
 #ifdef NO_STDIN
     err = zsv_printerr(1, "Please specify an input file");
@@ -911,12 +915,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         err = data.cancelled = zsv_printerr(1, "Unable to create csv parser");
       else {
         zsv_set_scan_filter(handle, zsv_filter_write, tmp_f);
-        enum zsv_status status;
+        enum zsv_status status = zsv_status_ok;
         while (!data.cancelled && !zsv_signal_interrupted && (status = zsv_parse_more(handle)) == zsv_status_ok)
           ;
         zsv_finish(handle);
         zsv_delete(handle);
-        if (fflush(tmp_f))
+        if (zsv_parse_failed(status))
+          err = data.cancelled = 1;
+        else if (fflush(tmp_f))
           err = data.cancelled = zsv_printerr(1, "Unable to write to temporary file %s", tmp_fn);
         rewind(tmp_f);
       }

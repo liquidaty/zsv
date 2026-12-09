@@ -17,10 +17,11 @@ struct zsv_overwrite_ctx {
   struct {
     char *filename;
     sqlite3 *db;
-    sqlite3_stmt *stmt; // select row, column, overwrite
+    sqlite3_stmt *stmt; // select row, column, value, ...; for a CSV source not in row order, its sorted copy
     const char *sql;
   } sqlite3;
   size_t row_ix;
+  size_t data_row; // a CSV source's data row (1 = the row after the header) of the entry last read
 };
 
 /**
@@ -58,7 +59,7 @@ struct zsv_overwrite_opts {
    * 2. CSV file source
    *   /path/to/file.csv",
    * where the CSV columns are row,col,val (in that order, with a header row),
-   * and rows already-sorted by row and column",
+   * and rows in any order (zsv_overwrite_open() sorts them if needed)",
    */
   const char *src;
 };

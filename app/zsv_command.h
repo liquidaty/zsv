@@ -24,6 +24,12 @@
 
 #include <zsv/utils/err.h>
 
+// 1 if a parse stopped on an error rather than at the end of its input: out of memory, or an overwrite source (-1)
+// that could not supply its next entry, which printed the cause
+static inline char zsv_parse_failed(enum zsv_status stat) {
+  return stat == zsv_status_memory || stat == zsv_status_error;
+}
+
 #ifdef ZSV_COMMAND_NO_OPTIONS
 ZSV_MAIN_NO_OPTIONS_DECL(ZSV_COMMAND);
 #else

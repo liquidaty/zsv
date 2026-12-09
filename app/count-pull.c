@@ -70,10 +70,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       err = 1;
     } else {
       size_t count = 0;
-      while (zsv_next_row(parser) == zsv_status_row)
+      enum zsv_status stat;
+      while ((stat = zsv_next_row(parser)) == zsv_status_row)
         count++;
       zsv_delete(parser);
-      printf("%zu\n", count > 0 ? count - 1 : 0);
+      if (zsv_parse_failed(stat)) // the count is incomplete: print none
+        err = 1;
+      else
+        printf("%zu\n", count > 0 ? count - 1 : 0);
     }
   }
 

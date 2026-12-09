@@ -59,8 +59,8 @@ HEADER=row,column,value,timestamp,author
 
 test: \
 	test-1 test-2 test-excel-cells test-add test-remove test-old-value test-force \
-	test-bulk-add test-bulk-remove test-echo-overwrite-auto test-timestamp test-init-fail test-old-value-missing \
-	test-remove-all-keeps-bulk-file test-remove-all-arg-error test-list-none
+	test-bulk-add test-bulk-add-old-value-mismatch test-bulk-remove test-echo-overwrite-auto test-timestamp test-init-fail \
+	test-old-value-missing test-remove-all-keeps-bulk-file test-remove-all-arg-error test-list-none
 
 test-1:
 	@${TEST_INIT}
@@ -151,9 +151,20 @@ test-force:
 test-bulk-add:
 	@${TEST_INIT}
 	@${PREFIX} ${EXE} dummy2.csv clear
-	@${PREFIX} ${EXE} dummy2.csv add 1-1 OLD_V1 --no-timestamp # for old value test
-	@${PREFIX} ${EXE} dummy2.csv add 2-1 OLD_VAL2 --no-timestamp
+	@${PREFIX} ${EXE} dummy2.csv add 1-1 OLD_V1 --no-timestamp # the old value of row 1 in overwrite.csv
+	@${PREFIX} ${EXE} dummy2.csv add 2-1 V2 --no-timestamp # and of row 2
 	@${PREFIX} ${EXE} dummy2.csv bulk-add overwrite.csv
+	@(${PREFIX} ${EXE} dummy2.csv list > ${TMP_DIR}/$@.out && \
+	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL})
+
+# row 2's old value in overwrite.csv, V2, is not the value of 2-1, so the bulk-add fails and adds nothing
+test-bulk-add-old-value-mismatch:
+	@${TEST_INIT}
+	@${PREFIX} ${EXE} dummy2.csv clear
+	@${PREFIX} ${EXE} dummy2.csv add 1-1 OLD_V1 --no-timestamp
+	@${PREFIX} ${EXE} dummy2.csv add 2-1 OLD_VAL2 --no-timestamp
+	@(! ${RC_PREFIX} ${EXE} dummy2.csv bulk-add overwrite.csv 2> ${TMP_DIR}/$@.err && \
+	${CMP} ${TMP_DIR}/$@.err expected/$@.err && ${TEST_PASS} || ${TEST_FAIL})
 	@(${PREFIX} ${EXE} dummy2.csv list > ${TMP_DIR}/$@.out && \
 	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL})
 
@@ -161,7 +172,7 @@ test-bulk-remove:
 	@${TEST_INIT}
 	@${PREFIX} ${EXE} dummy2.csv clear
 	@${PREFIX} ${EXE} dummy2.csv add 1-1 OLD_V1 --no-timestamp # for old value test
-	@${PREFIX} ${EXE} dummy2.csv add 2-1 OLD_VAL2 --no-timestamp
+	@${PREFIX} ${EXE} dummy2.csv add 2-1 V2 --no-timestamp
 	@${PREFIX} ${EXE} dummy2.csv bulk-add overwrite.csv
 	@${PREFIX} ${EXE} dummy2.csv bulk-remove remove.csv
 	@(${PREFIX} ${EXE} dummy2.csv list > ${TMP_DIR}/$@.out && \

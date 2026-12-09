@@ -464,8 +464,9 @@ static void zsv_desc_cleanup(struct zsv_desc_data *data) {
 
 #define ZSV_DESC_TMPFN_TEMPLATE "zsv_desc_XXXXXXXXXXXX"
 
-static void zsv_desc_execute(struct zsv_desc_data *data, struct zsv_prop_handler *custom_prop_handler,
-                             const char *input_path) {
+// parse the input. Returns 1 if the parser could not start or the parse stopped on an error
+static int zsv_desc_execute(struct zsv_desc_data *data, struct zsv_prop_handler *custom_prop_handler,
+                            const char *input_path) {
   data->opts->cell_handler = zsv_desc_cell;
   data->opts->row_handler = zsv_desc_row;
   data->opts->ctx = data;
@@ -474,7 +475,7 @@ static void zsv_desc_execute(struct zsv_desc_data *data, struct zsv_prop_handler
     data->max_enum = ZSV_DESC_MAX_ENUM_DEFAULT;
   if (zsv_new_with_properties(data->opts, custom_prop_handler, input_path, &data->parser) == zsv_status_ok) {
     FILE *input_temp_file = NULL;
-    enum zsv_status status;
+    enum zsv_status status = zsv_status_ok;
     if (input_temp_file)
       zsv_set_scan_filter(data->parser, zsv_filter_write, input_temp_file);
     while (!zsv_signal_interrupted && (status = zsv_parse_more(data->parser)) == zsv_status_ok)
@@ -484,7 +485,9 @@ static void zsv_desc_execute(struct zsv_desc_data *data, struct zsv_prop_handler
       fclose(input_temp_file);
     zsv_finish(data->parser);
     zsv_delete(data->parser);
+    return zsv_parse_failed(status);
   }
+  return 1;
 }
 
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *opts,
@@ -547,6 +550,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       }
     }
 
+    // desc reads raw cells (a cell handler), which overwrites do not reach
+    if (!data.err && data.opts->overwrite_auto)
+      data.err = zsv_printerr(zsv_desc_status_error, "cannot apply overwrites (-1, --apply-overwrites)");
+
     zsv_handle_ctrl_c_signal();
 
     if (!data.err && !(data.csv_writer = zsv_writer_new(&writer_opts)))
@@ -565,7 +572,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       return 1;
     }
 
-    zsv_desc_execute(&data, custom_prop_handler, input_path);
+    if (zsv_desc_execute(&data, custom_prop_handler, input_path)) {
+      zsv_desc_cleanup(&data);
+      return 1;
+    }
     zsv_desc_finalize(&data);
     zsv_desc_print(&data);
     zsv_desc_cleanup(&data);
