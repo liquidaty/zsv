@@ -245,7 +245,14 @@ done
 # SIZE_MAX that is invalid); a line longer than the check's 64 KB buffer, which the parser then checks
 printf 'row,col,value\n0000000000,1,H\n1,0,R1\n5000000000,0,X\n00000000002,1,first\n3,2,R3\n99999999999999999999,1,N\n' \
   > u-digits.csv
-check_err "unsorted csv source, long indexes" "$U_WANT" "Warning: overwrite source row skipped: invalid row or column '99999999999999999999,1'
+# a build whose size_t has 32 bits (wasm) also skips the index above 32 bits, and cannot hold an index above INT64_MAX
+printf 'row,col,value\n4294967296,0,X\n' > u-probe.csv
+IDX64=1
+$RUN "$BIN/zsv_echo$EXE" --overwrite u-probe.csv u.csv 2>&1 > /dev/null | grep -q 'invalid row' && IDX64=
+U_DIGITS_ERR=''
+[ -z "$IDX64" ] && U_DIGITS_ERR="Warning: overwrite source row skipped: invalid row or column '5000000000,0'
+"
+check_err "unsorted csv source, long indexes" "$U_WANT" "${U_DIGITS_ERR}Warning: overwrite source row skipped: invalid row or column '99999999999999999999,1'
 " echo --overwrite u-digits.csv u.csv
 LONG64K=$(awk 'BEGIN { while (k++ < 66000) printf "y" }')
 printf 'row,col,value\n0,1,H\n1,0,R1\n5,0,%s\n2,1,first\n3,2,R3\n' "$LONG64K" > u-long.csv
@@ -279,9 +286,11 @@ fi
 printf 'a,b\n1,2\n' > h.csv
 printf 'row,col,value\n9223372036854775809,1,big2\n1,1,one\n9223372036854775808,1,big1\n18446744073709551615,0,max\n' \
   > h-src.csv
-check_err "unsorted csv source, indexes above INT64_MAX" 'a,b
+if [ -n "$IDX64" ]; then
+  check_err "unsorted csv source, indexes above INT64_MAX" 'a,b
 1,one
 ' '' echo --overwrite h-src.csv h.csv
+fi
 
 ### sqlite3 overwrite source
 
@@ -388,20 +397,22 @@ Saved no entries from .zsv/data/u.csv/overwrite.sqlite3: its entry for row 0, co
 ' overwrite from-db.csv bulk-add .zsv/data/u.csv/overwrite.sqlite3
 
 # indexes above INT64_MAX are distinct entries, from a file out of row order too; list shows them in unsigned order
-check_err "bulk-add indexes above INT64_MAX" '' '' overwrite h.csv bulk-add h-src.csv
-check_err "bulk-add indexes above INT64_MAX: list" 'row,column,value,timestamp,author
+if [ -n "$IDX64" ]; then
+  check_err "bulk-add indexes above INT64_MAX" '' '' overwrite h.csv bulk-add h-src.csv
+  check_err "bulk-add indexes above INT64_MAX: list" 'row,column,value,timestamp,author
 1,1,one,,
 9223372036854775808,1,big1,,
 9223372036854775809,1,big2,,
 18446744073709551615,0,max,,
 ' '' overwrite h.csv list
-# the saved overwrites apply in unsigned row order too: the rows above INT64_MAX come after row 1
-check_err "bulk-add indexes above INT64_MAX: apply" 'a,b
+  # the saved overwrites apply in unsigned row order too: the rows above INT64_MAX come after row 1
+  check_err "bulk-add indexes above INT64_MAX: apply" 'a,b
 1,one
 ' '' echo --apply-overwrites h.csv
-check_err "bulk-add indexes above INT64_MAX: select -1" 'a,b
+  check_err "bulk-add indexes above INT64_MAX: select -1" 'a,b
 1,one
 ' '' select -1 h.csv
+fi
 
 ### desc and flatten read raw cells, which overwrites do not reach: they reject -1
 
