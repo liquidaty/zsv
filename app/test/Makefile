@@ -843,9 +843,10 @@ ${TMP_DIR}/select-clean-once.csv:
 	@awk 'BEGIN{print "id,v,w"; for(i=0;i<120000;i++) printf "%d,x%st%d%sny,\"  p \r\n  q  %d\"\n", i, "\\", i, "\\", i}' > $@
 
 # A cleaner that rewrites a cell (--unescape, -w, -e) cleans it once per row: a repeated column, a search and --merge
-# read the cleaned value, and -j 4 gives the serial output
+# read the cleaned value, and -j 4 gives the serial output (where select has -j: not with ZSV_NO_PARALLEL or emcc)
 CLEAN_ONCE_ARGS="--unescape -- b a a b" "--unescape -n -- 1 2000 1 2000" "--unescape -s y" "-w -- b b" "-w -s q" \
   "-e @ -- b b" "-e @ -s q" "-W --unescape -- a a" "--unescape --sample-size 5 --seed 1 -- a a"
+CLEAN_ONCE_JOBS=$(if $(filter 1,${ZSV_NO_PARALLEL}),,$(if $(filter emcc,${CCBN}),,1))
 test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clean-once.csv
 	@${TEST_INIT}
 	@rm -f ${TMP_DIR}/$@.out ${TMP_DIR}/$@.j*
@@ -859,9 +860,11 @@ test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clea
 	  echo "== -W --unescape (NUL first byte) $$a" >> ${TMP_DIR}/$@.out; \
 	  ${PREFIX} $< ${TMP_DIR}/$@.nul.csv -W --unescape $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; done) || ${TEST_FAIL}
 	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+ifneq (${CLEAN_ONCE_JOBS},)
 	@(for a in "--unescape" "-w" "-e @"; do for j in 1 4; do \
 	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -j $$j -n -- 2 3 2 3 > ${TMP_DIR}/$@.j$$j || exit 1; done; \
 	  ${CMP} ${TMP_DIR}/$@.j1 ${TMP_DIR}/$@.j4 || exit 1; done) && ${TEST_PASS} || ${TEST_FAIL}
+endif
 
 # select-pull with -w or -e, which rewrite a cell in place, cleans a cell once per row: a repeated column, a search
 # and --merge read the cleaned value. On the large file, select (the second prerequisite) gives the expected output
