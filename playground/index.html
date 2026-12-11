@@ -212,7 +212,10 @@
       "Report any issues here: https://github.com/liquidaty/zsv/issues\n" +
       "\n" +
       "To get started, run [[;blue;]zsv help].\n" +
-      "To list all supported commands, run [[;blue;]help].\n"
+      "To list all supported commands, run [[;blue;]help].\n" +
+      "Try the sheet viewer with a [[!;;;;https://spreadsheettoapp.ai/examples/csv-notes-multiline.csv]sample CSV].\n" +
+      "Run [[;blue;]load], select the downloaded file, then run:\n" +
+      "  [[;blue;]zsv sheet csv-notes-multiline.csv]\n"
       ;
 
     function info() {
@@ -281,7 +284,7 @@
       const notes = [
         "[[;red;]NOTES:]",
         "- For iOS, SIMD support is not available for `zsv`.",
-        "- The `zsv sheet` command is not available in the playground.",
+        "- Run `zsv sheet <filename>` to open a loaded CSV. Type `:q` to return to the playground.",
         "- Each browser tab is a new session i.e. nothing is retained.",
         "- Storing large `zsv` output to a file is much faster than STDOUT.",
         "  Example: `zsv echo -L 100000 worldcitiespop_mil.csv -o w100k.csv`",
