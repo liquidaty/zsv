@@ -18,13 +18,17 @@ static void zsvsheet_check_buffer_updates(struct zsvsheet_ui_buffer *ub,
 static const char *zsvsheet_struct_op_refusal(const struct zsvsheet_sheet_context *state,
                                               const struct zsvsheet_ui_buffer *uib, const struct zsvsheet_cell_pos *pos,
                                               const struct zsvsheet_struct_op *op) {
-  // a view without a file of its own (help, a filter, sort, pivot or :sql result), or one whose
-  // rows a "Row #" column or an extension ties to their positions
-  if (!uib->filename || uib->has_row_num || uib->ext_ctx || uib->get_cell_attrs || uib->on_newline)
-    return "Rows and columns can be inserted or deleted only in a file you opened";
-  if (op->axis == zsvsheet_struct_axis_row)
+  // a view without a file (help), or one whose rows an extension's callbacks tie to their
+  // positions (a pivot). A filter, sort, :where or drill-down result reads a temp file it owns
+  if (!zsvsheet_ui_buffer_has_file(uib) || uib->get_cell_attrs || uib->on_newline)
+    return "Rows and columns cannot be inserted or deleted in this view";
+  if (op->axis == zsvsheet_struct_axis_row) {
+    // the "Row #" header is what marks the view's first column as row numbers (read-data.c)
+    if (uib->has_row_num && !pos->raw_row && (op->kind == zsvsheet_struct_op_delete || !op->after))
+      return "The header of a view with a Row # column cannot move";
     return op->kind == zsvsheet_struct_op_delete && uib->dimensions.row_count <= 1 ? "The only row cannot be deleted"
                                                                                    : NULL;
+  }
   if (pos->row_num_col)
     return "Row numbers are not a column; move to a data column";
   if (state->compare.active) // it holds column positions

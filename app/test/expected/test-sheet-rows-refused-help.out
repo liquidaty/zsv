@@ -3,4 +3,4 @@ Key(s)                    Action                    Description
 <esc>                     escape                    Leave the current view or
 ^                         first                     Jump to the first column
 $                         last                      Jump to the last column
-Rows and columns can be inserted or deleted only in a file you opened Key(s)
+Rows and columns cannot be inserted or deleted in this view Key(s)

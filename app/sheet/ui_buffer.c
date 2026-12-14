@@ -86,6 +86,7 @@ struct zsvsheet_ui_buffer {
   // flags below that workers write under the mutex
   char modified;           // edited since last saved to filename (or since creation)
   char filename_plain_csv; // filename, as parsed, is plain CSV: a save can rewrite it in place
+  char rownum_added;       // its "Row #" column is one a filter, sort, :where or drill-down added: :w leaves it out
   char worker_active;      // worker_thread is running or not yet joined
 
   unsigned char index_ready : 1;

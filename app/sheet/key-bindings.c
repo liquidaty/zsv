@@ -283,6 +283,16 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
     .ch_name = "<ctrl>o d c",
     .proc_id = zsvsheet_builtin_proc_delete_col,
   },
+  {
+    .ch = '\0',
+    .ch_name = ":save",
+    .proc_id = zsvsheet_builtin_proc_save,
+  },
+  {
+    .ch = '\0',
+    .ch_name = ":save-rownum",
+    .proc_id = zsvsheet_builtin_proc_save_rownum,
+  },
   { .ch = -1                                                                   }
 };
 /* clang-format on */

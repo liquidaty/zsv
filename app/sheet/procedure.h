@@ -58,7 +58,9 @@ enum {
   zsvsheet_builtin_proc_insert_row,
   zsvsheet_builtin_proc_delete_row,
   zsvsheet_builtin_proc_insert_col,
-  zsvsheet_builtin_proc_delete_col
+  zsvsheet_builtin_proc_delete_col,
+  zsvsheet_builtin_proc_save,
+  zsvsheet_builtin_proc_save_rownum
 };
 
 #define ZSVSHEET_PROC_INVALID 0

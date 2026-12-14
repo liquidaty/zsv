@@ -2451,6 +2451,7 @@ test-sheet-all: \
 	test-sheet-columns \
 	test-sheet-columns-ragged \
 	test-sheet-rows-refused \
+	test-sheet-rows-derived \
 	test-sheet-rows-blank-header \
 	test-sheet-rows-large \
 	test-sheet-rows-keys \
@@ -4319,7 +4320,7 @@ test-sheet-edit-mode-saveas: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	${EXPECT} $@ saved && \
 	tmux -L $@ send-keys -t $@ Escape Escape ":q" Enter && \
 	${WAIT_FOR_EXIT} $@ && \
-	printf 'Row #,A,B\n2,2,W\n' | cmp - ${TMP_DIR}/$@-out.csv && ${TEST_PASS} || ${TEST_FAIL})
+	printf 'A,B\n2,W\n' | cmp - ${TMP_DIR}/$@-out.csv && ${TEST_PASS} || ${TEST_FAIL})
 
 # <ctrl>o row keys in edit mode: O inserts above the cursor and o below it, each an empty row
 # as wide as the header, with the cursor on its first cell; d d and d r delete the row (the
@@ -4395,24 +4396,20 @@ test-sheet-columns-ragged: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	printf ',A,,B\n,1\n,,,\n,2,,3,4,z\n' | cmp - ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL})
 
 # row and column ops are refused, with the reason, on the row-number column (column ops), in a
-# filter or pivot result (also once saved under a name, which gives it a file), in help, while
+# pivot result (also once saved under a name, which gives it a file), in help, while
 # :compare is on (column ops), and for the only row or the only column
 test-sheet-rows-refused: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	@${TEST_INIT}
 	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
 	@printf 'A,B\n1,x\n2,y\n' > ${TMP_DIR}/$@.csv
 	@printf 'A\n' > ${TMP_DIR}/$@-1.csv
-	@rm -f ${TMP_DIR}/$@-f.csv ${TMP_DIR}/$@-p.csv
+	@rm -f ${TMP_DIR}/$@-p.csv
 	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
 	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
 	${EXPECT} $@ open && \
 	tmux -L $@ send-keys -t $@ Left C-o "c" && \
 	${EXPECT} $@ rownum && \
-	tmux -L $@ send-keys -t $@ Right "f" "2" Enter C-o "o" && \
-	${EXPECT} $@ filter && \
-	tmux -L $@ send-keys -t $@ ":w $@-f.csv" Enter C-o "o" && \
-	${EXPECT} $@ filter-saved && \
-	tmux -L $@ send-keys -t $@ Escape "v" C-o "o" && \
+	tmux -L $@ send-keys -t $@ Right "v" C-o "o" && \
 	${EXPECT} $@ pivot && \
 	tmux -L $@ send-keys -t $@ ":w $@-p.csv" Enter C-o "o" && \
 	${EXPECT} $@ pivot-saved && \
@@ -4431,6 +4428,102 @@ test-sheet-rows-refused: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	tmux -L $@ send-keys -t $@ ":w" Enter ":q" Enter && \
 	${WAIT_FOR_EXIT} $@ && \
 	printf 'A,B\n1,x\n2,y\n' | cmp - ${TMP_DIR}/$@.csv && printf 'z\n' | cmp - ${TMP_DIR}/$@-1.csv && \
+	${TEST_PASS} || ${TEST_FAIL})
+
+# a filter or sort result takes row and column inserts and deletes as an opened file does. Its
+# Row # header row cannot move, and its last data column cannot be deleted. :w and :save leave
+# out the Row # column the result added; :save-rownum keeps it; :save writes nothing when
+# nothing changed. A file's own Row # column is saved. The opened file is unchanged. A sort of
+# a filter result saves without the filter's Row #, also with one data column and a blank header.
+# A :where result takes row deletes too. A first save with :save-rownum leaves the result unnamed.
+# :save-rownum refuses the view's own file. A pivot keeps its key column named Row #; a drill-down
+# drops the Row # that it or the filter beneath the pivot added, and keeps a file's own. A filter
+# of a file whose own Row # became its first column after an edit keeps that column on :w
+test-sheet-rows-derived: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\n1,x\n2,y\n12,z\n' > ${TMP_DIR}/$@.csv
+	@printf 'Row #,A\n7,a\n8,b\n' > ${TMP_DIR}/$@-r.csv
+	@printf 'A\n1\n2\n11\n' > ${TMP_DIR}/$@-1.csv
+	@printf 'A,Row #,B\n1,7,x\n2,8,y\n' > ${TMP_DIR}/$@-m.csv
+	@rm -f ${TMP_DIR}/$@-f.csv ${TMP_DIR}/$@-fr.csv ${TMP_DIR}/$@-s.csv ${TMP_DIR}/$@-fs.csv \
+	  ${TMP_DIR}/$@-fr1.csv ${TMP_DIR}/$@-pv.csv ${TMP_DIR}/$@-pvd.csv ${TMP_DIR}/$@-dd.csv ${TMP_DIR}/$@-fdd.csv \
+	  ${TMP_DIR}/$@-rdd.csv ${TMP_DIR}/$@-mf.csv
+	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ Right "f" "2" Enter Right C-o "c" && \
+	${EXPECT} $@ filter-insert && \
+	tmux -L $@ send-keys -t $@ ":cell q" Enter Up C-o "O" && \
+	${EXPECT} $@ header-refused && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ discard-offer && \
+	tmux -L $@ send-keys -t $@ ":save" Enter && \
+	${EXPECT} $@ save-as && \
+	tmux -L $@ send-keys -t $@ "$@-f.csv" Enter && \
+	${EXPECT} $@ saved && \
+	tmux -L $@ send-keys -t $@ ":save" Enter && \
+	${EXPECT} $@ unchanged && \
+	tmux -L $@ send-keys -t $@ ":save-rownum" Enter && \
+	${EXPECT} $@ rownum-own-refused && \
+	tmux -L $@ send-keys -t $@ ":save-rownum $@-fr.csv" Enter Escape "O" Down C-o "d" "d" && \
+	${EXPECT} $@ sort-delete && \
+	tmux -L $@ send-keys -t $@ ":w $@-s.csv" Enter Escape ":save" Enter && \
+	${EXPECT} $@ file-unchanged && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@-r.csv" && \
+	${EXPECT} $@ open-r && \
+	tmux -L $@ send-keys -t $@ Right C-o "d" "c" && \
+	${EXPECT} $@ last-column && \
+	tmux -L $@ send-keys -t $@ Up C-o "d" "d" && \
+	${EXPECT} $@ header-delete-refused && \
+	tmux -L $@ send-keys -t $@ C-o "c" ":save" Enter Left "v" && \
+	${EXPECT} $@ own-pivot && \
+	tmux -L $@ send-keys -t $@ Enter ":w $@-rdd.csv" Enter && \
+	${EXPECT} $@ own-drill-saved && \
+	tmux -L $@ send-keys -t $@ Escape Escape ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@-1.csv" && \
+	${EXPECT} $@ open-1 && \
+	tmux -L $@ send-keys -t $@ "f" "1" Enter ":save-rownum $@-fr1.csv" Enter ":w" Enter && \
+	${EXPECT} $@ rownum-first && \
+	tmux -L $@ send-keys -t $@ Escape "O" && \
+	${EXPECT} $@ filter-sort && \
+	tmux -L $@ send-keys -t $@ ":save" Enter && \
+	${EXPECT} $@ filter-sort-save-as && \
+	tmux -L $@ send-keys -t $@ "$@-fs.csv" Enter Right Up ':cell ""' Enter ":w" Enter && \
+	${EXPECT} $@ filter-sort-saved && \
+	tmux -L $@ send-keys -t $@ Escape Escape "f" "1" Enter "v" ":w $@-pv.csv" Enter Enter ":w $@-pvd.csv" Enter && \
+	${EXPECT} $@ pivot-drill-saved && \
+	tmux -L $@ send-keys -t $@ Escape Escape Right "v" Enter ":w $@-fdd.csv" Enter && \
+	${EXPECT} $@ filter-drill-saved && \
+	tmux -L $@ send-keys -t $@ Escape Escape Escape Right "v" Enter ":w $@-dd.csv" Enter && \
+	${EXPECT} $@ drill-saved && \
+	tmux -L $@ send-keys -t $@ Escape Escape ":where" Enter "A > 1" Enter Down C-o "d" "d" && \
+	${EXPECT} $@ where-delete && \
+	tmux -L $@ send-keys -t $@ ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@-m.csv" && \
+	${EXPECT} $@ open-m && \
+	tmux -L $@ send-keys -t $@ Right C-o "d" "c" "f" "x" Enter ":w $@-mf.csv" Enter && \
+	${EXPECT} $@ moved-rownum-saved && \
+	tmux -L $@ send-keys -t $@ Escape ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	printf 'A,B\n1,x\n2,y\n12,z\n' | cmp - ${TMP_DIR}/$@.csv && \
+	printf '\n11\n1\n' | cmp - ${TMP_DIR}/$@-fs.csv && \
+	printf 'Row #,A\n1,1\n3,11\n' | cmp - ${TMP_DIR}/$@-fr1.csv && \
+	printf 'Row #,Count\n1,1\n3,1\n' | cmp - ${TMP_DIR}/$@-pv.csv && \
+	printf 'A\n1\n' | cmp - ${TMP_DIR}/$@-pvd.csv && \
+	printf 'A\n1\n' | cmp - ${TMP_DIR}/$@-fdd.csv && \
+	printf 'A\n1\n' | cmp - ${TMP_DIR}/$@-dd.csv && \
+	printf 'A\n1\n2\n11\n' | cmp - ${TMP_DIR}/$@-1.csv && \
+	printf 'Row #,B\n7,x\n' | cmp - ${TMP_DIR}/$@-mf.csv && \
+	printf 'A,,B\n2,q,y\n12,,z\n' | cmp - ${TMP_DIR}/$@-f.csv && \
+	printf 'Row #,A,,B\n2,2,q,y\n3,12,,z\n' | cmp - ${TMP_DIR}/$@-fr.csv && \
+	printf 'A,B\n12,z\n1,x\n' | cmp - ${TMP_DIR}/$@-s.csv && \
+	printf 'Row #,A,\n7,a,\n8,b,\n' | cmp - ${TMP_DIR}/$@-r.csv && \
+	printf 'Row #,A,Blank_Column_1\n7,a,\n' | cmp - ${TMP_DIR}/$@-rdd.csv && \
 	${TEST_PASS} || ${TEST_FAIL})
 
 # a blank first row, which a single-column file writes as an empty line, stays a row: after

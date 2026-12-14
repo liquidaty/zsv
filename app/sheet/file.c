@@ -56,8 +56,12 @@ zsvsheet_status zsvsheet_open_file_opts(struct zsvsheet_proc_context *ctx, struc
   struct zsvsheet_display_info *di = &state->display_info;
   if (!di || !di->ui_buffers.base || !di->ui_buffers.current)
     return zsvsheet_status_error;
+  const struct zsvsheet_ui_buffer *src = *di->ui_buffers.current; // what the new view derives from
   int err = zsvsheet_ui_buffer_open_file_opts(opts, NULL, di->ui_buffers.base, di->ui_buffers.current);
   if (err)
     return zsvsheet_status_error;
+  // a filter, sort or :where adds a Row # when src has none (pivot.c sets its own views')
+  struct zsvsheet_ui_buffer *view = *di->ui_buffers.current;
+  view->rownum_added = view->has_row_num && (!src || !src->has_row_num || src->rownum_added);
   return zsvsheet_status_ok;
 }

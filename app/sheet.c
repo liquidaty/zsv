@@ -1493,6 +1493,8 @@ struct builtin_proc_desc {
   { zsvsheet_builtin_proc_delete_row,       "delete-row",     NULL, "Delete the row under the cursor",                                 zsvsheet_struct_op_handler },
   { zsvsheet_builtin_proc_insert_col,       "insert-column",  NULL, "Insert an empty column right of the cursor (or :insert-column left)", zsvsheet_struct_op_handler },
   { zsvsheet_builtin_proc_delete_col,       "delete-column",  NULL, "Delete the column under the cursor",                              zsvsheet_struct_op_handler },
+  { zsvsheet_builtin_proc_save,             "save",           NULL, "As :w, but does nothing when nothing changed since the last save", zsvsheet_write_handler },
+  { zsvsheet_builtin_proc_save_rownum,      "save-rownum",    NULL, "As :w, keeping a Row # column that sheet added", zsvsheet_write_handler },
   { -1, NULL, NULL, NULL, NULL }
 };
 /* clang-format on */
