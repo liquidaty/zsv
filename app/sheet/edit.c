@@ -189,7 +189,9 @@ static int zsvsheet_export_file_rows(struct zsvsheet_ui_buffer *uib, zsv_csv_wri
     snprintf(err, errsz, "unable to read %s", src);
   // decided here, after every row, rather than from col_count, which before the first op counts
   // only the rows loaded so far
-  else if (col_op && col_op->kind == zsvsheet_struct_op_delete && src_widest <= 1) // every row would be blank
+  // every row would be blank, or hold only its "Row #" (column 0, which only a save deletes)
+  else if (col_op && col_op->kind == zsvsheet_struct_op_delete &&
+           src_widest <= 1 + (size_t)(uib->has_row_num && col_op->at))
     snprintf(err, errsz, "the only column cannot be deleted");
   else if (k < e->count || (row_insert_at != SIZE_MAX && row_insert_at > row) ||
            (row_delete_at != SIZE_MAX && row_delete_at >= row)) // an edit or op names a row the file no longer has
@@ -365,11 +367,16 @@ static int zsvsheet_ui_buffer_commit_edits(struct zsvsheet_ui_buffer *uib, char 
   return rc == zsvsheet_rewrite_failed ? -1 : 0;
 }
 
-// Save uib as CSV to path, the file target names. Rows are written to a temp file beside
-// it that then replaces it, so a failure leaves it as it was. Returns 0, or -1 with the
-// reason, which names target, in err
-static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char *target, const char *path, char *err,
-                                      size_t errsz) {
+// Whether a save leaves out uib's "Row #" column: one sheet added, unless keep_rownum
+static char zsvsheet_save_drops_rownum(const struct zsvsheet_ui_buffer *uib, char keep_rownum) {
+  return uib->rownum_added && !keep_rownum;
+}
+
+// Save uib as CSV to path, the file target names, without a "Row #" column sheet added unless
+// keep_rownum. Rows are written to a temp file beside it that then replaces it, so a failure
+// leaves it as it was. Returns 0, or -1 with the reason, which names target, in err
+static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char *target, const char *path,
+                                      char keep_rownum, char *err, size_t errsz) {
   // refuse what would not read back as it reads now, under either name (properties and
   // the implied delimiter follow the name, and a link's name can differ from its file's)
   const char *names[] = {target, path};
@@ -412,6 +419,12 @@ static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char
     snprintf(err, errsz, "unable to tell whether %s is the file this view was opened from", target);
     return -1;
   }
+  const char drops_rownum = zsvsheet_save_drops_rownum(uib, keep_rownum);
+  const char keeps_added_rownum = uib->rownum_added && !drops_rownum; // unlike :w
+  if (saves_source && keeps_added_rownum) {
+    snprintf(err, errsz, "%s is this view's file; save its Row # to another", target);
+    return -1;
+  }
   if (saves_source && !uib->filename_plain_csv) { // even after a commit, the file itself is what changes
     snprintf(err, errsz, "rewriting %s as CSV would change it; save to a new .csv file", target);
     return -1;
@@ -445,7 +458,9 @@ static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char
     snprintf(err, errsz, "out of memory");
     goto out;
   }
-  if (zsvsheet_ui_buffer_export(uib, f, ix, NULL, err, errsz))
+  // an added "Row #" is column 0 of a view's own temp file, so never a save in place (with ix)
+  struct zsvsheet_struct_op drop_rownum = {.kind = zsvsheet_struct_op_delete, .axis = zsvsheet_struct_axis_col};
+  if (zsvsheet_ui_buffer_export(uib, f, ix, drops_rownum ? &drop_rownum : NULL, err, errsz))
     goto out;
   int close_failed = fflush(f) || zsv_fsync(fileno(f));
   close_failed = fclose(f) || close_failed;
@@ -489,7 +504,8 @@ static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char
     ix = NULL;
   } else if (in_place) // the stopped index worker may have left a partial index of the old file
     zsvsheet_ui_buffer_reset_index(uib);
-  if (saved_source || !uib->filename) {
+  // a save that kept an added Row # wrote something other than what :w writes there
+  if ((saved_source || !uib->filename) && !keeps_added_rownum) {
     uib->modified = 0;
     if (!uib->filename && zsvsheet_ui_buffer_has_file(uib)) // name the buffer after the file it was saved as
       uib->filename = strdup(target); // as typed: each :w resolves it again. On failure the next :w asks again
@@ -508,8 +524,10 @@ out:
   return rc;
 }
 
-// Save uib as CSV to target, or to the file it links to. Returns 0, or -1 with the reason in err
-static int zsvsheet_ui_buffer_save(struct zsvsheet_ui_buffer *uib, const char *target, char *err, size_t errsz) {
+// Save uib as CSV to target, or to the file it links to, as zsvsheet_ui_buffer_save_to() does.
+// Returns 0, or -1 with the reason in err
+static int zsvsheet_ui_buffer_save(struct zsvsheet_ui_buffer *uib, const char *target, char keep_rownum, char *err,
+                                   size_t errsz) {
   char *path = zsv_final_path(target);
   if (!path) {
     if (errno == ENOENT) // the one case in which zsv_final_path() reports ENOENT
@@ -518,7 +536,7 @@ static int zsvsheet_ui_buffer_save(struct zsvsheet_ui_buffer *uib, const char *t
       snprintf(err, errsz, "%s: %s", target, strerror(errno));
     return -1;
   }
-  int rc = zsvsheet_ui_buffer_save_to(uib, target, path, err, errsz);
+  int rc = zsvsheet_ui_buffer_save_to(uib, target, path, keep_rownum, err, errsz);
   free(path);
   return rc;
 }
@@ -786,10 +804,10 @@ static zsvsheet_status zsvsheet_edit_mode_key(int ch, struct zsvsheet_sheet_cont
   return zsvsheet_proc_invoke_from_keypress(zsvsheet_edit_nav_proc(end), end, state);
 }
 
-// Whether every data cell of uib's header row is empty: the parser drops blank leading rows, so
-// such rows are skipped when the file is opened again
-static int zsvsheet_header_blank(struct zsvsheet_ui_buffer *uib) {
-  for (size_t c = zsvsheet_ui_buffer_data_col_offset(uib); c < zsvsheet_screen_buffer_cols(uib->buffer); c++) {
+// Whether every cell of uib's header row from screen column `from` on is empty: the parser drops
+// blank leading rows, so such rows are skipped when the file is opened again
+static int zsvsheet_header_blank(struct zsvsheet_ui_buffer *uib, size_t from) {
+  for (size_t c = from; c < zsvsheet_screen_buffer_cols(uib->buffer); c++) {
     const unsigned char *cell = zsvsheet_screen_buffer_cell_display(uib->buffer, 0, c);
     if (cell && *cell)
       return 0;
@@ -809,7 +827,10 @@ static zsvsheet_status zsvsheet_write_handler(struct zsvsheet_proc_context *ctx)
     return zsvsheet_status_ok;
   } else if (ctx->num_params == 1)
     target = ctx->params[0].u.string;
-  else if (uib->filename)
+  else if (uib->filename && !uib->modified && ctx->proc_id == zsvsheet_builtin_proc_save) {
+    zsvsheet_ui_buffer_set_status(uib, "No changes to save");
+    return zsvsheet_status_ok;
+  } else if (uib->filename)
     target = uib->filename;
   else if (!ctx->invocation.interactive)
     return zsvsheet_status_error;
@@ -822,13 +843,17 @@ static zsvsheet_status zsvsheet_write_handler(struct zsvsheet_proc_context *ctx)
   }
 
   char err[256];
-  if (zsvsheet_ui_buffer_save(uib, target, err, sizeof(err)))
+  const char keep_rownum = ctx->proc_id == zsvsheet_builtin_proc_save_rownum;
+  if (zsvsheet_ui_buffer_save(uib, target, keep_rownum, err, sizeof(err)))
     zsvsheet_ui_buffer_set_statusf(uib, "Not saved: %s", err);
   else {
-    const char *blank = zsvsheet_ui_buffer_has_file(uib) && zsvsheet_header_blank(uib)
+    // the first column written: past an added "Row #" the save left out
+    const size_t from = zsvsheet_save_drops_rownum(uib, keep_rownum) ? zsvsheet_ui_buffer_rownum_cols(uib)
+                                                                     : zsvsheet_ui_buffer_data_col_offset(uib);
+    const char *blank = zsvsheet_ui_buffer_has_file(uib) && zsvsheet_header_blank(uib, from)
                           ? "; reopening it skips its blank leading rows"
                           : "";
-    if (uib->modified) // saved elsewhere, e.g. :w other.csv, or to another name (hard link) of the file
+    if (uib->modified && uib->filename) // saved elsewhere, e.g. :w other.csv, or to another name (hard link)
       zsvsheet_ui_buffer_set_statusf(uib, "Saved %s%s; %s still has unsaved changes", target, blank, uib->filename);
     else
       zsvsheet_ui_buffer_set_statusf(uib, "Saved %s%s", target, blank);

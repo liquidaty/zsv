@@ -32,6 +32,9 @@ struct pivot_data {
     size_t used;
   } rows;
   char column_name_expr;
+  // the pivoted buffer's: whether its data has a Row # column, and whether sheet added it
+  char src_has_row_num;
+  char src_rownum_added;
 };
 
 static void pivot_data_delete(void *h) {
@@ -141,7 +144,8 @@ zsvsheet_status pivot_drill_down(zsvsheet_proc_context_t ctx) {
     if (!zdb || !(sql_str = sqlite3_str_new(zdb->db)))
       zst = zsvsheet_status_memory;
     else if (zdb->rc == SQLITE_OK && zsv_sqlite3_add_csv_no_dq(zdb, pd->data_filename, NULL, NULL) == SQLITE_OK) {
-      if (zsvsheet_buffer_info(buff).has_row_num)
+      const char add_row_num = !pd->src_has_row_num; // of the data it reads, not of the pivot
+      if (!add_row_num)
         sqlite3_str_appendf(sql_str, "select *");
       else // rowid spelling via helper: a data column named rowid would shadow it
         sqlite3_str_appendf(sql_str, "select %s as [Row #], *", zsvsheet_sql_rowid_ref(zdb->db));
@@ -154,6 +158,8 @@ zsvsheet_status pivot_drill_down(zsvsheet_proc_context_t ctx) {
         sqlite3_str_appendf(sql_str, " from data where (%s) || '' = %Q", pd->value_sql, pr->value);
       const char *err_msg = NULL;
       zst = zsv_sqlite3_to_csv(ctx, zdb, sqlite3_str_value(sql_str), &err_msg, NULL, NULL, NULL);
+      if (zst == zsvsheet_status_ok) // :w leaves out a Row # this query or the source's maker added
+        ((struct zsvsheet_ui_buffer *)zsvsheet_buffer_current(ctx))->rownum_added = add_row_num || pd->src_rownum_added;
       if (err_msg)
         zsvsheet_ui_buffer_set_status(buff, err_msg);
       else if (zst == zsvsheet_status_no_data)
@@ -274,6 +280,8 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
       if (!(pd = pivot_data_new(data_filename, expr, column_name_expr)))
         zst = zsvsheet_status_memory;
       else {
+        pd->src_has_row_num = ((struct zsvsheet_ui_buffer *)buff)->has_row_num;
+        pd->src_rownum_added = ((struct zsvsheet_ui_buffer *)buff)->rownum_added;
         zst = zsv_sqlite3_to_csv(ctx, zdb, sqlite3_str_value(sql_str), &err_msg, pd, pivot_on_header_cell,
                                  pivot_on_data_cell);
         if (zst != zsvsheet_status_ok) {
@@ -283,6 +291,8 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
             zsvsheet_ui_buffer_set_status(buff, err_msg ? err_msg : "Unexpected error preparing SQL");
         } else {
           buff = zsvsheet_buffer_current(ctx);
+          // its first column is the group key, which :w keeps even when it is named Row #
+          ((struct zsvsheet_ui_buffer *)buff)->rownum_added = 0;
           zsvsheet_buffer_set_ctx(buff, pd, pivot_data_delete);
           zsvsheet_buffer_set_cell_attrs(buff, get_cell_attrs);
           zsvsheet_buffer_on_newline(buff, pivot_drill_down);

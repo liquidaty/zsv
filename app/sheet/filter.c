@@ -84,13 +84,8 @@ static void zsvsheet_save_filtered_file_row_handler(zsvsheet_transformation trn)
       if (end > start && !zsvsheet_pattern_match(&ctx->pattern, start, (size_t)(end - start)))
         return; // no match: don't save this row
     }
-  } else {
-    struct zsv_cell first_cell = zsv_get_cell(parser, 0);
+  } else
     ctx->seen_header = 1;
-    /// just use uibuff->has_row_num?
-    if (first_cell.len == ZSVSHEET_ROWNUM_HEADER_LEN && !memcmp(first_cell.str, ZSVSHEET_ROWNUM_HEADER, first_cell.len))
-      ctx->has_row_num = 1;
-  }
 
   char row_started = 0;
   if (!ctx->has_row_num) {
@@ -131,7 +126,11 @@ static void zsvsheet_filter_file_on_done(zsvsheet_transformation trn) {
 // returns non-ok without starting a transformation
 static enum zsvsheet_status zsvsheet_filter_file(zsvsheet_proc_context_t proc_ctx, const char *row_filter,
                                                  size_t single_row_ix_plus_1, char *errbuf, size_t errbuflen) {
-  struct filtered_file_ctx ctx = {.single_row_ix_plus_1 = single_row_ix_plus_1};
+  // a Row # is added unless the buffer has one, as sort and :where decide (file.c relies on it)
+  struct filtered_file_ctx ctx = {
+    .single_row_ix_plus_1 = single_row_ix_plus_1,
+    .has_row_num = zsvsheet_buffer_info(zsvsheet_buffer_current(proc_ctx)).has_row_num,
+  };
   enum zsvsheet_pattern_status pstat = zsvsheet_pattern_parse(&ctx.pattern, row_filter, errbuf, errbuflen);
   if (pstat != zsvsheet_pattern_status_ok) {
     // Keep the guard rather than folding this into zsvsheet_pattern_status_message():

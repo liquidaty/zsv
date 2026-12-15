@@ -150,6 +150,8 @@ Press `?` to see a list of commands:
 | <ctrl>o d d, d r | delete-row | Delete the row under the cursor                   |
 | <ctrl>o c, C   | insert-column | Insert an empty column right of the…             |
 | <ctrl>o d c    | delete-column | Delete the column under the cursor               |
+| :save          | save       | As :w, but does nothing when nothing…               |
+| :save-rownum   | save-rownum | As :w, keeping a Row # column that…                |
 
 # Quick usage guide
 
@@ -210,13 +212,21 @@ cells can be edited to rename a column; row numbers cannot.
 Any buffer can be edited: the file you opened, another file opened with `e`, a
 filter, sort or pivot result, or the help view. Filters, sorts, pivots and finds
 on an edited buffer see the edited values. Rows and columns can be inserted and
-deleted only in a file you opened (see [Inserting and deleting rows and
-columns](#inserting-and-deleting-rows-and-columns)).
+deleted in a file you opened and in a filter, sort, `:where` or pivot drill-down result (see
+[Inserting and deleting rows and columns](#inserting-and-deleting-rows-and-columns)).
+A result's changes stay in that result: the buffer beneath it and the file it came
+from keep their data.
 
 `:w` saves the buffer to the file it was opened from; `:w <file>` saves it to
 another file. A filter, sort or pivot result prompts for a file name the first
-time, and later `:w` commands save to that file; the saved file includes the
-result's `Row #` column. The help view prompts every time. The file is written as
+time, and later `:w` commands save to that file. The `Row #` column that a filter,
+sort, `:where` or pivot drill-down result adds is left out of the saved file, so the file has the
+columns of the data it came from; `:save-rownum [file]` saves the result with that
+column, to a file other than the one `:w` saves the result to, and leaves an unnamed
+result unnamed. A `Row #` column the opened file has itself is always saved. The help view
+prompts every time. `:save [file]` does what `:w` does, except that `:save` without
+a file name writes nothing, and says so, when the buffer has a file name and no
+changes since it was opened or last saved. The file is written as
 CSV: comma-delimited, LF line ends, no byte order mark, and quotes only where a
 value needs them.
 
@@ -304,9 +314,11 @@ or delete writes a full-size temporary copy of the data and blocks until it
 completes.
 
 Rows and columns cannot be inserted or deleted:
-- in a filter, sort, pivot or `:sql` result, the help view, or any view whose
-  first column is `Row #`
-- to delete the only row or the only column
+- in a pivot result or the help view
+- to insert a row above, or delete, the header of a view whose first column is
+  `Row #` (a filter, sort, `:where` or drill-down result, or a file that starts
+  with that column)
+- to delete the only row, or the only column other than a `Row #` column
 - for columns, while `:compare` highlights differences or with the cursor on the
   row-number column
 - where a row would have more columns than the parser keeps (`--max-column-count`)
