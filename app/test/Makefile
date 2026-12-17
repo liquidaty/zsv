@@ -185,7 +185,6 @@ ifneq ($(CROSS_COMPILING),1)
   TESTS+=test-sheet-edits # host-compiled unit test of the sheet cell-edit container
   TESTS+=test-sheet-lexer # host-compiled unit test of the sheet command lexer
   TESTS+=test-sheet-hidden-columns # host-compiled unit test of the sheet hidden-column set and name matcher
-  TESTS=
   TESTS+=test-index # host-compiled unit test of the row index sheet seeks through
   # the overlay reaches curses through sheet/terminal.h, so it is built only where sheet is
   ifeq ($(ZSVSHEET_BUILD),1)
