@@ -16,6 +16,8 @@ TMP="$2/overflow-error"
 RUN="${3:-}"
 mkdir -p "$TMP" || exit 1
 
+CMP=${CMP:-"cmp -s"}
+
 W9='1,2,3,4,5,6,7,8,9'
 H10='h1,h2,h3,h4,h5,h6,h7,h8,h9,h10'
 # 40 cells in more than 64 bytes, so the fast engine stores them in its SIMD block loop
@@ -60,7 +62,7 @@ check() {
   code=$?
   printf '%s' "$want_out" > "$TMP/want-out"
   printf '%s' "$want_err" > "$TMP/want-err"
-  if [ "$code" != "$want_exit" ] || ! cmp -s "$TMP/out" "$TMP/want-out" || ! cmp -s "$TMP/err" "$TMP/want-err"; then
+  if [ "$code" != "$want_exit" ] || ! $CMP "$TMP/out" "$TMP/want-out" || ! $CMP "$TMP/err" "$TMP/want-err"; then
     echo "  FAIL [$label]: exit $code (want $want_exit)"
     echo "    stdout: $(cat "$TMP/out")"
     echo "    stderr: $(cat "$TMP/err")"

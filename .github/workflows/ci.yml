@@ -488,6 +488,7 @@ jobs:
         PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
         CC: x86_64-w64-mingw32-gcc
         MAKE: make
+        CROSS_COMPILING: "yes"
         RUN_TESTS: false
       run: |
         ./scripts/ci-build.sh

@@ -22,6 +22,8 @@
 # Usage: overwrite-apply.sh <bin_dir> <tmp_dir> <exe suffix> [runner] (see lib-regress.sh)
 set -u
 
+CMP=${CMP:-"cmp -s"}
+
 REGRESS_NAME=overwrite-apply
 # shellcheck source-path=SCRIPTDIR source=lib-regress.sh
 . "$(dirname "$0")/lib-regress.sh"
@@ -52,8 +54,8 @@ check_fail() {
   code=$?
   printf '%s' "$want_out" > "$TMP/want-out"
   printf '%s' "$want_err" > "$TMP/want-err"
-  if [ "$code" = 0 ] || [ "$code" -ge 128 ] || { [ "$want_out" != - ] && ! cmp -s "$TMP/out" "$TMP/want-out"; } ||
-    ! cmp -s "$TMP/err" "$TMP/want-err"; then
+  if [ "$code" = 0 ] || [ "$code" -ge 128 ] || { [ "$want_out" != - ] && ! $CMP "$TMP/out" "$TMP/want-out"; } ||
+    ! $CMP "$TMP/err" "$TMP/want-err"; then
     echo "  FAIL [$label]: exit $code"
     echo "    stdout: $(head -c 300 "$TMP/out")"
     echo "    stderr: $(head -c 300 "$TMP/err")"
@@ -309,11 +311,11 @@ check_fail "sqlite3 source fails on a later entry" 'a,b
 " echo --overwrite "sqlite3://$E_DB?sql=$E_SQL order by row" e.csv
 
 # a NULL value from a sqlite3 source is an empty value
-printf 'a,b\n1,2\n' > nul.csv
-add nul.csv B2 V
+printf 'a,b\n1,2\n' > null-value.csv
+add null-value.csv B2 V
 check_err "sqlite3 NULL value" 'a,b
 1,
-' '' echo --overwrite "sqlite3://.zsv/data/nul.csv/overwrite.sqlite3?sql=select row, column, NULL from overwrites order by row, column" nul.csv
+' '' echo --overwrite "sqlite3://.zsv/data/null-value.csv/overwrite.sqlite3?sql=select row, column, NULL from overwrites order by row, column" null-value.csv
 
 ### bulk operations
 
@@ -467,9 +469,10 @@ else
       rm -f out.db
       $ALARM "$BIN/zsv_$cmd$EXE" "$@" < /dev/null > "$TMP/out" 2> "$TMP/err"
       code=$?
+      awk '{ gsub(/\\/, "/"); sub(/\r$/, ""); print }' "$TMP/err" > "$TMP/err.normalized"
       # 255: sheet exits -1 on any failure; 128-254: a signal or the alarm
       if [ "$code" = 0 ] || { [ "$code" -ge 128 ] && [ "$code" != 255 ]; } ||
-        ! grep -qx "Overwrite source .zsv/data/$f.csv/overwrite.sqlite3: integer overflow" "$TMP/err"; then
+        ! grep -qx "Overwrite source .zsv/data/$f.csv/overwrite.sqlite3: integer overflow" "$TMP/err.normalized"; then
         echo "  FAIL [failing -1 source, $f entry: $cmd]: exit $code, stderr: $(head -c 300 "$TMP/err")"
         rc=1
       fi

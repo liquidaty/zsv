@@ -21,14 +21,17 @@ ifeq ($(ZSV_EXTRAS),1)
   CFLAGS+= -DZSV_EXTRAS
 endif
 
-LDFLAGS = -L${LIBDIR} -lzsv
-
 WIN=
 ifeq ($(WIN),)
   # MINGW = 1 in config.mk (configure's host check; not the environment, and a CC given
   # on the command line does not undo it), or a w64 compiler
   WIN=$(if $(and $(filter file,$(origin MINGW)),$(filter 1,$(MINGW))),1,$(if $(findstring w64,$(CC)),1,0))
 endif
+
+ifeq ($(BUILD_SHAREDLIB),1)
+  include ${THIS_MAKEFILE_DIR}/../../make/sharedlib.mk
+endif
+LDFLAGS=-L${LIBDIR} -lzsv ${LIBZSV_RUNTIME_FLAGS}
 
 EXE=
 ifeq ($(WIN),1)
