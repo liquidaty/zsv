@@ -471,22 +471,22 @@ jobs:
       LC_ALL: en_US.UTF-8
       WINEARCH: win64
       WINEDEBUG: "-all"
+      DISPLAY: ""
 
     outputs:
       TAG: ${{ needs.tag.outputs.TAG }}
 
     steps:
     - name: Install apt dependencies
-      uses: awalsh128/cache-apt-pkgs-action@v2
-      with:
-        packages: mingw-w64 nuget wine wine64 wine-binfmt tmux sqlite3
-        execute_install_scripts: true
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y mingw-w64 nuget wine wine64 wine-binfmt tmux sqlite3
 
     - name: Set up locale and initialize Wine
       run: |
         sudo locale-gen en_US.UTF-8
-        sudo update-locale LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
         sudo update-binfmts --disable cli || true
+        sudo update-binfmts --import wine || true
         sudo update-binfmts --enable wine
         test -e /proc/sys/fs/binfmt_misc/wine
         wineboot --init
