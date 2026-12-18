@@ -2058,6 +2058,12 @@ PARENT_MAKE_FLAGS=$(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. $@ CO
 
 ${BUILD_DIR}/bin/zsv_%${EXE}: FORCE
 	${PARENT_MAKE_ECHO}${MAKE} ${PARENT_MAKE_FLAGS}
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+	@mkdir -p ${BUILD_DIR}/bin
+	@cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${BUILD_DIR}/bin/
+endif
+endif
 
 # The unified `cli` (zsv) multitool is built by the parent app/Makefile, not by the
 # zsv_% pattern rule above. test-compare-redline-v2 exercises `cli help compare <topic>`

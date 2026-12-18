@@ -86,7 +86,10 @@ list_shared_exports() {
     fi
     if [ -n "${OBJDUMP:-}" ]; then
       "$OBJDUMP" -p "$shared" > "$EXPORT_OUTPUT"
-      cat "$EXPORT_OUTPUT"
+      sed -n '/\[Ordinal\/Name Pointer\] Table/,/The Function Table/p' "$EXPORT_OUTPUT" |
+        grep -E '^[[:space:]]*\[.*\][[:space:]]+\+base.*zsv_' |
+        awk '{print $NF}' |
+        sort -u
     else
       fail "Cannot list DLL exports: no objdump tool found"
     fi
@@ -98,7 +101,7 @@ list_shared_exports() {
     else
       fail "Cannot list dylib exports: no nm tool found"
     fi
-    cat "$EXPORT_OUTPUT"
+    grep -v ' U ' "$EXPORT_OUTPUT"
   else
     if command -v nm >/dev/null 2>&1; then
       nm -D --defined-only "$shared" > "$EXPORT_OUTPUT"
