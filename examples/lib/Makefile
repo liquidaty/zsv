@@ -28,17 +28,41 @@ ifeq ($(WIN),)
   WIN=$(if $(and $(filter file,$(origin MINGW)),$(filter 1,$(MINGW))),1,$(if $(findstring w64,$(CC)),1,0))
 endif
 
-ifeq ($(BUILD_SHAREDLIB),1)
-  include ${THIS_MAKEFILE_DIR}/../../make/sharedlib.mk
-endif
-LDFLAGS=-L${LIBDIR} -lzsv ${LIBZSV_RUNTIME_FLAGS}
-
 EXE=
 ifeq ($(WIN),1)
   EXE=.exe
 endif
 
 CCBN=$(shell basename ${CC})
+
+DEBUG ?= 0
+ifeq ($(DEBUG),1)
+  DBG_SUBDIR=dbg
+else
+  DBG_SUBDIR=rel
+endif
+ifeq ($(WIN),1)
+  BUILD_SUBDIR=win/${DBG_SUBDIR}
+else
+  BUILD_SUBDIR=$(shell uname -s)/${DBG_SUBDIR}
+endif
+
+THIS_LIB_BASE=$(shell cd ${THIS_MAKEFILE_DIR}/../.. && pwd)
+LIBZSV_BUILD_DIR=${THIS_LIB_BASE}/build/${BUILD_SUBDIR}/${CCBN}/lib
+
+ifeq ($(BUILD_SHAREDLIB),1)
+  include ${THIS_MAKEFILE_DIR}/../../make/sharedlib.mk
+endif
+
+BUILD_DIR=build
+LIBZSV_SHARED=${LIBZSV_BUILD_DIR}/libzsv.${SHAREDLIB_EXT_LINK_NAME}
+LIBZSV_RUNTIME=${BUILD_DIR}/libzsv.${SHAREDLIB_EXT_LINK_NAME}
+
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+  LDFLAGS=-L${LIBZSV_BUILD_DIR} -lzsv ${LIBZSV_RUNTIME_FLAGS}
+else
+  LDFLAGS=-L${LIBDIR} -lzsv ${LIBZSV_RUNTIME_FLAGS}
+endif
 
 PREFIX=
 ifeq ($(CCBN),emcc)
@@ -76,9 +100,6 @@ CMP ?= cmp
 export CMP
 
 CFLAGS+=-g -O0
-
-BUILD_DIR=build
-LIBS+=-lzsv
 
 help:
 	@echo "**** Examples using libzsv ****"
@@ -121,7 +142,21 @@ test-eol-%: ${BUILD_DIR}/simple${EXE} ${BUILD_DIR}/pull${EXE}
 simple print_my_column parse_by_chunk pull: % : ${BUILD_DIR}/%${EXE}
 	@echo Built $<
 
-${BUILD_DIR}/print_my_column${EXE} ${BUILD_DIR}/simple${EXE} ${BUILD_DIR}/parse_by_chunk${EXE} ${BUILD_DIR}/pull${EXE}: ${BUILD_DIR}/%${EXE} : %.c
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+${LIBZSV_RUNTIME}: ${LIBZSV_SHARED}
+	@mkdir -p `dirname "$@"`
+	@cp -p $< $@
+
+LIBZSV_RUNTIME_DEP=${LIBZSV_RUNTIME}
+else
+LIBZSV_RUNTIME_DEP=
+endif
+else
+LIBZSV_RUNTIME_DEP=
+endif
+
+${BUILD_DIR}/print_my_column${EXE} ${BUILD_DIR}/simple${EXE} ${BUILD_DIR}/parse_by_chunk${EXE} ${BUILD_DIR}/pull${EXE}: ${BUILD_DIR}/%${EXE} : %.c ${LIBZSV_RUNTIME_DEP}
 	@mkdir -p `dirname "$@"`
 	@${CC} ${CFLAGS} -o $@ $< ${LDFLAGS}
 

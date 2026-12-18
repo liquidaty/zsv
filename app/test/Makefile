@@ -427,6 +427,11 @@ ifneq ($(ZSV_EXTRAS),)
   ${TMP_DIR}/test_limit_rows_pull${HOST_EXE}: test_limit_rows_pull.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_limit_rows_pull.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+	cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${TMP_DIR}/
+endif
+endif
 
   test-overwrite-api: ${TMP_DIR}/test_overwrite_api${HOST_EXE}
 	@${TEST_INIT}
@@ -919,6 +924,12 @@ endef
 # prints an error and exits nonzero
 test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.csv
 	@${TEST_INIT}
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+	mkdir -p ${SELECT_CHUNK_ALLOC_DIR}
+	cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${SELECT_CHUNK_ALLOC_DIR}/
+endif
+endif
 	@(for f in w1 p2 c3; do \
 	  ZSV_SELECT_TEST_FAIL=$$f ${RC_PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 \
 	    > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
