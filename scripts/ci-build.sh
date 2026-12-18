@@ -34,6 +34,12 @@ fi
 WITHOUT_SIMD=${WITHOUT_SIMD:-false}
 CMP=${CMP:-cmp}
 
+SHARED_LIB_ONLY=${SHARED_LIB_ONLY:-false}
+CONFIGURE_SHARED_LIB_ONLY_ARGS=
+if [ "$SHARED_LIB_ONLY" = true ]; then
+  CONFIGURE_SHARED_LIB_ONLY_ARGS="--enable-shared --disable-static"
+fi
+
 echo "[INF] Building and generating artifacts"
 
 echo "[INF] PWD:              $PWD"
@@ -50,6 +56,7 @@ echo "[INF] WITHOUT_SIMD:     $WITHOUT_SIMD"
 echo "[INF] SKIP_BUILD:       $SKIP_BUILD"
 echo "[INF] SKIP_ZIP_ARCHIVE: $SKIP_ZIP_ARCHIVE"
 echo "[INF] SKIP_TAR_ARCHIVE: $SKIP_TAR_ARCHIVE"
+echo "[INF] SHARED_LIB_ONLY:  $SHARED_LIB_ONLY"
 
 echo "[INF] Listing compiler version [$CC]"
 "$CC" --version
@@ -64,11 +71,13 @@ if [ "$WITHOUT_SIMD" = true ]; then
     --try-avx512=no \
     --force-avx2=no \
     --force-avx=no \
-    --force-sse2=no
+    --force-sse2=no \
+    $CONFIGURE_SHARED_LIB_ONLY_ARGS
 else
   ./configure \
     --prefix="$PREFIX" \
-    --disable-termcap
+    --disable-termcap \
+    $CONFIGURE_SHARED_LIB_ONLY_ARGS
 fi
 
 if [ "$RUN_TESTS" = true ]; then
@@ -81,7 +90,7 @@ fi
 if [ "$SKIP_BUILD" = false ]; then
   echo "[INF] Building"
   rm -rf "$PREFIX" /usr/local/etc/zsv.ini
-  "$MAKE" clean install
+  "$MAKE" clean install installcheck
   tree "$PREFIX"
   echo "[INF] Built successfully!"
 
