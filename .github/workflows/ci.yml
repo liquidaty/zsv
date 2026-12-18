@@ -152,7 +152,7 @@ jobs:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
         MAKE: make
-        SHARED_LIB_ONLY: yes
+        SHARED_LIB_ONLY: true
         RUN_TESTS: true
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
@@ -170,7 +170,7 @@ jobs:
       run: |
         ./scripts/ci-build.sh
 
-    - name: Build
+    - name: Build (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
@@ -314,7 +314,7 @@ jobs:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
         MAKE: make
-        SHARED_LIB_ONLY: yes
+        SHARED_LIB_ONLY: true
         RUN_TESTS: true
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
@@ -330,7 +330,7 @@ jobs:
         SKIP_BUILD: true
       run: ./scripts/ci-build.sh
 
-    - name: Build
+    - name: Build (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
@@ -513,7 +513,6 @@ jobs:
 
     - name: Set up locale and initialize Wine
       run: |
-        # sudo locale-gen en_US.UTF-8
         sudo update-binfmts --disable cli || true
         if [ -f /usr/lib/binfmt.d/wine.conf ]; then
           sudo cp /usr/lib/binfmt.d/wine.conf /etc/binfmt.d/
@@ -541,7 +540,7 @@ jobs:
         MAKE: make
         CMP: diff --text --strip-trailing-cr --ignore-trailing-space
         CROSS_COMPILING: yes
-        SHARED_LIB_ONLY: yes
+        SHARED_LIB_ONLY: true
         RUN_TESTS: true
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
