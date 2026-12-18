@@ -467,8 +467,8 @@ jobs:
 
     env:
       TAG: ${{ needs.tag.outputs.TAG }}
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
+      # LANG: en_US.UTF-8
+      # LC_ALL: en_US.UTF-8
       WINEARCH: win64
       WINEDEBUG: "-all"
       DISPLAY: ""
@@ -477,18 +477,29 @@ jobs:
       TAG: ${{ needs.tag.outputs.TAG }}
 
     steps:
-    - name: Install apt dependencies
+    - name: Install dependencies and WineHQ Stable
       run: |
+        sudo dpkg --add-architecture i386
+        sudo mkdir -pm755 /etc/apt/keyrings
+        sudo wget -O /etc/apt/keyrings/winehq-archive.key https://winehq.org
+        sudo wget -NP /etc/apt/sources.list.d/ https://winehq.org
         sudo apt-get update
-        sudo apt-get install -y mingw-w64 nuget wine wine64 wine-binfmt tmux sqlite3
+        sudo apt-get install -y --install-recommends winehq-stable
+        sudo apt-get install -y mingw-w64 nuget tmux sqlite3
 
     - name: Set up locale and initialize Wine
       run: |
-        sudo locale-gen en_US.UTF-8
+        # sudo locale-gen en_US.UTF-8
         sudo update-binfmts --disable cli || true
-        sudo update-binfmts --import wine || true
-        sudo update-binfmts --enable wine
+        if [ -f /usr/lib/binfmt.d/wine.conf ]; then
+          sudo cp /usr/lib/binfmt.d/wine.conf /etc/binfmt.d/
+          sudo systemctl restart systemd-binfmt
+        else
+          sudo update-binfmts --install wine /usr/bin/wine --magic MZ
+          sudo update-binfmts --enable wine
+        fi
         test -e /proc/sys/fs/binfmt_misc/wine
+        wine --version
         wineboot --init
         wineserver -w
 
