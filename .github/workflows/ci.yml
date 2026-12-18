@@ -467,6 +467,8 @@ jobs:
 
     env:
       TAG: ${{ needs.tag.outputs.TAG }}
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
       WINEARCH: win64
       WINEDEBUG: "-all"
 
@@ -478,6 +480,7 @@ jobs:
       uses: awalsh128/cache-apt-pkgs-action@v2
       with:
         packages: mingw-w64 nuget wine wine64 wine-binfmt tmux sqlite3
+        execute_install_scripts: true
 
     - name: Set up locale and initialize Wine
       run: |
