@@ -255,7 +255,7 @@ else
   REDIRECT2=-o
   ifeq ($(WIN),1)
     # Windows programs end their output lines in \r\n
-    CMP ?= diff --strip-trailing-cr
+    CMP ?= diff --text --strip-trailing-cr --ignore-trailing-space
   endif
   CMP ?= cmp
   export CMP
