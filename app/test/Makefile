@@ -1816,7 +1816,8 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} ${STDIN_ERROR_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
           test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
-          test-sql-join-err test-sql-err-output test-sql-cut-row
+          test-sql-join-err test-sql-err-output test-sql-cut-row \
+          test-sql-nested-copy test-sql-nested-copy-data2 test-sql-nested-no-copy test-sql-correlated
 
 # min()/max() keep their best value across rows, so a cell must outlive the
 # parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
@@ -1952,6 +1953,48 @@ test-sql-err-prepare: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  grep -q 'no such column: nosuchcol' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ! [ -s ${TMP_DIR}/$@.out ] \
 	  && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select nosuchcol from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
+
+# A csv table read in an inner loop of a join is copied once to a temp table (else each
+# outer row parses the whole file again); -v names each copy. The output is the same.
+test-sql-nested-copy: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'k,n,v\na,1,10\na,2,15\nb,1,7\nb,2,9\na,3,22\n' > ${TMP_DIR}/$@.csv
+	@printf 'k,n,d\na,1,\na,2,5\nb,1,\nb,2,2\na,3,7\n' > ${TMP_DIR}/$@.expected
+	@${PREFIX} $< -v ${TMP_DIR}/$@.csv 'select a.k, a.n, a.v - b.v d from data a left join data b on b.k = a.k and cast(b.n as integer) = cast(a.n as integer) - 1' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && grep -qx 'Copying data to a temporary table: the query reads it in a nested loop' ${TMP_DIR}/$@.err \
+	  && ${TEST_PASS} || ${TEST_FAIL}
+
+# of two files joined, only the one in the inner loop is copied
+test-sql-nested-copy-data2: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'k,n\na,1\nb,2\na,3\n' > ${TMP_DIR}/$@.csv
+	@printf 'k,w\na,x\nb,y\n' > ${TMP_DIR}/$@.2.csv
+	@printf 'k,n,w\na,1,x\nb,2,y\na,3,x\n' > ${TMP_DIR}/$@.expected
+	@${PREFIX} $< -v ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.2.csv 'select a.k, a.n, b.w from data a join data2 b on b.k = a.k' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && [ "`grep -c '^Copying' ${TMP_DIR}/$@.err`" = 1 ] \
+	  && grep -q '^Copying data2 ' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+
+# a single scan, and an uncorrelated subquery (run once), copy nothing
+test-sql-nested-no-copy: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'k,v\na,1\nb,3\n' > ${TMP_DIR}/$@.csv
+	@printf 'k,m\na,3\nb,3\n' > ${TMP_DIR}/$@.expected
+	@${PREFIX} $< -v ${TMP_DIR}/$@.csv 'select k, (select max(cast(v as integer)) from data) m from data' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ! grep -q '^Copying' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+
+# a correlated subquery copies its csv table and runs; over a file of more than 1 MiB it
+# also writes one warning naming the window-function form (here a fast query: one outer row)
+test-sql-correlated: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'k,n\na,1\nb,2\na,3\n' > ${TMP_DIR}/$@.csv
+	@printf 'k\na\na\n' > ${TMP_DIR}/$@.expected
+	@${PREFIX} $< -v ${TMP_DIR}/$@.csv 'select k from data a where exists (select 1 from data b where b.k = a.k and b.n = '"'3'"')' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && grep -q '^Copying data ' ${TMP_DIR}/$@.err || ${TEST_FAIL}
+	@awk 'BEGIN{print "k,n"; for(i=0;i<110000;i++) printf "k%05d,%d\n", i % 1000, i}' > ${TMP_DIR}/$@.big.csv
+	@printf 'k,m\nk00003,3\n' > ${TMP_DIR}/$@.expected
+	@${PREFIX} $< ${TMP_DIR}/$@.big.csv 'select k, (select b.n from data b where b.k = a.k and b.n = '"'3'"') m from data a where a.n = '"'3'"'' > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && [ `grep -c '^Warning: a correlated subquery reads table data, a file of more than 1 MiB' ${TMP_DIR}/$@.err` = 1 ] \
+	  && grep -q 'lag(x) over' ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
 
 # a runtime error on the second row: the first row stays on stdout, the error goes to stderr
 test-sql-err-step: ${BUILD_DIR}/bin/zsv_sql${EXE}

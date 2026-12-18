@@ -122,6 +122,172 @@ static char is_select_sql(const char *s) {
                                                         (const unsigned char *)s, strlen("select "));
 }
 
+// A correlated subquery that reads a csv file larger than this draws a warning (see zsv_sql_plan_csv_scans)
+#define ZSV_SQL_CORRELATED_MAX_BYTES (1024 * 1024)
+
+// the size of the file behind csv table ix, or -1 if unknown
+static long long zsv_sql_csv_file_size(const struct zsv_sqlite3_db *zdb, int ix) {
+  // csv_files lists the tables newest first
+  int at = zdb->table_count - 1;
+  for (const struct zsv_sqlite3_csv_file *zcf = zdb->csv_files; zcf; zcf = zcf->next, at--) {
+    struct stat st;
+    if (at == ix)
+      return stat(zcf->path, &st) ? -1 : (long long)st.st_size;
+  }
+  return -1;
+}
+
+/* One row of a query plan, as zsv_sql_plan_csv_scans() reads it */
+struct zsv_sql_plan_row {
+  int id;
+  int parent;
+  int csv_ix;               // the csv table (0 for data, 1 for data2, ...) this row loops over, or -1
+  unsigned char loop : 1;   // a SCAN or SEARCH: a loop over a table or subquery
+  unsigned char correl : 1; // a correlated subquery, run again for each outer row
+  unsigned char _ : 6;
+};
+
+// Which csv table a plan row's detail loops over: "SCAN TABLE data AS a VIRTUAL TABLE INDEX 0:"
+// (SQLite 3.33's wording) gives 0, data2 gives 1. Other tables, and virtual tables that are
+// not csv files such as json_each, give -1.
+static int zsv_sql_plan_csv_ix(const char *detail, int table_count) {
+  const char *name;
+  if (!strncmp(detail, "SCAN TABLE ", strlen("SCAN TABLE ")))
+    name = detail + strlen("SCAN TABLE ");
+  else if (!strncmp(detail, "SEARCH TABLE ", strlen("SEARCH TABLE ")))
+    name = detail + strlen("SEARCH TABLE ");
+  else
+    return -1;
+  if (!strstr(name, " VIRTUAL TABLE INDEX ") || sqlite3_strnicmp(name, "data", 4))
+    return -1;
+  name += 4;
+  if (*name == ' ')
+    return 0;
+  int n = 0;
+  for (; *name >= '0' && *name <= '9' && n <= table_count; name++)
+    n = n * 10 + (*name - '0');
+  return *name == ' ' && n >= 2 && n <= table_count ? n - 1 : -1;
+}
+
+// the name of csv table ix: data, data2, data3, ...
+static void zsv_sql_table_name(int ix, char *buf, size_t size) {
+  if (ix)
+    snprintf(buf, size, "data%i", ix + 1);
+  else
+    snprintf(buf, size, "data");
+}
+
+/*
+ * The csv virtual table offers only a full scan, and SQLite builds no index on a
+ * virtual table. A csv table read in an inner loop of a join is therefore parsed
+ * again in full for each row of the loops outside it, and one read by a correlated
+ * subquery for each row of the outer query: minutes for a self-join of a few MB.
+ * Read the statement's query plan first. Copy each csv table read in an inner loop or
+ * by a correlated subquery into a temp table of the same name, which the statement then
+ * reads (temp shadows main): SQLite builds an automatic index on it for a join, and
+ * scans it about 4 times as fast as it parses the file. A correlated subquery is still
+ * slow on a large file when the outer query has many rows, which the plan does not show,
+ * so one that reads a file larger than ZSV_SQL_CORRELATED_MAX_BYTES draws a warning that
+ * names the faster forms, and runs.
+ * Returns 0 when the statement may run, else nonzero after reporting why not.
+ */
+static int zsv_sql_plan_csv_scans(struct zsv_sqlite3_db *zdb, const char *sql, char verbose) {
+  sqlite3_stmt *stmt = NULL;
+  struct zsv_sql_plan_row *rows = NULL;
+  size_t row_count = 0, row_max = 0;
+  unsigned char *copy = NULL;
+  int err = 0;
+  char warned = 0;
+  char *eqp = sqlite3_mprintf("EXPLAIN QUERY PLAN %s", sql);
+  // a statement that does not compile is reported by the caller's own prepare
+  if (!eqp || sqlite3_prepare_v2(zdb->db, eqp, -1, &stmt, NULL) != SQLITE_OK || !stmt)
+    goto done;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    if (row_count == row_max) {
+      size_t new_max = row_max ? row_max * 2 : 16;
+      struct zsv_sql_plan_row *tmp = realloc(rows, new_max * sizeof(*rows));
+      if (!tmp) {
+        fprintf(stderr, "Out of memory!\n");
+        err = 1;
+        goto done;
+      }
+      rows = tmp;
+      row_max = new_max;
+    }
+    const char *detail = (const char *)sqlite3_column_text(stmt, 3);
+    struct zsv_sql_plan_row *r = &rows[row_count++];
+    memset(r, 0, sizeof(*r));
+    r->id = sqlite3_column_int(stmt, 0);
+    r->parent = sqlite3_column_int(stmt, 1);
+    r->csv_ix = detail ? zsv_sql_plan_csv_ix(detail, zdb->table_count) : -1;
+    r->loop = detail && (!strncmp(detail, "SCAN ", 5) || !strncmp(detail, "SEARCH ", 7));
+    r->correl = detail && !strncmp(detail, "CORRELATED ", strlen("CORRELATED "));
+  }
+
+  if (!(copy = calloc((size_t)zdb->table_count + 1, 1))) {
+    fprintf(stderr, "Out of memory!\n");
+    err = 1;
+    goto done;
+  }
+  for (size_t i = 0; i < row_count && !err; i++) {
+    if (rows[i].csv_ix < 0)
+      continue;
+    // inside a correlated subquery: walk up the parents, each of which precedes its child
+    for (size_t at = i, j = i; j-- > 0;) {
+      if (rows[j].id != rows[at].parent)
+        continue;
+      if (rows[j].correl) {
+        long long size = zsv_sql_csv_file_size(zdb, rows[i].csv_ix);
+        copy[rows[i].csv_ix] = 1;
+        if (!warned && size > ZSV_SQL_CORRELATED_MAX_BYTES) {
+          char name[32];
+          zsv_sql_table_name(rows[i].csv_ix, name, sizeof(name));
+          fprintf(stderr,
+                  "Warning: a correlated subquery reads table %s, a file of more than %i MiB, which is read\n"
+                  "again for each row of the outer query. A window function is faster, such as\n"
+                  "  lag(x) over (partition by k order by cast(n as integer))\n"
+                  "or a join of two derived tables:\n"
+                  "  (select ... from %s where ...) a left join (select ... from %s where ...) b on ...\n",
+                  name, ZSV_SQL_CORRELATED_MAX_BYTES / (1024 * 1024), name, name);
+          warned = 1;
+        }
+        break;
+      }
+      at = j;
+    }
+    // an inner loop: an earlier loop of the same select runs outside it
+    for (size_t j = 0; j < i && !err; j++)
+      if (rows[j].loop && rows[j].parent == rows[i].parent)
+        copy[rows[i].csv_ix] = 1;
+  }
+
+  // the copies are our own statements: lift the read-only authorizer for them alone
+  for (int ix = 0; !err && ix < zdb->table_count; ix++) {
+    if (!copy[ix])
+      continue;
+    char name[32];
+    zsv_sql_table_name(ix, name, sizeof(name));
+    if (verbose)
+      fprintf(stderr, "Copying %s to a temporary table: the query reads it in a nested loop\n", name);
+    char *copy_sql = sqlite3_mprintf("CREATE TEMP TABLE \"%w\" AS SELECT * FROM main.\"%w\"", name, name);
+    char *msg = NULL;
+    sqlite3_set_authorizer(zdb->db, NULL, NULL);
+    int rc = copy_sql ? sqlite3_exec(zdb->db, copy_sql, NULL, NULL, &msg) : SQLITE_NOMEM;
+    sqlite3_set_authorizer(zdb->db, zsv_sql_authorizer, NULL);
+    if (rc != SQLITE_OK)
+      fprintf(stderr, "Error copying %s to a temporary table: %s\n", name, msg ? msg : sqlite3_errstr(rc)), err = 1;
+    sqlite3_free(msg);
+    sqlite3_free(copy_sql);
+  }
+
+done:
+  free(copy);
+  free(rows);
+  sqlite3_finalize(stmt);
+  sqlite3_free(eqp);
+  return err;
+}
+
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *opts,
                                struct zsv_prop_handler *custom_prop_handler) {
   /**
@@ -436,6 +602,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           if (stmt)
             sqlite3_finalize(stmt);
         }
+
+        if (zdb->rc == SQLITE_OK && !err && my_sql && zsv_sql_plan_csv_scans(zdb, my_sql, opts->verbose))
+          err = 1;
 
         if (zdb->rc == SQLITE_OK && !err && my_sql) {
           sqlite3_stmt *stmt = NULL;
