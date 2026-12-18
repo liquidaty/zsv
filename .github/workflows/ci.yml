@@ -534,20 +534,20 @@ jobs:
     # is not installed and app/Makefile builds the vendored copy), same as the
     # other vendored externals -- no manual provisioning step needed here.
 
-    # - name: Test and Build (shared library only)
-    #   env:
-    #     PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
-    #     CC: x86_64-w64-mingw32-gcc
-    #     MAKE: make
-    #     CMP: diff --text --strip-trailing-cr --ignore-trailing-space
-    #     CROSS_COMPILING: yes
-    #     SHARED_LIB_ONLY: true
-    #     RUN_TESTS: true
-    #     SKIP_BUILD: false
-    #     SKIP_ZIP_ARCHIVE: true
-    #     SKIP_TAR_ARCHIVE: true
-    #   run: |
-    #     ./scripts/ci-build.sh
+    - name: Test and Build (shared library only)
+      env:
+        PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
+        CC: x86_64-w64-mingw32-gcc
+        MAKE: make
+        CMP: diff --text --strip-trailing-cr --ignore-trailing-space
+        CROSS_COMPILING: yes
+        SHARED_LIB_ONLY: true
+        RUN_TESTS: true
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
+      run: |
+        ./scripts/ci-build.sh
 
     - name: Test (static library only)
       env:
