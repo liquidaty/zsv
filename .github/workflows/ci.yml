@@ -147,7 +147,18 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
 
-    - name: Test
+    - name: Test (shared library only)
+      env:
+        PREFIX: ${{ matrix.prefix }}
+        CC: ${{ matrix.cc }}
+        MAKE: make
+        SHARED_LIB_ONLY: yes
+        RUN_TESTS: true
+        SKIP_BUILD: true
+      run: |
+        ./scripts/ci-build.sh
+
+    - name: Test (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
@@ -296,7 +307,17 @@ jobs:
     - name: Set up homebrew dependencies
       run: brew install --quiet coreutils tree tmux sqlite3
 
-    - name: Test
+    - name: Test (shared library only)
+      env:
+        PREFIX: ${{ matrix.prefix }}
+        CC: ${{ matrix.gcc }}
+        MAKE: make
+        SHARED_LIB_ONLY: yes
+        RUN_TESTS: true
+        SKIP_BUILD: true
+      run: ./scripts/ci-build.sh
+
+    - name: Test (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
