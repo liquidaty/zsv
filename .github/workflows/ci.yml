@@ -147,14 +147,16 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
 
-    - name: Test (shared library only)
+    - name: Test and Build (shared library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
         MAKE: make
         SHARED_LIB_ONLY: yes
         RUN_TESTS: true
-        SKIP_BUILD: true
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
       run: |
         ./scripts/ci-build.sh
 
@@ -307,14 +309,16 @@ jobs:
     - name: Set up homebrew dependencies
       run: brew install --quiet coreutils tree tmux sqlite3
 
-    - name: Test (shared library only)
+    - name: Test and Build (shared library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
         MAKE: make
         SHARED_LIB_ONLY: yes
         RUN_TESTS: true
-        SKIP_BUILD: true
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
       run: ./scripts/ci-build.sh
 
     - name: Test (static library only)
@@ -530,7 +534,7 @@ jobs:
     # is not installed and app/Makefile builds the vendored copy), same as the
     # other vendored externals -- no manual provisioning step needed here.
 
-    - name: Test (shared library only)
+    - name: Test and Build (shared library only)
       env:
         PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
         CC: x86_64-w64-mingw32-gcc
@@ -539,7 +543,9 @@ jobs:
         CROSS_COMPILING: yes
         SHARED_LIB_ONLY: yes
         RUN_TESTS: true
-        SKIP_BUILD: true
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
       run: |
         ./scripts/ci-build.sh
 
