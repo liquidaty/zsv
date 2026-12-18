@@ -466,6 +466,8 @@ jobs:
 
     env:
       TAG: ${{ needs.tag.outputs.TAG }}
+      WINEARCH: win64
+      WINEDEBUG: "-all"
 
     outputs:
       TAG: ${{ needs.tag.outputs.TAG }}
@@ -474,7 +476,15 @@ jobs:
     - name: Install apt dependencies
       uses: awalsh128/cache-apt-pkgs-action@v2
       with:
-        packages: mingw-w64 nuget wine64 tmux sqlite3
+        packages: mingw-w64 nuget wine wine64 wine-binfmt tmux sqlite3
+
+    - name: Initialize Wine
+      run: |
+        sudo update-binfmts --disable cli || true
+        sudo update-binfmts --enable wine
+        test -e /proc/sys/fs/binfmt_misc/wine
+        wineboot --init
+        wineserver -w
 
     - name: Checkout
       uses: actions/checkout@v7
