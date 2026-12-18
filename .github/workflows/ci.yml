@@ -477,12 +477,14 @@ jobs:
       TAG: ${{ needs.tag.outputs.TAG }}
 
     steps:
-    - name: Install dependencies and WineHQ Stable
+    - name: Install apt dependencies
       run: |
+        WINE_HOST="dl.winehq.org"
+        WINE_BASE="https://${WINE_HOST}/wine-builds"
         sudo dpkg --add-architecture i386
         sudo mkdir -pm755 /etc/apt/keyrings
-        sudo wget -O /etc/apt/keyrings/winehq-archive.key https://winehq.org
-        sudo wget -NP /etc/apt/sources.list.d/ https://winehq.org
+        sudo curl -fsSL "${WINE_BASE}/winehq.key" -o /etc/apt/keyrings/winehq-archive.key
+        sudo curl -fsSL "${WINE_BASE}/ubuntu/dists/jammy/winehq-jammy.sources" -o /etc/apt/sources.list.d/winehq-jammy.sources
         sudo apt-get update
         sudo apt-get install -y --install-recommends winehq-stable
         sudo apt-get install -y mingw-w64 nuget tmux sqlite3
