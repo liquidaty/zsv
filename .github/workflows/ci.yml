@@ -523,7 +523,6 @@ jobs:
         echo ':wine:M::MZ::/usr/bin/wine:' | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
         test -e /proc/sys/fs/binfmt_misc/wine
         grep -q '/usr/bin/wine' /proc/sys/fs/binfmt_misc/wine
-        update-binfmts --display wine
         wine --version
         wineboot --init
         wineserver -w
