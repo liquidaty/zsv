@@ -212,7 +212,13 @@
       "Report any issues here: https://github.com/liquidaty/zsv/issues\n" +
       "\n" +
       "To get started, run [[;blue;]zsv help].\n" +
-      "To list all supported commands, run [[;blue;]help].\n"
+      "To list all supported commands, run [[;blue;]help].\n" +
+      "\n" +
+      "To try the sheet viewer on a sample of 202 mortgage loans, run:\n" +
+      "  [[;blue;]download https://raw.githubusercontent.com/liquidaty/zsv/main/data/stack2-1.csv]\n" +
+      "  [[;blue;]zsv sheet stack2-1.csv]\n" +
+      "In the sheet, type [[;blue;]|State] and press Enter to jump to the State column, then press\n" +
+      "[[;blue;]v] to pivot on it. Press [[;blue;]?] to list all keys, and type [[;blue;]:q] to return here.\n"
       ;
 
     function info() {
@@ -281,7 +287,7 @@
       const notes = [
         "[[;red;]NOTES:]",
         "- For iOS, SIMD support is not available for `zsv`.",
-        "- The `zsv sheet` command is not available in the playground.",
+        "- Run `zsv sheet <filename>` to open a loaded CSV. Type `:q` to return to the playground.",
         "- Each browser tab is a new session i.e. nothing is retained.",
         "- Storing large `zsv` output to a file is much faster than STDOUT.",
         "  Example: `zsv echo -L 100000 worldcitiespop_mil.csv -o w100k.csv`",
@@ -328,15 +334,11 @@
         const filename = url.split('/').pop();
         const xhr = new XMLHttpRequest();
         xhr.open('GET', url);
-        xhr.responseType = 'blob';
+        xhr.responseType = 'arraybuffer';
         xhr.onload = () => {
           if (xhr.status && xhr.status === 200) {
-            const reader = new FileReader();
-            reader.onload = () => {
-              const bytes = new Uint8Array(reader.result);
-              FS.writeFile(filename, bytes);
-            };
-            reader.readAsArrayBuffer(xhr.response);
+            // write before reporting, so the file exists once "Downloaded" shows
+            FS.writeFile(filename, new Uint8Array(xhr.response));
             $('body').terminal().echo(`Downloaded: ${filename}`);
           } else {
             $('body').terminal().error(`download: failed with ${xhr.status} [${url}]`);
