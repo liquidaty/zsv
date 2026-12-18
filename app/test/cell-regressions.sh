@@ -106,11 +106,8 @@ a
 done
 n=$((n + 1))
 printf 'a,b,a,b,b\nx,y,x,y,y\n1,,1,,\n"p""q","r""s","p""q","r""s","r""s"\n"a, b",z,"a, b",z,z\nw,,w,,\nv,w,v,w,w\n"a""x b",a\000,"a""x b",a\000,a\000\nq\000,c,q\000,c,c\n' > "$TMP/trim.expected"
-# These outputs contain NUL bytes, so diff's trailing-CR option cannot normalize their CRLF lines.
-tr -d '\015' < "$TMP/trim.compat" > "$TMP/trim.compat.normalized"
-tr -d '\015' < "$TMP/trim.fast" > "$TMP/trim.fast.normalized"
-if ! $CMP "$TMP/trim.expected" "$TMP/trim.compat.normalized" ||
-  ! $CMP "$TMP/trim.compat.normalized" "$TMP/trim.fast.normalized"; then
+if ! $CMP "$TMP/trim.expected" "$TMP/trim.compat" ||
+  ! $CMP "$TMP/trim.compat" "$TMP/trim.fast"; then
   echo "  FAIL [select trim]: compat $(cat "$TMP/trim.compat"); fast $(cat "$TMP/trim.fast")"
   rc=1
 fi
