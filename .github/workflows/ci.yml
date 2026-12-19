@@ -509,7 +509,12 @@ jobs:
     - name: Install apt dependencies
       uses: awalsh128/cache-apt-pkgs-action@v2
       with:
-        packages: mingw-w64 nuget tmux sqlite3
+        packages: mingw-w64 tmux sqlite3
+
+    - name: Set up nuget
+      uses: nuget/setup-nuget@v3
+      with:
+        nuget-version: latest
 
     - name: Checkout
       uses: actions/checkout@v7
