@@ -4,8 +4,6 @@ set -e
 
 echo "[INF] Running $0"
 
-cat ./config.mk
-
 usage() {
   echo "Usage: $0 <DESTDIR> <BINDIR> <LIBDIR> <INCLUDEDIR> <CC> <MINGW> <BUILD_SHAREDLIB> <BUILD_STATICLIB>" >&2
   exit 2
