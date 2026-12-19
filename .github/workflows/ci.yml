@@ -494,6 +494,7 @@ jobs:
       TAG: ${{ needs.tag.outputs.TAG }}
       WINEARCH: win64
       WINEDEBUG: "-all"
+      WINEPATH: "/usr/x86_64-w64-mingw32/lib"
       DISPLAY: ""
 
     outputs:
