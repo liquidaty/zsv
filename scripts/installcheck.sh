@@ -88,10 +88,24 @@ list_shared_exports() {
     fi
     if [ -n "${OBJDUMP:-}" ]; then
       "$OBJDUMP" -p "$shared" > "$EXPORT_OUTPUT"
-      sed -n '/\[Ordinal\/Name Pointer\] Table/,/The Function Table/p' "$EXPORT_OUTPUT" |
-        grep -E '^[[:space:]]*\[.*\][[:space:]]+\+base.*zsv_' |
-        awk '{print $NF}' |
-        sort -u
+      EXPORTED=$(
+        sed -n '/\[Ordinal\/Name Pointer\] Table/,/The Function Table/p' "$EXPORT_OUTPUT" |
+          grep 'zsv_' |
+          awk '{print $NF}' |
+          grep '^zsv_' |
+          sort -u
+      )
+      if [ -z "$EXPORTED" ]; then
+        EXPORTED=$(
+          sed -n '/Export Address Table --/,/The Function Table/p' "$EXPORT_OUTPUT" |
+            grep ' zsv_' |
+            sed 's/.*[[:space:]]//' |
+            grep '^zsv_' |
+            sort -u
+        )
+      fi
+      [ -n "$EXPORTED" ] || fail "No zsv exports found in $shared"
+      printf '%s\n' "$EXPORTED"
     else
       fail "Cannot list DLL exports: no objdump tool found"
     fi
