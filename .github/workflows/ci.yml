@@ -19,6 +19,11 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      shared_lib_tests:
+        description: 'Run shared lib tests (Linux and macOS)'
+        required: false
+        type: boolean
+        default: false
       wsl:
         description: 'Enable WSL job'
         required: false
@@ -41,6 +46,7 @@ env:
   ARTIFACT_DIR: .artifacts
   ARTIFACT_RETENTION_DAYS: 5
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  SHARED_LIB_TESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.shared_lib_tests || 'false' }}
 
 jobs:
   tag:
@@ -153,7 +159,7 @@ jobs:
         CC: ${{ matrix.cc }}
         MAKE: make
         SHARED_LIB_ONLY: true
-        RUN_TESTS: false
+        RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
         SKIP_TAR_ARCHIVE: true
@@ -315,7 +321,7 @@ jobs:
         CC: ${{ matrix.gcc }}
         MAKE: make
         SHARED_LIB_ONLY: true
-        RUN_TESTS: false
+        RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
         SKIP_TAR_ARCHIVE: true
@@ -524,7 +530,7 @@ jobs:
         CMP: diff --text --strip-trailing-cr --ignore-trailing-space
         CROSS_COMPILING: yes
         SHARED_LIB_ONLY: true
-        RUN_TESTS: false
+        RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
         SKIP_TAR_ARCHIVE: true
