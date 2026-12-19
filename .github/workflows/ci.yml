@@ -505,16 +505,16 @@ jobs:
       with:
         packages: mingw-w64 nuget tmux sqlite3
 
-    # To be removed after migration to Ubuntu 26.04 LTS
-    - name: Set up WineHQ Stable
-      run: ./scripts/ci-setup-wine.sh
-
     - name: Checkout
       uses: actions/checkout@v7
 
     # PDCurses is bootstrapped automatically by the build (configure detects it
     # is not installed and app/Makefile builds the vendored copy), same as the
     # other vendored externals -- no manual provisioning step needed here.
+
+    # To be removed after migration to Ubuntu 26.04 LTS
+    - name: Set up WineHQ Stable
+      run: ./scripts/ci-setup-wine.sh
 
     - name: Test and Build (shared library only)
       env:
