@@ -477,7 +477,12 @@ jobs:
     - name: Set up apt dependencies
       run: |
         sudo apt update
-        sudo apt install -y mingw-w64 nuget
+        sudo apt install -y mingw-w64
+
+    - name: Set up nuget
+      uses: nuget/setup-nuget@v3
+      with:
+        nuget-version: latest
 
     # PDCurses is bootstrapped automatically by the build (configure detects it
     # is not installed and app/Makefile builds the vendored copy), same as the
