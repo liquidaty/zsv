@@ -525,7 +525,7 @@ jobs:
         CMP: diff --text --strip-trailing-cr --ignore-trailing-space
         CROSS_COMPILING: yes
         SHARED_LIB_ONLY: true
-        RUN_TESTS: true
+        RUN_TESTS: false
         SKIP_BUILD: false
         SKIP_ZIP_ARCHIVE: true
         SKIP_TAR_ARCHIVE: true

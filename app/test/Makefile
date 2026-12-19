@@ -171,7 +171,7 @@ TESTS+=test-sample-select
 endif
 
 # Security regression test - only run when not cross-compiling
-ifneq ($(CROSS_COMPILING),1)
+ifneq ($(CROSS_COMPILING),yes)
   TESTS+=test-vuln-cve-underflow
   TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-cut-row-cells-api # host-compiled check of cut-row cells via the library API
@@ -749,8 +749,7 @@ test-cli: ${CLI}
 
 test-1-count test-1-count-pull: test-1-% : ${BUILD_DIR}/bin/zsv_%${EXE} worldcitiespop_mil.csv
 	@${TEST_INIT}
-	ls -hl ${BUILD_DIR}/bin
-	cat worldcitiespop_mil.csv | ${PREFIX} $< ${REDIRECT} ${TMP_DIR}/$@.out
+	@cat worldcitiespop_mil.csv | ${PREFIX} $< ${REDIRECT} ${TMP_DIR}/$@.out
 	@${CMP} ${TMP_DIR}/$@.out expected/test-1-count.out && ${TEST_PASS} || ${TEST_FAIL}
 	@cat worldcitiespop_mil.csv | ${PREFIX} $< --parser fast ${REDIRECT} ${TMP_DIR}/$@.out
 	@${CMP} ${TMP_DIR}/$@.out expected/test-1-count.out && ${TEST_PASS} || ${TEST_FAIL}
