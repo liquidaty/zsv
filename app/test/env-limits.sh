@@ -14,6 +14,8 @@ PROP="$2"
 TMP="$3/env-limits"
 mkdir -p "$TMP" || exit 1
 
+CMP=${CMP:-"cmp -s"}
+
 # 1025 columns: one more than the default column limit
 awk 'BEGIN { printf "a"; for (i = 2; i <= 1025; i++) printf ",%d", i; printf "\n" }' > "$TMP/wide.csv"
 awk 'BEGIN { printf "a"; for (i = 2; i <= 1024; i++) printf ",%d", i; printf "\n" }' > "$TMP/wide-cut.csv"
@@ -58,7 +60,7 @@ check() {
   code=$?
   [ -n "$want_out" ] || want_out=/dev/null
   printf '%s' "$want_err" > "$TMP/want-err"
-  if [ "$code" != "$want_exit" ] || ! cmp -s "$TMP/out" "$want_out" || ! cmp -s "$TMP/err" "$TMP/want-err"; then
+  if [ "$code" != "$want_exit" ] || ! $CMP "$TMP/out" "$want_out" || ! $CMP "$TMP/err" "$TMP/want-err"; then
     echo "  FAIL [$label]: exit $code (want $want_exit)"
     echo "    stderr: $(cat "$TMP/err")"
     rc=1

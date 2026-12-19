@@ -55,6 +55,9 @@ help:
 	@echo "To test:"
 	@echo "  ${THIS_MAKE} test"
 	@echo
+	@echo "To verify an installed build:"
+	@echo "  ${THIS_MAKE} installcheck"
+	@echo
 	@echo "To install/uninstall to/from a stage directory with DESTDIR:"
 	@echo "  ${THIS_MAKE} install DESTDIR=/tmp/stage"
 	@echo "  ${THIS_MAKE} uninstall DESTDIR=/tmp/stage"
@@ -87,6 +90,11 @@ DESTDIR ?=
 build install uninstall: % :
 	@${MAKE} -C src $* CONFIGFILE=${CONFIGFILEPATH} DESTDIR="${DESTDIR}"
 	@${MAKE} -C app $* CONFIGFILE=${CONFIGFILEPATH} DESTDIR="${DESTDIR}"
+
+installcheck:
+	@./scripts/installcheck.sh \
+		"${DESTDIR}" "${BINDIR}" "${LIBDIR}" "${INCLUDEDIR}" \
+		"${CC}" "${MINGW}" "${BUILD_SHAREDLIB}" "${BUILD_STATICLIB}"
 
 clean:
 	@${MAKE} -C src clean CONFIGFILE=${CONFIGFILEPATH}

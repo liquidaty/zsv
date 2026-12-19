@@ -68,6 +68,18 @@ endif
 export THIS_LIB_BASE=$(shell cd ../.. && pwd)
 CCBN=$(shell basename ${CC})
 BUILD_DIR=${THIS_LIB_BASE}/build/${BUILD_SUBDIR}/${CCBN}
+LIBZSV_BUILD_DIR=${BUILD_DIR}/lib
+ifeq ($(BUILD_SHAREDLIB),1)
+  include ${THIS_LIB_BASE}/make/sharedlib.mk
+endif
+
+LIBZSV_BUILD=${BUILD_DIR}/lib/libzsv.a
+LIBZSV_LINK=${LIBZSV_BUILD}
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+  LIBZSV_BUILD=${BUILD_DIR}/lib/libzsv.${SHAREDLIB_EXT_LINK_NAME}
+  LIBZSV_LINK=-L${BUILD_DIR}/lib -lzsv
+endif
+
 export TMP_DIR=${THIS_LIB_BASE}/tmp
 
 # sheet's status messages must stay up for as long as a test needs to compare a fixture
@@ -159,7 +171,7 @@ TESTS+=test-sample-select
 endif
 
 # Security regression test - only run when not cross-compiling
-ifneq ($(CROSS_COMPILING),1)
+ifneq ($(CROSS_COMPILING),yes)
   TESTS+=test-vuln-cve-underflow
   TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-cut-row-cells-api # host-compiled check of cut-row cells via the library API
@@ -243,7 +255,7 @@ else
   REDIRECT2=-o
   ifeq ($(WIN),1)
     # Windows programs end their output lines in \r\n
-    CMP ?= diff --strip-trailing-cr
+    CMP ?= diff --text --strip-trailing-cr --ignore-trailing-space
   endif
   CMP ?= cmp
   export CMP
@@ -386,43 +398,48 @@ test-overflow-error-api: ${TMP_DIR}/test_overflow_error${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_overflow_error${HOST_EXE}: test_overflow_error.c ${BUILD_DIR}/lib/libzsv.a
+${TMP_DIR}/test_overflow_error${HOST_EXE}: test_overflow_error.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_overflow_error.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} -I../../include test_overflow_error.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
 test-cut-row-cells-api: ${TMP_DIR}/test_cut_row_cells${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_cut_row_cells${HOST_EXE}: test_cut_row_cells.c ${BUILD_DIR}/lib/libzsv.a
+${TMP_DIR}/test_cut_row_cells${HOST_EXE}: test_cut_row_cells.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_cut_row_cells.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} -I../../include test_cut_row_cells.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
 # Security regression test for integer underflow vulnerability
 test-vuln-cve-underflow: ${TMP_DIR}/test_vuln_cve_underflow${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_vuln_cve_underflow${HOST_EXE}: test_vuln_cve_underflow.c ${BUILD_DIR}/lib/libzsv.a
+${TMP_DIR}/test_vuln_cve_underflow${HOST_EXE}: test_vuln_cve_underflow.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_vuln_cve_underflow.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} -I../../include test_vuln_cve_underflow.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
 ifneq ($(ZSV_EXTRAS),)
   test-limit-rows-pull: ${TMP_DIR}/test_limit_rows_pull${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-  ${TMP_DIR}/test_limit_rows_pull${HOST_EXE}: test_limit_rows_pull.c ${BUILD_DIR}/lib/libzsv.a
+  ${TMP_DIR}/test_limit_rows_pull${HOST_EXE}: test_limit_rows_pull.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_limit_rows_pull.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} -I../../include test_limit_rows_pull.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+	cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${TMP_DIR}/
+endif
+endif
 
   test-overwrite-api: ${TMP_DIR}/test_overwrite_api${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-  ${TMP_DIR}/test_overwrite_api${HOST_EXE}: test_overwrite_api.c ${BUILD_DIR}/lib/libzsv.a
+  ${TMP_DIR}/test_overwrite_api${HOST_EXE}: test_overwrite_api.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_overwrite_api.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} -I../../include test_overwrite_api.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
   # overwrites applied in any cell read order, in fixed-width mode, and from a CSV source
   OVERWRITE_APPLY_CMDS=select select-pull 2tsv echo overwrite 2json check count desc flatten pretty serialize stack paste \
@@ -438,9 +455,9 @@ test-eof-quote-chunk: ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}: test_eof_quote_chunk.c ${BUILD_DIR}/lib/libzsv.a
+${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}: test_eof_quote_chunk.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} -I../../include test_eof_quote_chunk.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} -I../../include test_eof_quote_chunk.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
 # The fast engine, fed through zsv_parse_bytes() in chunks of every size up to 300 bytes, gives the
 # rows and cells compat gives (stray quotes, CRLF, unclosed quotes at the end of input)
@@ -451,9 +468,9 @@ test-fast-chunk-parity: ${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}
 	@${TEST_INIT}
 	@$< -r 300 1 $(if $(filter emcc,${CCBN}),,${FAST_CHUNK_PARITY_FILES}) && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}: test_fast_chunk_parity.c ../utils/rng.c ${BUILD_DIR}/lib/libzsv.a
+${TMP_DIR}/test_fast_chunk_parity${HOST_EXE}: test_fast_chunk_parity.c ../utils/rng.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include test_fast_chunk_parity.c ../utils/rng.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include test_fast_chunk_parity.c ../utils/rng.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
 # -----------------------------------------------------------------------------
 # Sanitizer-driven reproduction of the integer-underflow investigation.
@@ -832,7 +849,7 @@ ifneq ($(ZSV_EXTRAS),)
 	@${TEST_INIT}
 	@rm -rf ${TMP_DIR}/$@ && mkdir -p ${TMP_DIR}/$@/.zsv/data/t.csv && printf 'a,b\n1,2\n' > ${TMP_DIR}/$@/t.csv
 	@sqlite3 ${TMP_DIR}/$@/.zsv/data/t.csv/overwrite.sqlite3 "create table overwrites(row integer, column integer, value string, timestamp varchar(25), author varchar(25)); insert into overwrites values(0, 0, '\"x\"', null, null);"
-	@(for p in fast compat; do ${PREFIX} $< --parser $$p --apply-overwrites ${TMP_DIR}/$@/t.csv | head -1 | grep -qx '"""x""",b' || exit 1; done) && \
+	@(for p in fast compat; do ${PREFIX} $< --parser $$p --apply-overwrites ${TMP_DIR}/$@/t.csv | head -1 | tr -d '\r' | grep -qx '"""x""",b' || exit 1; done) && \
 	${TEST_PASS} || ${TEST_FAIL}
 endif
 
@@ -887,10 +904,13 @@ ifneq ($(ZSV_NO_PARALLEL),1)
 # select built with ZSV_SELECT_TEST_CHUNK_ALLOC: ZSV_SELECT_TEST_FAIL=<site><chunk> fails that chunk's allocation
 SELECT_CHUNK_ALLOC_DIR=${TMP_DIR}/chunk-alloc/${BUILD_SUBDIR}/${CCBN}
 SELECT_CHUNK_ALLOC_EXE=${SELECT_CHUNK_ALLOC_DIR}/zsv_select${EXE}
+SELECT_CHUNK_ALLOC_BUILD_DIR=${THIS_LIB_BASE}/tmp/chunk-alloc/${BUILD_SUBDIR}/${CCBN}
+SELECT_CHUNK_ALLOC_BUILD_EXE=${SELECT_CHUNK_ALLOC_BUILD_DIR}/zsv_select${EXE}
 ${SELECT_CHUNK_ALLOC_EXE}: ${BUILD_DIR}/bin/zsv_select${EXE}
-	${PARENT_MAKE_ECHO}${MAKE} $(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. $@ CONFIGFILE=${CONFIGFILEPATH} \
-	  DEBUG=${DEBUG} STANDALONE_PFX=${SELECT_CHUNK_ALLOC_DIR}/zsv_ \
+	${PARENT_MAKE_ECHO}${MAKE} $(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. ${SELECT_CHUNK_ALLOC_BUILD_EXE} CONFIGFILE=${CONFIGFILEPATH} \
+	  DEBUG=${DEBUG} STANDALONE_PFX=${SELECT_CHUNK_ALLOC_BUILD_DIR}/zsv_ \
 	  CFLAGS_O="$(if $(filter 1,${DEBUG}),-O0,-O3) -DZSV_SELECT_TEST_CHUNK_ALLOC"
+	@test -f "${SELECT_CHUNK_ALLOC_EXE}" || { echo "Failed to build $@"; exit 1; }
 
 # SELECT_CHUNK_ALLOC_LEAKCHK(site and chunk, args): leak-check one failing chunk allocation. A recipe line of its own
 # for each, because REDIRECT1 under LEAKS=1 ends the line
@@ -904,6 +924,12 @@ endef
 # prints an error and exits nonzero
 test-select-chunk-alloc: ${SELECT_CHUNK_ALLOC_EXE} ${TMP_DIR}/select-clean-once.csv
 	@${TEST_INIT}
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+	mkdir -p ${SELECT_CHUNK_ALLOC_DIR}
+	cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${SELECT_CHUNK_ALLOC_DIR}/
+endif
+endif
 	@(for f in w1 p2 c3; do \
 	  ZSV_SELECT_TEST_FAIL=$$f ${RC_PREFIX} $< ${TMP_DIR}/select-clean-once.csv --unescape -j 4 -n -- 2 2 \
 	    > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
@@ -1305,9 +1331,13 @@ test-index: ${TMP_DIR}/test_index${HOST_EXE}
 	@${TEST_INIT}
 	@$< && ${TEST_PASS} || ${TEST_FAIL}
 
-${TMP_DIR}/test_index${HOST_EXE}: test_index.c ../utils/index.c ../utils/index.h ../utils/writer.c ${BUILD_DIR}/lib/libzsv.a
+TEST_INDEX_OS_SRC=../utils/os.c
+ifeq ($(WIN),1)
+  TEST_INDEX_OS_SRC+=../utils/win/io.c
+endif
+${TMP_DIR}/test_index${HOST_EXE}: test_index.c ../utils/index.c ../utils/index.h ${TEST_INDEX_OS_SRC} ../utils/writer.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include test_index.c ../utils/index.c ../utils/writer.c -L${BUILD_DIR}/lib -lzsv -o $@
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -D_GNU_SOURCE -I../../include test_index.c ../utils/index.c ${TEST_INDEX_OS_SRC} ../utils/writer.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
 
 test-args: ${TMP_DIR}/test_args${HOST_EXE}
 	@${TEST_INIT}
@@ -2028,6 +2058,12 @@ PARENT_MAKE_FLAGS=$(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. $@ CO
 
 ${BUILD_DIR}/bin/zsv_%${EXE}: FORCE
 	${PARENT_MAKE_ECHO}${MAKE} ${PARENT_MAKE_FLAGS}
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+	@mkdir -p ${BUILD_DIR}/bin
+	@cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${BUILD_DIR}/bin/
+endif
+endif
 
 # The unified `cli` (zsv) multitool is built by the parent app/Makefile, not by the
 # zsv_% pattern rule above. test-compare-redline-v2 exercises `cli help compare <topic>`

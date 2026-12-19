@@ -28,6 +28,11 @@ LIBZSV_L=-lzsv${LIB_SUFFIX}
 LIBZSV_A=libzsv${LIB_SUFFIX}.a
 LIBZSV_BUILD=${BUILD_DIR}/lib/${LIBZSV_A}
 LIBZSV_BUILD_DIR=${BUILD_DIR}/lib
+LIBZSV_L=${LIBZSV_BUILD}
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+  LIBZSV_BUILD=${BUILD_DIR}/lib/libzsv.${SHAREDLIB_EXT_LINK_NAME}
+  LIBZSV_L=-lzsv
+endif
 
 # if we are incorporating these commands into another project, we might
 # want to use different values for ZSV_TEMPFILE_SUFFIX and ZSV_CACHE_PREFIX
@@ -318,6 +323,9 @@ else
     STATIC_LIB_FLAGS=${LDFLAGS_STATIC}
   endif
 endif
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+  STATIC_LIB_FLAGS=
+endif
 
 STANDALONE_PFX=${BUILD_DIR}/bin/zsv_
 # Under emcc, the standalone vtcurses zsv_sheet runs `zsv sheet` in the playground console (playground/index.html):
@@ -337,6 +345,11 @@ BUILDS=$(addprefix build-,${SOURCES})
 CLEANS=$(addprefix clean-,${SOURCES})
 
 ## cli
+ifeq ($(BUILD_SHAREDLIB),1)
+  LIBZSV_BUILD_DIR=${BUILD_DIR}/lib
+  include ${THIS_MAKEFILE_DIR}/../make/sharedlib.mk
+endif
+
 VERSION= $(shell (git describe --always --dirty --tags 2>/dev/null || echo "v0.0.0-zsv") | sed 's/^v//')
 CLI_OBJ_PFX=${BUILD_DIR}/objs/cli_
 CLI_APP_OBJECT=${CLI_OBJ_PFX}cli.o
@@ -468,6 +481,17 @@ ifneq ($(DESTDIR),)
 	mkdir -p $(DESTDIR)/bin
 	cp -p `dirname $<`/* $(DESTDIR)/bin/
 endif
+# For Windows, the DLL needs to be copied to the bin directory so that zsv.exe can find it at runtime.
+# The DLL is built in the lib directory, so we copy it to bin if DESTDIR is set (for staging) or to BINDIR if not.
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+ifeq ($(WIN),1)
+ifneq ($(DESTDIR),)
+	cp -p $(DESTDIR)/lib/libzsv.dll $(DESTDIR)/bin/
+else
+	cp -p $(LIBDIR)/libzsv.dll $(BINDIR)/
+endif
+endif
+endif
 
 benchmark: ${STANDALONE_PFX}select${EXE} ${STANDALONE_PFX}count${EXE} ${STANDALONE_PFX}2tsv${EXE}
 	${MAKE} -C benchmark all TESTING=1
@@ -477,8 +501,14 @@ uninstall-all: uninstall uninstall-util-lib
 uninstall:
 ifneq ($(DESTDIR),)
 	rm -rf $(DESTDIR)/bin/zsv
+ifeq ($(WIN),1)
+	rm -f $(DESTDIR)/bin/libzsv.dll
+endif
 else
 	rm -rf ${ZSV}
+ifeq ($(WIN),1)
+	rm -f $(BINDIR)/libzsv.dll
+endif
 endif
 
 ZSV_UTIL_A=${LIBDIR}/libzsvutil.a
@@ -581,7 +611,7 @@ ${CLI_APP_OBJECT} ${CLI_OBJECTS}: ${CLI_OBJ_PFX}%.o: %.c ${UTF8PROC_SRC}/utf8pro
 
 ${CLI}: cli_internal.c.in cli_internal.h cli_internal.h.in ${CLI_APP_OBJECT} ${LIBZSV_BUILD} ${CLI_OBJECTS} ${OBJECTS} ${UTF8PROC_OBJECT} cli_ini.c ${INIH_OBJECT} ${MORE_OBJECTS} ${SQL_INTERNAL_OBJECT}
 	@mkdir -p `dirname "$@"`
-	${CC} ${CFLAGS} -I${INCLUDE_DIR} -o $@ ${CLI_APP_OBJECT} ${CLI_OBJECTS} ${OBJECTS} ${UTF8PROC_OBJECT} ${INIH_OBJECT} -L${LIBZSV_BUILD_DIR} ${LIBZSV_L} ${LDFLAGS} ${LDFLAGS_OPT} ${MORE_OBJECTS} ${MORE_SOURCE} ${MORE_LIBS} ${STATIC_LIB_FLAGS} ${LDLIBS_LAST}
+	${CC} ${CFLAGS} -I${INCLUDE_DIR} -o $@ ${CLI_APP_OBJECT} ${CLI_OBJECTS} ${OBJECTS} ${UTF8PROC_OBJECT} ${INIH_OBJECT} -L${LIBZSV_BUILD_DIR} ${LIBZSV_L} ${LDFLAGS} ${LDFLAGS_OPT} ${MORE_OBJECTS} ${MORE_SOURCE} ${MORE_LIBS} ${STATIC_LIB_FLAGS} ${LIBZSV_RUNTIME_FLAGS} ${LDLIBS_LAST}
 	@echo Built $@
 
 cli_internal.h.in: ${THIS_MAKEFILE_DIR}/../include/zsv/ext/implementation_private.h
@@ -825,7 +855,7 @@ ${UNITY_TARGETS}: DEPFLAGS=-MMD -MP -MT $@ -MF $@.d
 
 ${STANDALONE_PFX}%${EXE}: %.c ${OBJECTS} ${MORE_OBJECTS} ${LIBZSV_BUILD} ${UTF8PROC_OBJECT}
 	@mkdir -p `dirname "$@"`
-	${CC} ${PREPEND_INCLUDE} ${CFLAGS} ${DEPFLAGS} -I${INCLUDE_DIR} -o $@ $< ${OBJECTS} ${MORE_OBJECTS} ${MORE_SOURCE} -L${BUILD_DIR}/lib ${LIBZSV_L} ${UTF8PROC_OBJECT} ${LDFLAGS} ${LDFLAGS_OPT} ${MORE_LIBS} ${STATIC_LIB_FLAGS} ${LDLIBS_LAST}
+	${CC} ${PREPEND_INCLUDE} ${CFLAGS} ${DEPFLAGS} -I${INCLUDE_DIR} -o $@ $< ${OBJECTS} ${MORE_OBJECTS} ${MORE_SOURCE} -L${BUILD_DIR}/lib ${LIBZSV_L} ${UTF8PROC_OBJECT} ${LDFLAGS} ${LDFLAGS_OPT} ${MORE_LIBS} ${STATIC_LIB_FLAGS} ${LIBZSV_RUNTIME_FLAGS} ${LDLIBS_LAST}
 
 ${BUILD_DIR}-external/sqlite3/sqlite3_and_csv_vtab.o: ${BUILD_DIR}-external/%.o : external/%.c
 	@mkdir -p `dirname "$@"`
@@ -844,11 +874,26 @@ check test:	test-standalone test-cli test-shared-lib
 test-shared-lib:
 	@echo "TO DO: create tests for using shared library"
 
-test-standalone:
+test-standalone: ${LIBZSV_BUILD}
 	@${MAKE} -C test test QUIET=1 LEAKS=${LEAKS} CONFIGFILE=${CONFIGFILEPATH} DEBUG=${DEBUG}
 
 test-cli: ${CLI}
 	@${MAKE} -C test $@ QUIET=1 LEAKS=${LEAKS} CONFIGFILE=${CONFIGFILEPATH} DEBUG=${DEBUG} CLI=${CLI} TESTING=${TESTING}
+
+ifeq ($(WIN),1)
+ifeq ($(ZSV_LIB_LINK_MODE),shared)
+test-standalone test-cli: test-shared-dll
+
+test-shared-dll: ${LIBZSV_BUILD}
+	@mkdir -p ${BUILD_DIR}/bin
+	cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll ${BUILD_DIR}/bin/
+
+clean: clean-test-shared-dll
+
+clean-test-shared-dll:
+	rm -f ${BUILD_DIR}/bin/libzsv.dll
+endif
+endif
 
 clean-all: clean clean-external clean-obj clean-lib clean-util-lib
 
