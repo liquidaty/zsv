@@ -480,7 +480,7 @@ jobs:
         sudo apt install -y mingw-w64
 
     - name: Set up nuget
-      uses: nuget/setup-nuget@v3
+      uses: nuget/setup-nuget@v4
       with:
         nuget-version: latest
 
