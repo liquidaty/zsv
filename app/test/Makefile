@@ -1961,7 +1961,8 @@ SQL_CACHE_FIXTURES=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP
   ${TMP_DIR}/sql-cache-num.csv ${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-ea.csv \
   ${TMP_DIR}/sql-cache-eb.csv ${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv \
   ${TMP_DIR}/sql-cache-case.csv ${TMP_DIR}/sql-cache-case2.csv ${TMP_DIR}/sql-cache-wide.csv \
-  ${TMP_DIR}/sql-cache-quarter.csv ${TMP_DIR}/sql-cache-longp.csv ${TMP_DIR}/sql-cache-like-long.sql
+  ${TMP_DIR}/sql-cache-quarter.csv ${TMP_DIR}/sql-cache-longp.csv ${TMP_DIR}/sql-cache-like-long.sql \
+  ${TMP_DIR}/sql-cache-big.csv
 
 # k repeats 3 times in 30 rows; n is the row number
 ${TMP_DIR}/sql-cache-d1.csv:
@@ -2044,6 +2045,11 @@ ${TMP_DIR}/sql-cache-like-long.sql:
 	@mkdir -p ${TMP_DIR}
 	@awk 'BEGIN{printf "select a.k, b.k from data a join data2 b on b.m like \047"; for(i=0;i<50001;i++) printf "x"; print "\047 and b.k = a.k || \047x\047"}' > $@
 
+# 40000 rows, over 1 MiB
+${TMP_DIR}/sql-cache-big.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "id,m,pad"; for(i=0;i<40000;i++) printf "%d,%d,padding text %07d\n", i, i%5, i}' > $@
+
 SQL_CACHE_TESTS=test-sql-cache-join test-sql-cache-schema-name test-sql-cache-self-limit \
   test-sql-cache-chain-limit test-sql-cache-chain-order test-sql-cache-left-join \
   test-sql-cache-third-table-inner test-sql-cache-third-table-middle test-sql-cache-same-alias \
@@ -2054,11 +2060,13 @@ SQL_CACHE_TESTS=test-sql-cache-join test-sql-cache-schema-name test-sql-cache-se
   test-sql-cache-two-keys test-sql-cache-correlated test-sql-cache-not-exists test-sql-cache-short-limit \
   test-sql-cache-exists-early-exit test-sql-cache-low-selectivity test-sql-cache-quarter-of-rows \
   test-sql-cache-recursive test-sql-cache-plan-guard test-sql-cache-plan-guard-same-alias test-sql-cache-memory \
-  test-sql-cache-wide
+  test-sql-cache-wide test-sql-cache-warn-fast
 SQL_CACHE_POINT_TESTS=test-sql-cache-numeric-subquery test-sql-cache-blob-value test-sql-cache-null-value \
   test-sql-cache-like-escape test-sql-cache-like-pattern-column test-sql-cache-like-pattern-long \
   test-sql-cache-like test-sql-cache-build-fails test-sql-cache-index-fails test-sql-cache-read-fails \
-  test-sql-cache-read-fails-mid-scan test-sql-cache-read-fails-later test-sql-cache-stale-columns
+  test-sql-cache-read-fails-mid-scan test-sql-cache-read-fails-later test-sql-cache-stale-columns \
+  test-sql-cache-warn test-sql-cache-warn-join test-sql-cache-warn-short-loop test-sql-cache-warn-once \
+  test-sql-cache-warn-not-constrained test-sql-cache-warn-separate-scans
 
 # the inner table of a join is copied after 8 scans of its file, and the rest are lookups
 test-sql-cache-join: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
@@ -2293,8 +2301,52 @@ test-sql-cache-stale-columns: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_D
 test-sql-cache-stale-columns: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
 test-sql-cache-stale-columns: SQL_CACHE_REPORT=data2: file scans 31, rows cached 40, lookups 0;data: file scans 1, rows cached 0, lookups 0;
 
+# a scan that no column = value condition constrains reads the file once per outer row. Once such scans have
+# read the file 8 times, and 1 GiB again after the first, a warning names the table and the faster forms. The w
+# test point drops the 1 GiB. The subquery runs on a new cursor each time, the join on one cursor
+test-sql-cache-warn: SQL_CACHE_POINTS=--test-csv-cache w
+test-sql-cache-warn: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-warn: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c from data a
+test-sql-cache-warn: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+test-sql-cache-warn-join: SQL_CACHE_POINTS=--test-csv-cache w
+test-sql-cache-warn-join: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-warn-join: SQL_CACHE_SQL=select count(*), max(b.w) from data a join data2 b on b.m < a.n
+test-sql-cache-warn-join: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+# 8 outer rows: a scan with a constraint would not be looking its rows up yet either
+test-sql-cache-warn-short-loop: SQL_CACHE_POINTS=--test-csv-cache w
+test-sql-cache-warn-short-loop: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-warn-short-loop: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c from data a where cast(a.n as integer) < 8
+test-sql-cache-warn-short-loop: SQL_CACHE_REPORT=data2: file scans 8, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+# the same statement on a file of over 1 MiB, without the test point: 30 scans read far less than 1 GiB
+test-sql-cache-warn-fast: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-big.csv
+test-sql-cache-warn-fast: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c from data a
+test-sql-cache-warn-fast: SQL_CACHE_REPORT=data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+# one warning for the statement, though it reads two tables again
+test-sql-cache-warn-once: SQL_CACHE_POINTS=--test-csv-cache w
+test-sql-cache-warn-once: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP_DIR}/sql-cache-d3.csv
+test-sql-cache-warn-once: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c, (select count(*) from data3 c where c.id < a.n) d from data a
+test-sql-cache-warn-once: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data3: file scans 30, rows cached 0, lookups 0;data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+# a scan with a constraint that reads the file, because its lookups return too many rows, does not warn
+test-sql-cache-warn-not-constrained: SQL_CACHE_POINTS=--test-csv-cache w
+test-sql-cache-warn-not-constrained: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-warn-not-constrained: SQL_CACHE_SQL=select a.k, a.v, b.w from data a join data2 b on b.cat = 'c' || (a.n % 3)
+test-sql-cache-warn-not-constrained: SQL_CACHE_REPORT=data2: file scans 27, rows cached 40, lookups 4;data: file scans 1, rows cached 0, lookups 0;
+
+# two scans at two places of a statement, each run 5 times, are not one scan that runs 10 times. Neither has a
+# term that compares a column of its table
+test-sql-cache-warn-separate-scans: SQL_CACHE_POINTS=--test-csv-cache w
+test-sql-cache-warn-separate-scans: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-warn-separate-scans: SQL_CACHE_SQL=select a.n, (select count(*) from data2 b where b.m + 0 < a.n) c, (select count(*) from data2 b where b.m + 0 > a.n) d from data a where cast(a.n as integer) < 5
+test-sql-cache-warn-separate-scans: SQL_CACHE_REPORT=data2: file scans 10, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
 # sql built with ZSV_SQL_TEST_CSV_CACHE: --test-csv-cache <points> copies a csv table at its first lookup (e), fails
-# the copy (b), an index (i) or the read of the n-th lookup row (r<n>), and has a later statement use other columns (c)
+# the copy (b), an index (i) or the read of the n-th lookup row (r<n>), has a later statement use other columns (c),
+# and warns of a table read again and again without waiting for 1 GiB of it (w)
 SQL_CACHE_POINT_DIR=${TMP_DIR}/sql-cache-points/${BUILD_SUBDIR}/${CCBN}
 SQL_CACHE_POINT_EXE=${SQL_CACHE_POINT_DIR}/zsv_sql${EXE}
 ${SQL_CACHE_POINT_EXE}: ${BUILD_DIR}/bin/zsv_sql${EXE}
@@ -2304,12 +2356,14 @@ ${SQL_CACHE_POINT_EXE}: ${BUILD_DIR}/bin/zsv_sql${EXE}
 
 # Each test-sql-cache-* target runs one statement: stdout and the exit code are those of the sql command before it
 # had lookups (expected/$@.out), and the -v lines say how often each table's file was scanned, how many rows were
-# copied, and how many scans were lookups. The second run, under ${PREFIX}, is the leak check of LEAKS=1
+# copied, and how many scans were lookups, after the warning about a table read again and again, if there is
+# one. The second run, under ${PREFIX}, is the leak check of LEAKS=1
+SQL_CACHE_STDERR=-e ': file scans ' -e '^csv lookups ' -e '^Warning: table ' -e '^A join on column ' -e '^  lag(x) '
 define SQL_CACHE_TEST
 	@${TEST_INIT}
 	@${RC_PREFIX} $< -v ${SQL_CACHE_POINTS} ${SQL_CACHE_ARGS} "${SQL_CACHE_SQL}" > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
 	  rc=$$?; ${CMP} ${TMP_DIR}/$@.out expected/$@.out && [ "$$rc" = "${SQL_CACHE_RC}" ] \
-	  && [ "`${STRIP_CR} ${TMP_DIR}/$@.err | grep -e ': file scans ' -e '^csv lookups ' | tr '\n' ';'`" = "${SQL_CACHE_REPORT}" ] \
+	  && [ "`${STRIP_CR} ${TMP_DIR}/$@.err | grep ${SQL_CACHE_STDERR} | tr '\n' ';'`" = "${SQL_CACHE_REPORT}" ] \
 	  && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} $< ${SQL_CACHE_POINTS} ${SQL_CACHE_ARGS} "${SQL_CACHE_SQL}" 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 endef

@@ -49,4 +49,29 @@ int zsv_sqlite3_add_csv(struct zsv_sqlite3_db *zdb, const char *csv_filename, st
 int zsv_sqlite3_add_csv_no_dq(struct zsv_sqlite3_db *zdb, const char *csv_filename, struct zsv_opts *opts,
                               struct zsv_prop_handler *custom_prop_handler);
 
+/**
+ * A csv table that a struct zsv_sqlite3_dbopts with csv_cache set creates can answer a scan that a join or a
+ * correlated subquery repeats with `column = value` constraints from an indexed copy of its rows, instead of
+ * reading the file again. The functions below are defined in external/sqlite3/sqlite3_csv_vtab-zsv.c
+ */
+
+/**
+ * Allow or forbid such lookups in the statements prepared from now on, for every such table of `db`.
+ * They are forbidden until the first call that allows them. Without them a statement has the plan, and
+ * every scan reads the file, as with a table created without csv_cache
+ */
+void zsv_csv_cache_lookups(sqlite3 *db, int allow);
+
+/**
+ * Append to `out` the cursor number of each virtual table scan of `stmt`, in the order the
+ * statement's program starts them
+ */
+void zsv_csv_cache_scan_order(sqlite3_stmt *stmt, sqlite3_str *out);
+
+/**
+ * For test builds: take the test points that `points` names by letter (listed at the function's definition)
+ * in every csv table of the process. `points` must stay valid
+ */
+void zsv_csv_cache_test(const char *points);
+
 #endif

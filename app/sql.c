@@ -13,7 +13,6 @@
 // #include <sqlite3.h>
 #include "external/sqlite3/sqlite3.h"
 #include "external/sqlite3/sqlite3_csv_vtab-mem.h"
-#include "external/sqlite3/sqlite3_csv_vtab-cache.h"
 
 #define ZSV_COMMAND sql
 #include "zsv_command.h"
@@ -156,7 +155,7 @@ static char *zsv_sql_plan(sqlite3 *db, const char *eqp) {
 }
 
 /*
- * Allow index lookups on the csv tables (see sqlite3_csv_vtab-cache.h) if `sql` has the same plan with them
+ * Allow index lookups on the csv tables (see zsv_csv_cache_lookups()) if `sql` has the same plan with them
  * as without: the same loops, nested in the same order, so that it returns the same rows in the same order.
  * Otherwise, and when either plan cannot be read, the statement runs without lookups
  */
@@ -176,34 +175,6 @@ static void zsv_sql_allow_csv_lookups(sqlite3 *db, const char *sql, char verbose
   sqlite3_free(plan);
   sqlite3_free(eqp);
 }
-
-#ifdef ZSV_SQL_TEST_CSV_CACHE
-/*
- * Test builds, compiled with -DZSV_SQL_TEST_CSV_CACHE (app/test/Makefile's sql cache tests only), take
- * `--test-csv-cache <points>`, which names test points of the csv cache (sqlite3_csv_vtab-cache.h) by letter:
- * e (eager), b (build), i (index), c (columns), and r<n> for the read of the n-th row that lookups return
- */
-static const char *zsv_sql_test_csv_cache_points;
-
-static int zsv_sql_test_csv_cache(int point) {
-  static int reads;
-  const char *read = strchr(zsv_sql_test_csv_cache_points, 'r');
-  switch (point) {
-  case zsv_csv_cache_test_eager:
-    return strchr(zsv_sql_test_csv_cache_points, 'e') != NULL;
-  case zsv_csv_cache_test_build:
-    return strchr(zsv_sql_test_csv_cache_points, 'b') != NULL;
-  case zsv_csv_cache_test_index:
-    return strchr(zsv_sql_test_csv_cache_points, 'i') != NULL;
-  case zsv_csv_cache_test_columns:
-    return strchr(zsv_sql_test_csv_cache_points, 'c') != NULL;
-  case zsv_csv_cache_test_read:
-    return read && ++reads == atoi(read + 1);
-  default: // a test point of SQLite's own
-    return 0;
-  }
-}
-#endif
 
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *opts,
                                struct zsv_prop_handler *custom_prop_handler) {
@@ -286,11 +257,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         writer_opts.output_path = zsv_next_arg(++arg_i, argc, argv, &err);
       else if (!strcmp(arg, "--memory"))
         data.in_memory = 1;
-#ifdef ZSV_SQL_TEST_CSV_CACHE
-      else if (!strcmp(arg, "--test-csv-cache")) {
-        if ((zsv_sql_test_csv_cache_points = zsv_next_arg(++arg_i, argc, argv, &err)))
-          sqlite3_test_control(SQLITE_TESTCTRL_FAULT_INSTALL, zsv_sql_test_csv_cache);
-      }
+#ifdef ZSV_SQL_TEST_CSV_CACHE // test builds only (app/test/Makefile)
+      else if (!strcmp(arg, "--test-csv-cache"))
+        zsv_csv_cache_test(zsv_next_arg(++arg_i, argc, argv, &err));
 #endif
       else if (!strcmp(arg, "--rename-duplicate-columns"))
         data.rename_dup_cols = 1;
