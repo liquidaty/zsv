@@ -1962,7 +1962,8 @@ SQL_CACHE_FIXTURES=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP
   ${TMP_DIR}/sql-cache-eb.csv ${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv \
   ${TMP_DIR}/sql-cache-case.csv ${TMP_DIR}/sql-cache-case2.csv ${TMP_DIR}/sql-cache-wide.csv \
   ${TMP_DIR}/sql-cache-quarter.csv ${TMP_DIR}/sql-cache-longp.csv ${TMP_DIR}/sql-cache-like-long.sql \
-  ${TMP_DIR}/sql-cache-big.csv
+  ${TMP_DIR}/sql-cache-big.csv ${TMP_DIR}/sql-cache-limit.csv ${TMP_DIR}/sql-cache-pad190.csv \
+  ${TMP_DIR}/sql-cache-pad290.csv
 
 # k repeats 3 times in 30 rows; n is the row number
 ${TMP_DIR}/sql-cache-d1.csv:
@@ -2050,6 +2051,21 @@ ${TMP_DIR}/sql-cache-big.csv:
 	@mkdir -p ${TMP_DIR}
 	@awk 'BEGIN{print "id,m,pad"; for(i=0;i<40000;i++) printf "%d,%d,padding text %07d\n", i, i%5, i}' > $@
 
+# 100000 rows: a copy of them outgrows SQLite's page cache of 2000 KiB, and is written to a file while it is built
+${TMP_DIR}/sql-cache-limit.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "id,pad"; for(i=0;i<100000;i++) printf "%d,padding text %07d\n", i, i}' > $@
+
+# 1.2 MB each, in rows of under and over 256 bytes: a copy fits the page cache, and so does a copy with an index
+# of its key, but not a copy with an index of every column
+${TMP_DIR}/sql-cache-pad190.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "id,pad"; p = sprintf("%190s", ""); gsub(/ /, "x", p); for(i=0;i<6000;i++) printf "%d,%s%05d\n", i, p, i}' > $@
+
+${TMP_DIR}/sql-cache-pad290.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "id,pad"; p = sprintf("%290s", ""); gsub(/ /, "x", p); for(i=0;i<4000;i++) printf "%d,%s%05d\n", i, p, i}' > $@
+
 SQL_CACHE_TESTS=test-sql-cache-join test-sql-cache-schema-name test-sql-cache-self-limit \
   test-sql-cache-chain-limit test-sql-cache-chain-order test-sql-cache-left-join \
   test-sql-cache-third-table-inner test-sql-cache-third-table-middle test-sql-cache-same-alias \
@@ -2067,6 +2083,8 @@ SQL_CACHE_POINT_TESTS=test-sql-cache-numeric-subquery test-sql-cache-blob-value 
   test-sql-cache-read-fails-mid-scan test-sql-cache-read-fails-later test-sql-cache-stale-columns \
   test-sql-cache-warn test-sql-cache-warn-join test-sql-cache-warn-short-loop test-sql-cache-warn-once \
   test-sql-cache-warn-not-constrained test-sql-cache-warn-separate-scans
+SQL_CACHE_LIMIT_TESTS=test-sql-cache-file-size-limit test-sql-cache-file-size-limit-index \
+  test-sql-cache-file-size-limit-long-rows test-sql-cache-file-size-limit-output
 
 # the inner table of a join is copied after 8 scans of its file, and the rest are lookups
 test-sql-cache-join: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
@@ -2251,14 +2269,14 @@ test-sql-cache-recursive: SQL_CACHE_SQL=select * from (with recursive r(i, w) as
 test-sql-cache-recursive: SQL_CACHE_REPORT=data2: file scans 21, rows cached 0, lookups 0;data: file scans 0, rows cached 0, lookups 0;
 
 # with lookups the planner would run this join in another order, so it runs without them. In the second
-# statement the two orders have the same EXPLAIN QUERY PLAN rows
+# statement the two orders have the same EXPLAIN QUERY PLAN rows, and differ in which data2 scan is innermost
 test-sql-cache-plan-guard: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-plan-guard: SQL_CACHE_SQL=select a.k, a.cnt, b.n, c.w from (select k, count(*) cnt from data group by k) a cross join data b, data2 c where a.cnt = c.m limit 30
 test-sql-cache-plan-guard: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 1, rows cached 0, lookups 0;data: file scans 5, rows cached 0, lookups 0;
 
 test-sql-cache-plan-guard-same-alias: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
-test-sql-cache-plan-guard-same-alias: SQL_CACHE_SQL=select a.k, a.cnt, b.w, c.w from (select k, count(*) cnt from data group by k) a cross join (select * from data2 x) b, (select * from data2 x) c where a.cnt = c.m limit 30
-test-sql-cache-plan-guard-same-alias: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 2, rows cached 0, lookups 0;data: file scans 4, rows cached 0, lookups 0;
+test-sql-cache-plan-guard-same-alias: SQL_CACHE_SQL=select a.cnt, b.w, c.w, d.w, e.w, f.w from (select k, count(*) cnt from data group by k) a, (select * from data2 x) b, (select * from data2 x) c, (select * from data2 x) d, (select * from data2 x) e, (select * from data2 x) f where c.k = b.k limit 30
+test-sql-cache-plan-guard-same-alias: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 5, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
 
 test-sql-cache-memory: SQL_CACHE_ARGS=--memory ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-memory: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
@@ -2344,10 +2362,37 @@ test-sql-cache-warn-separate-scans: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv $
 test-sql-cache-warn-separate-scans: SQL_CACHE_SQL=select a.n, (select count(*) from data2 b where b.m + 0 < a.n) c, (select count(*) from data2 b where b.m + 0 > a.n) d from data a where cast(a.n as integer) < 5
 test-sql-cache-warn-separate-scans: SQL_CACHE_REPORT=data2: file scans 10, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
 
+# under a file size limit (ulimit -f, in blocks of 512 or 1024 bytes) a write of the copy past the limit fails, and
+# the scans read the file
+test-sql-cache-file-size-limit: SQL_CACHE_ULIMIT=ulimit -f 512 &&
+test-sql-cache-file-size-limit: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-limit.csv
+test-sql-cache-file-size-limit: SQL_CACHE_SQL=select count(*), max(b.pad) from data a join data2 b on b.id = a.n
+test-sql-cache-file-size-limit: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+# the index of rows under 256 bytes holds every column: the copy outgrows the page cache when the index is built
+test-sql-cache-file-size-limit-index: SQL_CACHE_ULIMIT=ulimit -f 512 &&
+test-sql-cache-file-size-limit-index: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-pad190.csv
+test-sql-cache-file-size-limit-index: SQL_CACHE_SQL=select count(*), sum(length(b.pad)) from data a join data2 b on b.id = a.n
+test-sql-cache-file-size-limit-index: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0;
+
+# the index of longer rows holds their key: nothing is written to a file
+test-sql-cache-file-size-limit-long-rows: SQL_CACHE_ULIMIT=ulimit -f 512 &&
+test-sql-cache-file-size-limit-long-rows: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-pad290.csv
+test-sql-cache-file-size-limit-long-rows: SQL_CACHE_SQL=select count(*), sum(length(b.pad)) from data a join data2 b on b.id = a.n
+test-sql-cache-file-size-limit-long-rows: SQL_CACHE_REPORT=data2: file scans 9, rows cached 4000, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+
+# the copy is built within the limit, and then the -o file passes it: SIGXFSZ ends the command (exit status 153),
+# as it ends the sql command without lookups
+test-sql-cache-file-size-limit-output: SQL_CACHE_ULIMIT=ulimit -f 128 &&
+test-sql-cache-file-size-limit-output: SQL_CACHE_ARGS=-o ${TMP_DIR}/$@.o ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-file-size-limit-output: SQL_CACHE_SQL=select a.*, b.*, c.* from data a join data2 b on a.k = b.k, data2 c
+test-sql-cache-file-size-limit-output: SQL_CACHE_RC=153
+test-sql-cache-file-size-limit-output: SQL_CACHE_REPORT=data2: file scans 102, rows cached 40, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+
 # sql built with ZSV_SQL_TEST_CSV_CACHE: --test-csv-cache <points> copies a csv table at its first lookup (e), fails
 # the copy (b), an index (i) or the read of the n-th lookup row (r<n>), has a later statement use other columns (c),
 # and warns of a table read again and again without waiting for 1 GiB of it (w)
-SQL_CACHE_POINT_DIR=${TMP_DIR}/sql-cache-points/${BUILD_SUBDIR}/${CCBN}
+SQL_CACHE_POINT_DIR=$(abspath ${TMP_DIR})/sql-cache-points/${BUILD_SUBDIR}/${CCBN}
 SQL_CACHE_POINT_EXE=${SQL_CACHE_POINT_DIR}/zsv_sql${EXE}
 ${SQL_CACHE_POINT_EXE}: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	${PARENT_MAKE_ECHO}${MAKE} $(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. $@ CONFIGFILE=${CONFIGFILEPATH} \
@@ -2357,20 +2402,30 @@ ${SQL_CACHE_POINT_EXE}: ${BUILD_DIR}/bin/zsv_sql${EXE}
 # Each test-sql-cache-* target runs one statement: stdout and the exit code are those of the sql command before it
 # had lookups (expected/$@.out), and the -v lines say how often each table's file was scanned, how many rows were
 # copied, and how many scans were lookups, after the warning about a table read again and again, if there is
-# one. The second run, under ${PREFIX}, is the leak check of LEAKS=1
+# one. A target that sets SQL_CACHE_ULIMIT runs the statement under that file size limit. The second run, under
+# ${PREFIX}, is the leak check of LEAKS=1
 SQL_CACHE_STDERR=-e ': file scans ' -e '^csv lookups ' -e '^Warning: table ' -e '^A join on column ' -e '^  lag(x) '
 define SQL_CACHE_TEST
 	@${TEST_INIT}
-	@${RC_PREFIX} $< -v ${SQL_CACHE_POINTS} ${SQL_CACHE_ARGS} "${SQL_CACHE_SQL}" > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; \
+	@(${SQL_CACHE_ULIMIT} ${RC_PREFIX} $< -v ${SQL_CACHE_POINTS} ${SQL_CACHE_ARGS} "${SQL_CACHE_SQL}" \
+	  > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err) 2>/dev/null; \
 	  rc=$$?; ${CMP} ${TMP_DIR}/$@.out expected/$@.out && [ "$$rc" = "${SQL_CACHE_RC}" ] \
 	  && [ "`${STRIP_CR} ${TMP_DIR}/$@.err | grep ${SQL_CACHE_STDERR} | tr '\n' ';'`" = "${SQL_CACHE_REPORT}" ] \
 	  && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} $< ${SQL_CACHE_POINTS} ${SQL_CACHE_ARGS} "${SQL_CACHE_SQL}" 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 endef
 
+# a file size limit takes effect in a native POSIX build only
+ifeq ($(WIN),0)
+  ifneq ($(CCBN),emcc)
+    SQL_CACHE_TESTS+=${SQL_CACHE_LIMIT_TESTS}
+  endif
+endif
+
 test-sql-cache: ${SQL_CACHE_TESTS} ${SQL_CACHE_POINT_TESTS}
 
 SQL_CACHE_POINTS=
+SQL_CACHE_ULIMIT=
 SQL_CACHE_RC=0
 ${SQL_CACHE_TESTS}: ${BUILD_DIR}/bin/zsv_sql${EXE} ${SQL_CACHE_FIXTURES}
 	${SQL_CACHE_TEST}

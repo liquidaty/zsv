@@ -54,6 +54,7 @@ SQLITE_EXTENSION_INIT1
 #include <zsv/utils/string.h>
 #include <zsv/utils/arg.h>
 #include <zsv/utils/prop.h>
+#include <zsv/utils/signal.h>
 #include "sqlite3_csv_vtab-mem.c"
 
 #ifndef SQLITE_OMIT_VIRTUALTABLE
@@ -147,8 +148,8 @@ static void zsvCursor_free(struct zsvCursor *cur);
  * database, indexes the constrained columns, and answers each later scan with the rows
  * that have those values.
  *
- * The statement returns the same rows, in the same order, with the same errors, as it does
- * when every scan reads the file:
+ * The statement returns the same rows, in the same order, and raises the same errors in
+ * its expressions, as it does when every scan reads the file:
  * - a lookup returns rows in file order, and SQLite checks each one against the constraint
  *   again (omit is 0), so a lookup only has to return every row that can match
  * - zsv_csv_cache_best_index() uses a constraint only where a match implies equal text, and
@@ -158,6 +159,10 @@ static void zsvCursor_free(struct zsvCursor *cur);
  * - the caller compares the statement's plan with and without lookups and allows them only
  *   if it is the same (see zsv_csv_cache_lookups())
  * - after any failure of the copy, the scan and every later one read the file
+ *
+ * The copy keeps its temporary disk space until the table is disconnected. A statement
+ * whose own sort needs that space as well can fail with "database or disk is full" where
+ * it succeeds when every scan reads the file.
  *
  * A scan that no constraint can serve keeps reading the file. zsv_csv_cache_warn() tells
  * the user once such scans have cost about a second.
@@ -178,6 +183,14 @@ static void zsvCursor_free(struct zsvCursor *cur);
 ** lookup of that size. The average is taken once ZSV_CSV_CACHE_PROBE_LOOKUPS have run */
 #define ZSV_CSV_CACHE_PROBE_LOOKUPS 4
 #define ZSV_CSV_CACHE_PROBE_ROW_SHARE 4
+
+/* An index holds the columns that are not its keys as well, so that a lookup reads its rows
+** from the index alone, only where a row of the copy averages fewer bytes than this. The
+** extra columns cost a second sort and write of every row, in proportion to its bytes, and
+** save a seek into the table for each row that a lookup returns: with rows of this size
+** they pay once lookups have returned about 3 times the rows of the copy. An index entry
+** of 1000 bytes no longer fits its page, and then saves no seek */
+#define ZSV_CSV_CACHE_COVER_ROW_BYTES 256
 
 /* A scan that uses a constraint is estimated one LogEst step below a full scan (cost 1000000,
 ** 25 rows), in cost and in rows alike. SQLite keeps a constrained plan only if it is cheaper,
@@ -215,6 +228,7 @@ struct zsv_csv_cache {
   int rcFail;                       /* why the copy was given up; it is not built again */
   sqlite3_uint64 colCached;         /* colUsed when the copy was built */
   sqlite3_int64 nRow;               /* rows in the copy */
+  sqlite3_int64 nByte;              /* bytes in the cells of the copy */
   sqlite3_int64 nScan;              /* scans of the file */
   int nCol;
   int aPos[]; /* per table column: its result column in a lookup and its parameter in the build; 0 if not cached */
@@ -464,10 +478,12 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   sqlite3_stmt *insert = NULL;
   sqlite3_str *cols = sqlite3_str_new(NULL), *params = sqlite3_str_new(NULL);
   char *zCols, *zParams, *zCreate, *zInsert;
-  sqlite3_int64 nRow = 0;
+  sqlite3_int64 nRow = 0, nByte = 0;
+  zsv_sigxfsz_disposition sigxfsz;
   int n = 0;
   int rc;
 
+  ZSV_SIGXFSZ_IGNORE(sigxfsz); /* a write past the file size limit fails, as any other write error does */
   memset(&cur, 0, sizeof(cur));
   cur.base.pVtab = &pTab->base;
   for (int i = 0; i < c->nCol; i++) {
@@ -504,6 +520,7 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
         /* the cell stays in the parser's buffer until the next row is read */
         struct zsv_cell cell = zsv_get_cell(cur.parser, (size_t)i);
         rc = sqlite3_bind_text64(insert, c->aPos[i], (const char *)cell.str, cell.len, SQLITE_STATIC, SQLITE_UTF8);
+        nByte += (sqlite3_int64)cell.len;
       }
     if (rc == SQLITE_OK) {
       sqlite3_step(insert);
@@ -519,6 +536,7 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   if (rc == SQLITE_OK) {
     c->db = db;
     c->nRow = nRow;
+    c->nByte = nByte;
     c->colCached = c->colUsed;
     if (zsv_csv_cache_test_point('c'))
       c->colUsed = ~c->colCached;
@@ -530,6 +548,7 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   sqlite3_free(zParams);
   sqlite3_free(zCreate);
   sqlite3_free(zInsert);
+  ZSV_SIGXFSZ_RESTORE(sigxfsz);
   return rc;
 }
 
@@ -544,28 +563,36 @@ static int zsv_csv_cache_is_key(const char *zCols, int iCol) {
 /*
  * Index the copy on zCols (a slot's idxStr) unless it already is, and prepare the lookup of
  * the rows that have the nKey bound values in those columns, in file order. The index holds
- * the row number after zCols, then every other column of the copy: its entries for one key
- * are in file order, and a lookup reads them without a seek into the table for each row.
+ * the row number after zCols, so that its entries for one key are in file order. Where rows
+ * are short (see ZSV_CSV_CACHE_COVER_ROW_BYTES) it holds every other column of the copy
+ * after that, and a lookup reads them without a seek into the table for each row. The
+ * lookup names the index, so that it cannot be prepared without one.
  */
 static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const char *zCols, int nKey, sqlite3_stmt **ppStmt) {
   sqlite3_str *index = sqlite3_str_new(NULL), *params = sqlite3_str_new(NULL);
   char *zParams, *zIndex, *zSelect;
+  zsv_sigxfsz_disposition sigxfsz;
   int rc;
   sqlite3_str_appendf(index, "CREATE INDEX IF NOT EXISTS \"%s\" ON t(%s,n", zCols, zCols);
-  for (int i = 0; i < c->nCol; i++)
-    if (c->aPos[i] && !zsv_csv_cache_is_key(zCols, i))
-      sqlite3_str_appendf(index, ",c%d", i);
+  if (c->nByte / ZSV_CSV_CACHE_COVER_ROW_BYTES < c->nRow)
+    for (int i = 0; i < c->nCol; i++)
+      if (c->aPos[i] && !zsv_csv_cache_is_key(zCols, i))
+        sqlite3_str_appendf(index, ",c%d", i);
   sqlite3_str_appendall(index, ")");
   for (int i = 0; i < nKey; i++)
     sqlite3_str_appendall(params, i ? ",?" : "?");
   zParams = sqlite3_str_finish(params);
   zIndex = sqlite3_str_finish(index);
-  zSelect = sqlite3_mprintf("SELECT * FROM t WHERE (%s)=(%s) ORDER BY n", zCols, zParams);
+  zSelect =
+    sqlite3_mprintf("SELECT * FROM t INDEXED BY \"%s\" WHERE (%s)=(%s) ORDER BY n", zCols, zCols, zParams);
   rc = zParams && zIndex && zSelect ? SQLITE_OK : SQLITE_NOMEM;
   if (rc == SQLITE_OK && zsv_csv_cache_test_point('i'))
     rc = SQLITE_IOERR;
-  if (rc == SQLITE_OK)
+  if (rc == SQLITE_OK) {
+    ZSV_SIGXFSZ_IGNORE(sigxfsz); /* as in zsv_csv_cache_build() */
     rc = sqlite3_exec(c->db, zIndex, NULL, NULL, NULL);
+    ZSV_SIGXFSZ_RESTORE(sigxfsz);
+  }
   if (rc == SQLITE_OK)
     rc = sqlite3_prepare_v2(c->db, zSelect, -1, ppStmt, NULL);
   sqlite3_free(zParams);
