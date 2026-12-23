@@ -26,6 +26,7 @@ struct zsv_sqlite3_db {
   unsigned char dedupe_cols : 1;      // auto-rename duplicate input column names (a, a_2, ...)
   unsigned char warn_dupe_rename : 1; // note each such rename on stderr (off for curses UIs)
   unsigned char csv_cache : 1;        // see struct zsv_sqlite3_dbopts
+  unsigned char in_memory : 1;        // see struct zsv_sqlite3_dbopts
 };
 
 #include "../include/zsv/utils/sql.h"

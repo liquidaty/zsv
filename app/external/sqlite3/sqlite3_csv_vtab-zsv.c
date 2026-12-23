@@ -157,7 +157,11 @@ typedef struct zsvCursor {
   enum zsv_status parser_status;  /* zsv_status_row while the scan is on a row */
   sqlite_int64 rowCount;
   struct zsv_csv_cache_slot *slot; /* which scan of the plan this is, in a table with a cache */
+  sqlite3_value *aKey;            /* the slot's nKey constraint values; NULL: the scan has none */
   sqlite3_stmt *lookup;           /* the scan reads this instead of the file */
+  unsigned int memoRow;           /* the scan reads this row of the slot's memo instead of either; 0: no row */
+  unsigned int memoLeft;          /* rows of the memo after memoRow */
+  unsigned int memoFill;          /* the memo entry that takes the rows of lookup; 0: none */
 } zsvCursor;
 
 static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab);
@@ -169,12 +173,14 @@ static void zsvCursor_free(struct zsvCursor *cur);
  * scan parses the whole file. Where such a scan is constrained by `column = value`, this
  * code copies the columns the statement uses into a table of a private, temporary SQLite
  * database, indexes the constrained columns, and answers each later scan with the rows
- * that have those values.
+ * that have those values. The database is in a temporary file, or in memory for a table
+ * created with cache=memory. A slot keeps the rows of its lookups in a memo of bounded
+ * size, for later scans with the same values.
  *
  * The statement returns the same rows, in the same order, and raises the same errors in
  * its expressions, as it does when every scan reads the file:
- * - a lookup returns rows in file order, and SQLite checks each one against the constraint
- *   again (omit is 0), so a lookup only has to return every row that can match
+ * - a scan with constraints returns exactly the rows that satisfy them, in file order,
+ *   whether it reads a lookup or the file, so SQLite does not check them again (omit is 1)
  * - zsv_csv_cache_best_index() uses a constraint only where a match implies equal text, and
  *   only on a table whose WHERE terms can neither raise an error nor vary between
  *   evaluations: a lookup evaluates the constraint's right-hand side once per scan, and
@@ -185,7 +191,8 @@ static void zsvCursor_free(struct zsvCursor *cur);
  *
  * The copy keeps its temporary disk space until the table is disconnected. A statement
  * whose own sort needs that space as well can fail with "database or disk is full" where
- * it succeeds when every scan reads the file.
+ * it succeeds when every scan reads the file. A copy in memory is limited to
+ * ZSV_CSV_CACHE_MEMORY_BYTES; one that needs more fails as a copy on a full disk does.
  *
  * A scan that no constraint can serve keeps reading the file. zsv_csv_cache_warn() tells
  * the user once such scans have cost about a second.
@@ -215,6 +222,21 @@ static void zsvCursor_free(struct zsvCursor *cur);
 ** of 1000 bytes no longer fits its page, and then saves no seek */
 #define ZSV_CSV_CACHE_COVER_ROW_BYTES 256
 
+/* Memory that a copy made with cache=memory may use, its indexes and their sorts included. The
+** table may take a third: an index that holds every column, and the sort that builds it, are
+** each about as large */
+#define ZSV_CSV_CACHE_MEMORY_BYTES ((sqlite3_int64)1 << 30)
+
+/* Size limit of a slot's memo. When it is full, it starts again if it has answered at least as
+** many lookups as it has missed, and is given up otherwise */
+#define ZSV_CSV_CACHE_MEMO_BYTES (8u << 20)
+/* The limit while no lookup has repeated, where lookups return fewer rows than
+** ZSV_CSV_CACHE_MEMO_ROWS on average: a join on a unique key repeats none, and a repeated
+** lookup of one row saves little */
+#define ZSV_CSV_CACHE_MEMO_TRIAL_BYTES (1u << 20)
+#define ZSV_CSV_CACHE_MEMO_ROWS 4
+#define ZSV_CSV_CACHE_MEMO_BUCKETS 4096 /* a power of 2 */
+
 /* A scan that uses a constraint is estimated one LogEst step below a full scan (cost 1000000,
 ** 25 rows), in cost and in rows alike. SQLite keeps a constrained plan only if it is cheaper,
 ** and with equal steps a join costs the same whichever of its loops is the lookup, so the
@@ -229,21 +251,61 @@ static void zsvCursor_free(struct zsvCursor *cur);
 
 extern sqlite3_module CsvModule;
 
+/*
+ * The rows that a slot's lookups returned, by constraint values. `a` holds entries, at offsets
+ * that are multiples of 8, and 0 is no entry. An entry is a struct zsv_csv_memo_entry, its key
+ * (the length and the bytes of each value) and its rows, each a struct zsv_csv_memo_row and
+ * the bytes of its cells
+ */
+struct zsv_csv_memo {
+  unsigned char *a;
+  unsigned int nUsed;
+  unsigned int nAlloc;
+  unsigned int nReader; /* cursors that read or fill an entry */
+  sqlite3_int64 nHit;
+  sqlite3_int64 nMiss;
+  unsigned int aBucket[ZSV_CSV_CACHE_MEMO_BUCKETS]; /* the first entry of each chain */
+};
+
+struct zsv_csv_memo_entry {
+  unsigned int next;
+  unsigned int hash;
+  unsigned int nKeyByte;
+  unsigned int nRow;
+};
+
+#define ZSV_CSV_MEMO_START 8          /* offset of the first entry */
+#define ZSV_CSV_MEMO_NULL 0x80000000u /* the cell is NULL; not a bit of any offset */
+
+struct zsv_csv_memo_row {
+  sqlite3_int64 n;     /* rowid in the csv table */
+  unsigned int aEnd[]; /* per column of the copy: where its bytes end, after those of the columns before it */
+};
+
 /* A scan in the plan of a statement: one xBestIndex result that reached xFilter */
 struct zsv_csv_cache_slot {
   struct zsv_csv_cache_slot *next;
   int idxNum;
+  struct zsv_csv_memo *memo; /* NULL before the first lookup, and once given up */
+  unsigned char memoOff;     /* the memo was given up */
   sqlite3_int64 nScan;     /* its scans of the file */
   sqlite3_int64 nStreamed; /* bytes that those scans parsed */
   sqlite3_int64 nLookup;
+  sqlite3_int64 nRepeat;    /* its lookups that the memo answered */
   sqlite3_int64 nLookupRow; /* rows that its lookups returned */
   sqlite3_stmt *pStmt;      /* its prepared lookup, while no cursor runs it */
+  int nKey;                 /* its constraints */
+  struct zsv_csv_cache_key {
+    int iCol;           /* table column */
+    unsigned char text; /* the comparison has TEXT affinity: a number equals a cell that has its text */
+  } aKey[];
 };
 
 struct zsv_csv_cache {
   char *zName;                      /* table name */
   sqlite3_int64 nFileBytes;         /* size of the file when the table was connected */
   unsigned char lookups;            /* xBestIndex may use constraints */
+  unsigned char memory;             /* the copy is made in memory */
   int nPlan;                        /* the last idxNum given out */
   sqlite3_uint64 colUsed;           /* columns that statements use: sqlite3_index_info.colUsed of every plan */
   struct zsv_csv_cache_slot *pSlot; /* most recent first */
@@ -253,6 +315,7 @@ struct zsv_csv_cache {
   sqlite3_int64 nRow;               /* rows in the copy */
   sqlite3_int64 nByte;              /* bytes in the cells of the copy */
   sqlite3_int64 nScan;              /* scans of the file */
+  int nCached;                      /* columns in the copy */
   int nCol;
   int aPos[]; /* per table column: its result column in a lookup and its parameter in the build; 0 if not cached */
 };
@@ -265,6 +328,8 @@ struct zsv_csv_cache {
  *   i     the build of an index fails
  *   r<n>  the read of the n-th row that lookups return fails
  *   c     a statement prepared after the build uses other columns
+ *   m     a copy in memory may use 64 KiB
+ *   o     a memo holds at most 1000 bytes
  *   w     zsv_csv_cache_warn() does not wait for ZSV_CSV_CACHE_WARN_REREAD_BYTES
  */
 static const char *zsv_csv_cache_test_points;
@@ -280,7 +345,7 @@ static int zsv_csv_cache_test_point(char point) {
 }
 
 /* Give pTab a cache, unless the size of its file is unknown */
-static int zsv_csv_cache_new(struct zsvTable *pTab, const char *zName, size_t nCol) {
+static int zsv_csv_cache_new(struct zsvTable *pTab, const char *zName, size_t nCol, int memory) {
   struct zsv_csv_cache *c;
   struct stat st;
   if (stat(pTab->zFilename, &st))
@@ -289,6 +354,7 @@ static int zsv_csv_cache_new(struct zsvTable *pTab, const char *zName, size_t nC
     return SQLITE_NOMEM;
   memset(c, 0, sizeof(*c) + nCol * sizeof(c->aPos[0]));
   c->nFileBytes = (sqlite3_int64)st.st_size;
+  c->memory = memory != 0;
   c->nCol = (int)nCol; /* a declared table has at most SQLITE_MAX_COLUMN columns */
   if (!(c->zName = sqlite3_mprintf("%s", zName))) {
     sqlite3_free(c);
@@ -310,15 +376,24 @@ static void zsv_csv_cache_drop(struct zsv_csv_cache *c, int rc) {
   c->rcFail = rc;
 }
 
+static void zsv_csv_memo_delete(struct zsv_csv_cache_slot *slot) {
+  if (slot->memo)
+    sqlite3_free(slot->memo->a);
+  sqlite3_free(slot->memo);
+  slot->memo = NULL;
+}
+
 /* Free the cache. If verbose, report to stderr what it did */
 static void zsv_csv_cache_delete(struct zsv_csv_cache *c, int verbose) {
-  sqlite3_int64 nLookup = 0;
+  sqlite3_int64 nLookup = 0, nRepeat = 0;
   char *report;
   int rcFail = c->rcFail;
   zsv_csv_cache_drop(c, rcFail);
   for (struct zsv_csv_cache_slot *next, *slot = c->pSlot; slot; slot = next) {
     next = slot->next;
     nLookup += slot->nLookup;
+    nRepeat += slot->nRepeat;
+    zsv_csv_memo_delete(slot);
     sqlite3_free(slot);
   }
   if (verbose) {
@@ -327,7 +402,8 @@ static void zsv_csv_cache_delete(struct zsv_csv_cache *c, int verbose) {
                                sqlite3_errstr(rcFail), nLookup);
     else
       report =
-        sqlite3_mprintf("%s: file scans %lld, rows cached %lld, lookups %lld\n", c->zName, c->nScan, c->nRow, nLookup);
+        sqlite3_mprintf("%s: file scans %lld, rows cached %lld, lookups %lld, repeated %lld\n", c->zName, c->nScan,
+                        c->nRow, nLookup, nRepeat);
     if (report)
       fputs(report, stderr);
     sqlite3_free(report);
@@ -384,7 +460,8 @@ static int zsv_csv_cache_expr_check(Walker *pWalker, Expr *pExpr) {
 /*
  * xBestIndex for a table with a cache. Every plan gets its own idxNum, which names its slot.
  * Each constraint used takes one argument of xFilter, and idxStr lists their columns in that
- * order, as the copy names them: "c2,c5".
+ * order, as the copy names them: "c2,C5". A capital C marks a comparison that has TEXT
+ * affinity; SQLite ignores the case of a name.
  */
 static void zsv_csv_cache_best_index(struct zsv_csv_cache *c, sqlite3_index_info *p) {
   const WhereClause *pWC = ((HiddenIndexInfo *)&p[1])->pWC;
@@ -432,11 +509,13 @@ static void zsv_csv_cache_best_index(struct zsv_csv_cache *c, sqlite3_index_info
         comparisonAffinity(pTerm->pExpr) >= SQLITE_AFF_NUMERIC)
       continue;
     p->aConstraintUsage[i].argvIndex = ++nKey;
-    sqlite3_str_appendf(idxStr, "%sc%d", nKey > 1 ? "," : "", pConstraint->iColumn);
+    p->aConstraintUsage[i].omit = 1;
+    sqlite3_str_appendf(idxStr, "%s%c%d", nKey > 1 ? "," : "",
+                        comparisonAffinity(pTerm->pExpr) == SQLITE_AFF_TEXT ? 'C' : 'c', pConstraint->iColumn);
   }
   if (!(p->idxStr = sqlite3_str_finish(idxStr))) { /* no constraint to use, or out of memory */
     for (int i = 0; i < p->nConstraint; i++)
-      p->aConstraintUsage[i].argvIndex = 0;
+      p->aConstraintUsage[i].argvIndex = p->aConstraintUsage[i].omit = 0;
     return;
   }
   p->needToFreeIdxStr = 1;
@@ -444,18 +523,51 @@ static void zsv_csv_cache_best_index(struct zsv_csv_cache *c, sqlite3_index_info
   p->estimatedRows = ZSV_CSV_CACHE_LOOKUP_ROWS;
 }
 
-/* The slot of idxNum, made at its first xFilter. NULL: out of memory */
-static struct zsv_csv_cache_slot *zsv_csv_cache_slot(struct zsv_csv_cache *c, int idxNum) {
+/* The slot of idxNum, made at its first xFilter, whose idxStr lists nKey columns. NULL: out of memory */
+static struct zsv_csv_cache_slot *zsv_csv_cache_slot(struct zsv_csv_cache *c, int idxNum, const char *idxStr,
+                                                     int nKey) {
   struct zsv_csv_cache_slot *slot = c->pSlot;
   while (slot && slot->idxNum != idxNum)
     slot = slot->next;
-  if (!slot && (slot = sqlite3_malloc64(sizeof(*slot)))) {
+  if (!slot && (slot = sqlite3_malloc64(sizeof(*slot) + (size_t)nKey * sizeof(slot->aKey[0])))) {
     memset(slot, 0, sizeof(*slot));
     slot->idxNum = idxNum;
+    slot->nKey = nKey;
+    for (int i = 0; i < nKey; i++) {
+      slot->aKey[i].text = *idxStr == 'C';
+      slot->aKey[i].iCol = atoi(++idxStr);
+      idxStr += strcspn(idxStr, ",");
+      idxStr += *idxStr == ',';
+    }
     slot->next = c->pSlot;
     c->pSlot = slot;
   }
   return slot;
+}
+
+/* The text that a cell must have to equal cur's i-th constraint value, or NULL if none can: a
+** value that is NULL or a blob equals no text, nor does a number unless the comparison
+** converts it to text. *pn is set to the length */
+static const char *zsv_csv_cache_key_text(const struct zsvCursor *cur, int i, int *pn) {
+  sqlite3_value *v = &cur->aKey[i];
+  int type = sqlite3_value_type(v);
+  const char *z = NULL;
+  if (type == SQLITE_TEXT || (type != SQLITE_NULL && type != SQLITE_BLOB && cur->slot->aKey[i].text))
+    z = (const char *)sqlite3_value_text(v);
+  *pn = z ? sqlite3_value_bytes(v) : 0;
+  return z;
+}
+
+/* 1 if the row that cur's parser is on satisfies the constraints of the scan */
+static int zsv_csv_cache_row_matches(const struct zsvCursor *cur) {
+  for (int i = 0; i < cur->slot->nKey; i++) {
+    int n;
+    const char *z = zsv_csv_cache_key_text(cur, i, &n);
+    struct zsv_cell cell = zsv_get_cell(cur->parser, (size_t)cur->slot->aKey[i].iCol);
+    if (!z || !cell.str || cell.len != (size_t)n || memcmp(cell.str, z, cell.len))
+      return 0;
+  }
+  return 1;
 }
 
 /* 1 once the scans of slot have parsed ZSV_CSV_CACHE_RESCAN_FILES times the file: from then
@@ -486,6 +598,15 @@ static void zsv_csv_cache_warn(const struct zsv_csv_cache *c, const struct zsv_c
   sqlite3_free(warning);
 }
 
+/* Keep db and its sorts in memory, and let its tables and indexes take nByte. A sort is never larger
+** than the table that it reads */
+static int zsv_csv_cache_memory_limit(sqlite3 *db, sqlite3_int64 nByte) {
+  char *z = sqlite3_mprintf("PRAGMA temp_store=MEMORY; PRAGMA page_size=4096; PRAGMA max_page_count=%lld", nByte / 4096);
+  int rc = z ? sqlite3_exec(db, z, NULL, NULL, NULL) : SQLITE_NOMEM;
+  sqlite3_free(z);
+  return rc;
+}
+
 /*
  * Copy the columns in colUsed, whose last bit stands for column 63 and every later one,
  * into table t of a new private database. Its file is temporary: SQLite creates it once the
@@ -501,6 +622,7 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   sqlite3_stmt *insert = NULL;
   sqlite3_str *cols = sqlite3_str_new(NULL), *params = sqlite3_str_new(NULL);
   char *zCols, *zParams, *zCreate, *zInsert;
+  sqlite3_int64 nMaxByte = zsv_csv_cache_test_point('m') ? 64 << 10 : ZSV_CSV_CACHE_MEMORY_BYTES;
   sqlite3_int64 nRow = 0, nByte = 0;
   zsv_sigxfsz_disposition sigxfsz;
   int n = 0;
@@ -526,7 +648,10 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   /* the connection needs no mutex: only the methods of pTab use it, and the connection of
   ** pTab runs one of those at a time */
   if (rc == SQLITE_OK)
-    rc = sqlite3_open_v2("", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
+    rc = sqlite3_open_v2(c->memory ? ":memory:" : "", &db,
+                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
+  if (rc == SQLITE_OK && c->memory)
+    rc = zsv_csv_cache_memory_limit(db, nMaxByte / 3);
   if (rc == SQLITE_OK) {
     /* an index build then reads its sort file instead of mapping it, which keeps it out of
     ** the resident set */
@@ -554,10 +679,13 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   }
   if (rc == SQLITE_OK)
     rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+  if (rc == SQLITE_OK && c->memory)
+    rc = zsv_csv_cache_memory_limit(db, nMaxByte / 3 * 2);
   sqlite3_finalize(insert);
   zsvCursor_free(&cur);
   if (rc == SQLITE_OK) {
     c->db = db;
+    c->nCached = n;
     c->nRow = nRow;
     c->nByte = nByte;
     c->colCached = c->colUsed;
@@ -575,23 +703,24 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   return rc;
 }
 
-/* 1 if zCols, a slot's idxStr, names column iCol */
-static int zsv_csv_cache_is_key(const char *zCols, int iCol) {
-  while (zCols && atoi(zCols + 1) != iCol)
-    if ((zCols = strchr(zCols, ',')))
-      zCols++;
-  return zCols != NULL;
+/* 1 if a constraint of slot is on table column iCol */
+static int zsv_csv_cache_is_key(const struct zsv_csv_cache_slot *slot, int iCol) {
+  int i = 0;
+  while (i < slot->nKey && slot->aKey[i].iCol != iCol)
+    i++;
+  return i < slot->nKey;
 }
 
 /*
  * Index the copy on zCols (a slot's idxStr) unless it already is, and prepare the lookup of
- * the rows that have the nKey bound values in those columns, in file order. The index holds
+ * the rows that have the slot's bound values in those columns, in file order. The index holds
  * the row number after zCols, so that its entries for one key are in file order. Where rows
  * are short (see ZSV_CSV_CACHE_COVER_ROW_BYTES) it holds every other column of the copy
  * after that, and a lookup reads them without a seek into the table for each row. The
  * lookup names the index, so that it cannot be prepared without one.
  */
-static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const char *zCols, int nKey, sqlite3_stmt **ppStmt) {
+static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const struct zsv_csv_cache_slot *slot, const char *zCols,
+                                 sqlite3_stmt **ppStmt) {
   sqlite3_str *index = sqlite3_str_new(NULL), *params = sqlite3_str_new(NULL);
   char *zParams, *zIndex, *zSelect;
   zsv_sigxfsz_disposition sigxfsz;
@@ -599,10 +728,10 @@ static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const char *zCols, int
   sqlite3_str_appendf(index, "CREATE INDEX IF NOT EXISTS \"%s\" ON t(%s,n", zCols, zCols);
   if (c->nByte / ZSV_CSV_CACHE_COVER_ROW_BYTES < c->nRow)
     for (int i = 0; i < c->nCol; i++)
-      if (c->aPos[i] && !zsv_csv_cache_is_key(zCols, i))
+      if (c->aPos[i] && !zsv_csv_cache_is_key(slot, i))
         sqlite3_str_appendf(index, ",c%d", i);
   sqlite3_str_appendall(index, ")");
-  for (int i = 0; i < nKey; i++)
+  for (int i = 0; i < slot->nKey; i++)
     sqlite3_str_appendall(params, i ? ",?" : "?");
   zParams = sqlite3_str_finish(params);
   zIndex = sqlite3_str_finish(index);
@@ -624,28 +753,281 @@ static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const char *zCols, int
   return rc;
 }
 
+/* Make room for n more bytes in slot's memo. Returns 0 if that passes its limit or memory runs out */
+static int zsv_csv_memo_reserve(struct zsv_csv_cache_slot *slot, sqlite3_uint64 n) {
+  struct zsv_csv_memo *memo = slot->memo;
+  unsigned int nMax = zsv_csv_cache_test_point('o')                                             ? 1000
+                      : memo->nHit || slot->nLookupRow / ZSV_CSV_CACHE_MEMO_ROWS >= slot->nLookup ? ZSV_CSV_CACHE_MEMO_BYTES
+                                                                                                : ZSV_CSV_CACHE_MEMO_TRIAL_BYTES;
+  sqlite3_uint64 nAlloc = memo->nAlloc ? memo->nAlloc : 1024;
+  unsigned char *a;
+  if (n > nMax || memo->nUsed + n > nMax)
+    return 0;
+  while (nAlloc < memo->nUsed + n)
+    nAlloc *= 2;
+  if (nAlloc > memo->nAlloc) {
+    if (!(a = sqlite3_realloc64(memo->a, nAlloc)))
+      return 0;
+    memo->a = a;
+    memo->nAlloc = (unsigned int)nAlloc;
+  }
+  return 1;
+}
+
+/* slot's memo is full: start it again or give it up (see ZSV_CSV_CACHE_MEMO_BYTES), unless a
+** cursor is reading it */
+static void zsv_csv_memo_full(struct zsv_csv_cache_slot *slot) {
+  struct zsv_csv_memo *memo = slot->memo;
+  if (memo->nReader)
+    return;
+  if (memo->nHit >= memo->nMiss) {
+    memset(memo->aBucket, 0, sizeof(memo->aBucket));
+    memo->nUsed = ZSV_CSV_MEMO_START;
+    memo->nHit = memo->nMiss = 0;
+  } else {
+    zsv_csv_memo_delete(slot);
+    slot->memoOff = 1;
+  }
+}
+
+/* Bytes of a struct zsv_csv_memo_row for the columns of the copy, without its cells */
+static unsigned int zsv_csv_memo_row_header(const struct zsv_csv_cache *c) {
+  return (unsigned int)(sizeof(struct zsv_csv_memo_row) + (size_t)c->nCached * sizeof(unsigned int));
+}
+
+/* Offset of what follows the row at iRow */
+static unsigned int zsv_csv_memo_row_end(const struct zsv_csv_cache *c, const struct zsv_csv_memo *memo,
+                                         unsigned int iRow) {
+  const struct zsv_csv_memo_row *row = (const struct zsv_csv_memo_row *)(memo->a + iRow);
+  return iRow + (unsigned int)ROUND8(zsv_csv_memo_row_header(c) + (row->aEnd[c->nCached - 1] & ~ZSV_CSV_MEMO_NULL));
+}
+
+/* Offset of the rows of an entry whose key has nKeyByte bytes, from the start of the entry */
+#define ZSV_CSV_MEMO_ROWS(nKeyByte) ((unsigned int)ROUND8(sizeof(struct zsv_csv_memo_entry) + (nKeyByte)))
+
 /*
- * xFilter of a table with a cache. Returns 1 if it gave cur the lookup of the rows whose
- * constrained columns equal argv, having built the copy first if the table had none.
- * Returns 0 if the scan must read the file instead. A scan without arguments always does.
- * One with arguments does until the slot's scans have parsed ZSV_CSV_CACHE_RESCAN_FILES
- * times the file, and for good once the copy has failed or the slot's lookups have proved
- * too large.
+ * Look cur's constraint values up in the memo of its slot. If they have an entry, put cur on
+ * its first row, or at the end of the scan if it has none, and return 1. Otherwise return 0,
+ * with cur->memoFill set where the memo is to take the rows of cur's lookup.
  */
-static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *idxStr, int argc, sqlite3_value **argv) {
+static int zsv_csv_memo_find(struct zsvCursor *cur) {
+  struct zsv_csv_cache_slot *slot = cur->slot;
+  struct zsv_csv_memo *memo = slot->memo;
+  struct zsv_csv_memo_entry *entry;
+  unsigned int hash = 2166136261u, iEntry; /* FNV-1a */
+  sqlite3_uint64 nKeyByte = 0;
+  unsigned char *zKey;
+
+  if (slot->memoOff)
+    return 0;
+  if (!memo) {
+    if (!(memo = sqlite3_malloc64(sizeof(*memo))))
+      return 0;
+    memset(memo, 0, sizeof(*memo));
+    memo->nUsed = ZSV_CSV_MEMO_START;
+    slot->memo = memo;
+  }
+  for (int i = 0; i < slot->nKey; i++) {
+    int n;
+    const char *z = zsv_csv_cache_key_text(cur, i, &n);
+    if (!z)
+      return 0;
+    for (int j = 0; j < n; j++)
+      hash = (hash ^ (unsigned char)z[j]) * 16777619u;
+    nKeyByte += sizeof(n) + (sqlite3_uint64)n;
+  }
+  for (iEntry = memo->aBucket[hash % ZSV_CSV_CACHE_MEMO_BUCKETS]; iEntry; iEntry = entry->next) {
+    entry = (struct zsv_csv_memo_entry *)(memo->a + iEntry);
+    if (entry->hash == hash && entry->nKeyByte == nKeyByte) {
+      int i = 0;
+      zKey = (unsigned char *)&entry[1];
+      for (; i < slot->nKey; i++) {
+        int n;
+        const char *z = zsv_csv_cache_key_text(cur, i, &n);
+        if (memcmp(zKey, &n, sizeof(n)) || memcmp(zKey + sizeof(n), z, (size_t)n))
+          break;
+        zKey += sizeof(n) + (size_t)n;
+      }
+      if (i == slot->nKey)
+        break;
+    }
+  }
+  if (iEntry) {
+    memo->nHit++;
+    if (entry->nRow) {
+      memo->nReader++;
+      cur->memoRow = iEntry + ZSV_CSV_MEMO_ROWS(entry->nKeyByte);
+      cur->memoLeft = entry->nRow - 1;
+      cur->rowCount = ((struct zsv_csv_memo_row *)(memo->a + cur->memoRow))->n;
+      cur->parser_status = zsv_status_row;
+      slot->nLookupRow += entry->nRow;
+    } else
+      cur->parser_status = zsv_status_done;
+    return 1;
+  }
+  memo->nMiss++;
+  /* an entry is filled while nothing else uses the memo: the entry is its last until complete */
+  if (memo->nReader)
+    return 0;
+  if (!zsv_csv_memo_reserve(slot, ROUND8(sizeof(*entry) + nKeyByte)))
+    zsv_csv_memo_full(slot);
+  else {
+    entry = (struct zsv_csv_memo_entry *)(memo->a + memo->nUsed);
+    entry->hash = hash;
+    entry->nKeyByte = (unsigned int)nKeyByte;
+    entry->nRow = 0;
+    zKey = (unsigned char *)&entry[1];
+    for (int i = 0; i < slot->nKey; i++) {
+      int n;
+      const char *z = zsv_csv_cache_key_text(cur, i, &n);
+      memcpy(zKey, &n, sizeof(n));
+      memcpy(zKey + sizeof(n), z, (size_t)n);
+      zKey += sizeof(n) + (size_t)n;
+    }
+    memo->nReader++;
+    cur->memoFill = memo->nUsed;
+    memo->nUsed += ZSV_CSV_MEMO_ROWS(nKeyByte);
+  }
+  return 0;
+}
+
+/* cur stops using its slot's memo. An entry that it was filling is dropped, unless complete */
+static void zsv_csv_memo_scan_end(struct zsvCursor *cur) {
+  struct zsv_csv_memo *memo = cur->slot->memo;
+  if (cur->memoFill)
+    memo->nUsed = cur->memoFill;
+  if (cur->memoFill || cur->memoRow)
+    memo->nReader--;
+  cur->memoFill = cur->memoRow = cur->memoLeft = 0;
+}
+
+/* Add the row that cur's lookup is on to the entry that cur fills. If it does not fit, the
+** entry is dropped, and the memo is full */
+static void zsv_csv_memo_add(struct zsvCursor *cur) {
+  const struct zsv_csv_cache *c = ((struct zsvTable *)cur->base.pVtab)->cache;
+  struct zsv_csv_memo *memo = cur->slot->memo;
+  unsigned int nHeader = zsv_csv_memo_row_header(c), nCell = 0;
+  struct zsv_csv_memo_row *row;
+  sqlite3_uint64 n = nHeader;
+
+  for (int i = 1; i <= c->nCached; i++)
+    n += (sqlite3_uint64)sqlite3_column_bytes(cur->lookup, i);
+  if (!zsv_csv_memo_reserve(cur->slot, ROUND8(n))) {
+    zsv_csv_memo_scan_end(cur);
+    zsv_csv_memo_full(cur->slot);
+    return;
+  }
+  row = (struct zsv_csv_memo_row *)(memo->a + memo->nUsed);
+  row->n = cur->rowCount;
+  for (int i = 1; i <= c->nCached; i++) {
+    const unsigned char *z = sqlite3_column_text(cur->lookup, i);
+    unsigned int nByte = z ? (unsigned int)sqlite3_column_bytes(cur->lookup, i) : 0;
+    if (nByte)
+      memcpy((unsigned char *)row + nHeader + nCell, z, nByte);
+    nCell += nByte;
+    row->aEnd[i - 1] = nCell | (z ? 0 : ZSV_CSV_MEMO_NULL);
+  }
+  memo->nUsed += (unsigned int)ROUND8(nHeader + nCell);
+  ((struct zsv_csv_memo_entry *)(memo->a + cur->memoFill))->nRow++;
+}
+
+/* cur's lookup has returned its last row: the entry that cur fills is complete */
+static void zsv_csv_memo_complete(struct zsvCursor *cur) {
+  struct zsv_csv_memo *memo = cur->slot->memo;
+  struct zsv_csv_memo_entry *entry = (struct zsv_csv_memo_entry *)(memo->a + cur->memoFill);
+  unsigned int *pBucket = &memo->aBucket[entry->hash % ZSV_CSV_CACHE_MEMO_BUCKETS];
+  entry->next = *pBucket;
+  *pBucket = cur->memoFill;
+  cur->memoFill = 0;
+  memo->nReader--;
+}
+
+/* Step cur to the next row of its memo entry */
+static int zsv_csv_memo_next(struct zsvCursor *cur) {
+  struct zsv_csv_memo *memo = cur->slot->memo;
+  if (cur->memoLeft) {
+    cur->memoLeft--;
+    cur->memoRow = zsv_csv_memo_row_end(((struct zsvTable *)cur->base.pVtab)->cache, memo, cur->memoRow);
+    cur->rowCount = ((struct zsv_csv_memo_row *)(memo->a + cur->memoRow))->n;
+  } else
+    cur->parser_status = zsv_status_done; /* memoRow stays set: scan_end releases the memo */
+  return SQLITE_OK;
+}
+
+/* The value of table column iCol in cur's row of the memo */
+static void zsv_csv_memo_column(const struct zsvCursor *cur, sqlite3_context *ctx, int iCol) {
+  const struct zsv_csv_cache *c = ((struct zsvTable *)cur->base.pVtab)->cache;
+  const unsigned char *a = cur->slot->memo->a + cur->memoRow;
+  const unsigned int *aEnd = ((const struct zsv_csv_memo_row *)a)->aEnd;
+  int i = c->aPos[iCol] - 1;
+  unsigned int start = i ? aEnd[i - 1] & ~ZSV_CSV_MEMO_NULL : 0;
+  if (!(aEnd[i] & ZSV_CSV_MEMO_NULL))
+    sqlite3_result_text(ctx, (const char *)a + zsv_csv_memo_row_header(c) + start, (int)(aEnd[i] - start),
+                        SQLITE_TRANSIENT);
+}
+
+/*
+ * Step cur's lookup to its next row. If that fails, give up the copy and continue the scan
+ * in the file after the last row returned.
+ */
+static int zsv_csv_cache_next(struct zsvCursor *cur) {
+  struct zsvTable *pTab = (struct zsvTable *)cur->base.pVtab;
+  sqlite_int64 last = cur->rowCount;
+  int rc = zsv_csv_cache_test_point('r') ? SQLITE_IOERR : sqlite3_step(cur->lookup);
+  if (rc == SQLITE_ROW) {
+    cur->rowCount = sqlite3_column_int64(cur->lookup, 0);
+    cur->parser_status = zsv_status_row;
+    cur->slot->nLookupRow++;
+    if (cur->memoFill)
+      zsv_csv_memo_add(cur);
+    return SQLITE_OK;
+  }
+  if (rc == SQLITE_DONE) {
+    cur->parser_status = zsv_status_done;
+    if (cur->memoFill)
+      zsv_csv_memo_complete(cur);
+    return SQLITE_OK;
+  }
+  sqlite3_finalize(cur->lookup);
+  cur->lookup = NULL;
+  zsv_csv_memo_scan_end(cur);
+  zsv_csv_cache_drop(pTab->cache, rc);
+  rc = zsvCursor_init(cur, pTab);
+  while (rc == SQLITE_OK && cur->parser_status == zsv_status_row && cur->rowCount <= last)
+    rc = zsvtabNext(&cur->base);
+  return rc;
+}
+
+/*
+ * xFilter of a table with a cache. Returns 1, with *pRc set, if it put cur on the first row of
+ * a memo entry or of a lookup, having built the copy first if the table had none. Returns 0 if
+ * the scan must read the file. A scan without arguments always does. One with arguments does
+ * until the slot's scans have parsed
+ * ZSV_CSV_CACHE_RESCAN_FILES times the file, and for good once the copy has failed or the
+ * slot's lookups have proved too large.
+ */
+static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *idxStr, int argc, sqlite3_value **argv,
+                                int *pRc) {
   struct zsvTable *pTab = (struct zsvTable *)cur->base.pVtab;
   struct zsv_csv_cache *c = pTab->cache;
-  struct zsv_csv_cache_slot *slot = zsv_csv_cache_slot(c, idxNum);
+  struct zsv_csv_cache_slot *slot = zsv_csv_cache_slot(c, idxNum, idxStr, argc);
   sqlite3_stmt *stmt;
   int rc = SQLITE_OK;
 
-  if (!slot)
-    return 0;
+  *pRc = SQLITE_OK;
+  if (!slot) {
+    *pRc = SQLITE_NOMEM;
+    return 1;
+  }
   cur->slot = slot; /* zsv_csv_cache_scan_end() adds to it what a scan of the file parses */
   if (!argc) {
     zsv_csv_cache_warn(c, slot);
     return 0;
   }
+  /* the arguments are consecutive registers of the calling statement (see OP_VFilter), which
+  ** keep their values for the whole scan; argv itself is reused */
+  assert(argv[argc - 1] == argv[0] + (argc - 1));
+  cur->aKey = argv[0];
   if (c->rcFail || !(zsv_csv_cache_test_point('e') || zsv_csv_cache_rescanned(c, slot)))
     return 0;
   if (!c->db && zsv_csv_cache_build(pTab) != SQLITE_OK)
@@ -657,59 +1039,31 @@ static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *i
       (double)slot->nLookupRow / (double)slot->nLookup > (double)c->nRow / ZSV_CSV_CACHE_PROBE_ROW_SHARE)
     return 0;
 
+  if (zsv_csv_memo_find(cur)) {
+    slot->nLookup++;
+    slot->nRepeat++;
+    return 1;
+  }
   stmt = slot->pStmt;
   slot->pStmt = NULL;
   if (!stmt)
-    rc = zsv_csv_cache_prepare(c, idxStr, argc, &stmt);
+    rc = zsv_csv_cache_prepare(c, slot, idxStr, &stmt);
   for (int i = 0; rc == SQLITE_OK && i < argc; i++) {
-    /* A number is looked up by its text, which SQLite compares with the cell when the
-    ** comparison has TEXT affinity. Where the text finds rows that the value does not equal,
-    ** as for a blob, SQLite's own check rejects them */
-    if (sqlite3_value_type(argv[i]) == SQLITE_NULL)
-      rc = sqlite3_bind_null(stmt, i + 1);
-    else {
-      /* argv[i] is a register of the calling statement that keeps its value for the whole scan */
-      const unsigned char *z = sqlite3_value_text(argv[i]);
-      rc =
-        z ? sqlite3_bind_text(stmt, i + 1, (const char *)z, sqlite3_value_bytes(argv[i]), SQLITE_STATIC) : SQLITE_NOMEM;
-    }
+    int n;
+    const char *z = zsv_csv_cache_key_text(cur, i, &n);
+    /* NULL finds no row */
+    rc = z ? sqlite3_bind_text(stmt, i + 1, z, n, SQLITE_STATIC) : sqlite3_bind_null(stmt, i + 1);
   }
   if (rc != SQLITE_OK) {
     sqlite3_finalize(stmt);
+    zsv_csv_memo_scan_end(cur);
     zsv_csv_cache_drop(c, rc);
     return 0;
   }
   cur->lookup = stmt;
   slot->nLookup++;
+  *pRc = zsv_csv_cache_next(cur);
   return 1;
-}
-
-/*
- * Step cur's lookup to its next row. If that fails, give up the copy and continue the scan
- * in the file after the last row returned: the scan then returns rows the lookup would have
- * skipped, each of which SQLite checks against the constraints as it checks the lookup's.
- */
-static int zsv_csv_cache_next(struct zsvCursor *cur) {
-  struct zsvTable *pTab = (struct zsvTable *)cur->base.pVtab;
-  sqlite_int64 last = cur->rowCount;
-  int rc = zsv_csv_cache_test_point('r') ? SQLITE_IOERR : sqlite3_step(cur->lookup);
-  if (rc == SQLITE_ROW) {
-    cur->rowCount = sqlite3_column_int64(cur->lookup, 0);
-    cur->parser_status = zsv_status_row;
-    cur->slot->nLookupRow++;
-    return SQLITE_OK;
-  }
-  if (rc == SQLITE_DONE) {
-    cur->parser_status = zsv_status_done;
-    return SQLITE_OK;
-  }
-  sqlite3_finalize(cur->lookup);
-  cur->lookup = NULL;
-  zsv_csv_cache_drop(pTab->cache, rc);
-  rc = zsvCursor_init(cur, pTab);
-  while (rc == SQLITE_OK && cur->parser_status == zsv_status_row && cur->rowCount <= last)
-    rc = zsvtabNext(&cur->base);
-  return rc;
 }
 
 /* The value of table column iCol in the current row of cur's lookup: text, or NULL, as a scan of
@@ -734,7 +1088,9 @@ static void zsv_csv_cache_scan_end(struct zsvCursor *cur) {
     slot->pStmt = cur->lookup;
     cur->lookup = NULL;
   }
+  zsv_csv_memo_scan_end(cur);
   cur->slot = NULL;
+  cur->aKey = NULL;
 }
 
 /*
@@ -814,7 +1170,16 @@ static int zsvCursor_check(struct zsvCursor *cur) {
   }
 }
 
-/* Open a fresh parser for this cursor, positioned at the first data row.
+/* Advance to the next row of the file that satisfies the constraints of the scan, if it has any */
+static int zsvCursor_nextFileRow(struct zsvCursor *cur) {
+  do {
+    cur->parser_status = zsv_next_row(cur->parser);
+    cur->rowCount++;
+  } while(cur->aKey && cur->parser_status == zsv_status_row && !zsv_csv_cache_row_matches(cur));
+  return zsvCursor_check(cur);
+}
+
+/* Open a fresh parser for this cursor, positioned at the first data row that the scan returns.
 ** Skips the header row exactly as zsvtabConnect does when building the schema. */
 static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
   if(pTab->cache)
@@ -823,9 +1188,8 @@ static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
     return SQLITE_ERROR;
   if((cur->parser_status = zsv_next_row(cur->parser)) != zsv_status_row) /* header */
     return SQLITE_ERROR;
-  cur->parser_status = zsv_next_row(cur->parser);                        /* first data row */
-  cur->rowCount = 1;
-  return zsvCursor_check(cur);
+  cur->rowCount = 0;
+  return zsvCursor_nextFileRow(cur);                                     /* first data row */
 }
 
 #include "vtab_helper.c"
@@ -964,8 +1328,9 @@ done:
 /**
  * Parameters:
  *    filename=FILENAME          Name of file containing CSV content
- *    cache=1                    Let repeated scans constrained by column = value
- *                               read an indexed copy of the rows, once
+ *    cache=1 | cache=memory     Let repeated scans constrained by column = value
+ *                               read an indexed copy of the rows, in a temporary
+ *                               file or in memory, once
  *                               zsv_csv_cache_lookups() allows it, and warn on
  *                               stderr of repeated scans that cannot
  *
@@ -1073,8 +1438,9 @@ static int zsvtabConnect(
     asprintf(&errmsg, "bad schema: '%s' - %s", schema, sqlite3_errmsg(db));
     goto zsvtab_connect_error;
   }
-  if(CSV_CACHE && atoi(CSV_CACHE) != 0
-     && zsv_csv_cache_new(pNew, argv[2], zsv_cell_count(hdr_parser)) != SQLITE_OK)
+  int in_memory = CSV_CACHE && !strcmp(CSV_CACHE, "memory");
+  if(CSV_CACHE && (in_memory || atoi(CSV_CACHE) != 0)
+     && zsv_csv_cache_new(pNew, argv[2], zsv_cell_count(hdr_parser), in_memory) != SQLITE_OK)
     goto zsvtab_connect_oom;
   for(unsigned int i=0; i<sizeof(azPValue)/sizeof(azPValue[0]); i++) {
     sqlite3_free(azPValue[i]);
@@ -1176,9 +1542,10 @@ static int zsvtabFilter(
   zsvTable *pTab = (zsvTable*)pVtabCursor->pVtab;
 
   zsvCursor_free(pCur); // discard any prior scan (xFilter may be called repeatedly)
-  if(pTab->cache && zsv_csv_cache_filter(pCur, idxNum, idxStr, argc, argv))
-    return zsv_csv_cache_next(pCur); // to the first row
-  int rc = zsvCursor_init(pCur, pTab);
+  int rc;
+  if(pTab->cache && zsv_csv_cache_filter(pCur, idxNum, idxStr, argc, argv, &rc))
+    return rc;
+  rc = zsvCursor_init(pCur, pTab);
   if(rc != SQLITE_OK)
     zsvCursor_free(pCur);
   return rc;
@@ -1191,11 +1558,11 @@ static int zsvtabFilter(
 */
 static int zsvtabNext(sqlite3_vtab_cursor *cur){
   struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  if(pCur->memoRow)
+    return zsv_csv_memo_next(pCur);
   if(pCur->lookup)
     return zsv_csv_cache_next(pCur);
-  pCur->parser_status = zsv_next_row(pCur->parser);
-  pCur->rowCount++;
-  return zsvCursor_check(pCur);
+  return zsvCursor_nextFileRow(pCur);
 }
 
 /*
@@ -1217,6 +1584,10 @@ static int zsvtabColumn(
   int i                       /* Which column to return */
 ){
   struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  if(pCur->memoRow) {
+    zsv_csv_memo_column(pCur, ctx, i);
+    return SQLITE_OK;
+  }
   if(pCur->lookup) {
     zsv_csv_cache_column(pCur, ctx, i);
     return SQLITE_OK;

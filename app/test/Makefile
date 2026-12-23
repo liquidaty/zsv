@@ -2079,245 +2079,289 @@ SQL_CACHE_TESTS=test-sql-cache-join test-sql-cache-schema-name test-sql-cache-se
   test-sql-cache-wide test-sql-cache-warn-fast
 SQL_CACHE_POINT_TESTS=test-sql-cache-numeric-subquery test-sql-cache-blob-value test-sql-cache-null-value \
   test-sql-cache-like-escape test-sql-cache-like-pattern-column test-sql-cache-like-pattern-long \
-  test-sql-cache-like test-sql-cache-build-fails test-sql-cache-index-fails test-sql-cache-read-fails \
+  test-sql-cache-like test-sql-cache-repeat test-sql-cache-repeat-two-keys test-sql-cache-repeat-full \
+  test-sql-cache-repeat-restart test-sql-cache-repeat-incomplete test-sql-cache-number-no-conversion \
+  test-sql-cache-build-fails test-sql-cache-index-fails test-sql-cache-read-fails \
   test-sql-cache-read-fails-mid-scan test-sql-cache-read-fails-later test-sql-cache-stale-columns \
-  test-sql-cache-warn test-sql-cache-warn-join test-sql-cache-warn-short-loop test-sql-cache-warn-once \
-  test-sql-cache-warn-not-constrained test-sql-cache-warn-separate-scans
+  test-sql-cache-memory-limit test-sql-cache-warn test-sql-cache-warn-join test-sql-cache-warn-short-loop \
+  test-sql-cache-warn-once test-sql-cache-warn-not-constrained test-sql-cache-warn-separate-scans
 SQL_CACHE_LIMIT_TESTS=test-sql-cache-file-size-limit test-sql-cache-file-size-limit-index \
-  test-sql-cache-file-size-limit-long-rows test-sql-cache-file-size-limit-output
+  test-sql-cache-file-size-limit-long-rows test-sql-cache-file-size-limit-output \
+  test-sql-cache-file-size-limit-memory
 
 # the inner table of a join is copied after 8 scans of its file, and the rest are lookups
 test-sql-cache-join: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-join: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-join: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-join: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22, repeated 12;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # a table named with its schema
 test-sql-cache-schema-name: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-schema-name: SQL_CACHE_SQL=select a.k, main.data2.w from data a join main.data2 on a.k = main.data2.k
-test-sql-cache-schema-name: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-schema-name: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22, repeated 12;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # LIMIT without ORDER BY returns the rows that a scan of the file returns first
 test-sql-cache-self-limit: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv
 test-sql-cache-self-limit: SQL_CACHE_SQL=select a.n, b.n from data a join data b on a.k = b.k limit 20 offset 13
-test-sql-cache-self-limit: SQL_CACHE_REPORT=data: file scans 10, rows cached 30, lookups 3;
+test-sql-cache-self-limit: SQL_CACHE_REPORT=data: file scans 10, rows cached 30, lookups 3, repeated 0;
 
 test-sql-cache-chain-limit: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP_DIR}/sql-cache-d3.csv
 test-sql-cache-chain-limit: SQL_CACHE_SQL=select a.v, b.w, c.z from data a, data2 b, data3 c where a.k = b.k and b.j = c.j limit 170
-test-sql-cache-chain-limit: SQL_CACHE_REPORT=data3: file scans 9, rows cached 25, lookups 46;data2: file scans 9, rows cached 40, lookups 10;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-chain-limit: SQL_CACHE_REPORT=data3: file scans 9, rows cached 25, lookups 46, repeated 40;data2: file scans 9, rows cached 40, lookups 10, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # the FROM clause lists the tables in another order than the join runs them
 test-sql-cache-chain-order: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP_DIR}/sql-cache-d3.csv
 test-sql-cache-chain-order: SQL_CACHE_SQL=select a.v, b.w, c.z from data3 c, data2 b, data a where a.k = b.k and b.j = c.j limit 170
-test-sql-cache-chain-order: SQL_CACHE_REPORT=data3: file scans 1, rows cached 0, lookups 0;data2: file scans 9, rows cached 40, lookups 5;data: file scans 9, rows cached 30, lookups 65;
+test-sql-cache-chain-order: SQL_CACHE_REPORT=data3: file scans 1, rows cached 0, lookups 0, repeated 0;data2: file scans 9, rows cached 40, lookups 5, repeated 0;data: file scans 9, rows cached 30, lookups 65, repeated 52;
 
 test-sql-cache-left-join: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-left-join: SQL_CACHE_SQL=select a.k, b.w from data a left join data2 b on a.k = b.k and b.cat = 'c2' limit 25
-test-sql-cache-left-join: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 17;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-left-join: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 17, repeated 7;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # a third table that the join scans in full: SQLite keeps the order of the FROM clause, with the lookup in the
 # middle loop or in the inner one
 test-sql-cache-third-table-inner: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP_DIR}/sql-cache-d3.csv
 test-sql-cache-third-table-inner: SQL_CACHE_SQL=select count(*), max(b.w), min(c.z) from data a, data2 b, data3 c where b.k = a.k
-test-sql-cache-third-table-inner: SQL_CACHE_REPORT=data3: file scans 93, rows cached 0, lookups 0;data2: file scans 9, rows cached 40, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-third-table-inner: SQL_CACHE_REPORT=data3: file scans 93, rows cached 0, lookups 0, repeated 0;data2: file scans 9, rows cached 40, lookups 22, repeated 12;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-third-table-middle: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP_DIR}/sql-cache-d3.csv
 test-sql-cache-third-table-middle: SQL_CACHE_SQL=select count(*), max(b.w), min(c.z) from data a, data3 c, data2 b where b.k = a.k
-test-sql-cache-third-table-middle: SQL_CACHE_REPORT=data3: file scans 30, rows cached 0, lookups 0;data2: file scans 9, rows cached 40, lookups 742;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-third-table-middle: SQL_CACHE_REPORT=data3: file scans 30, rows cached 0, lookups 0, repeated 0;data2: file scans 9, rows cached 40, lookups 742, repeated 732;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # two tables of the plan have the same alias
 test-sql-cache-same-alias: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-t1.csv ${TMP_DIR}/sql-cache-t2.csv
 test-sql-cache-same-alias: SQL_CACHE_SQL=select a.x, b.x, c.y from data a, (select * from data a where a.h <> 'zz') b, data2 c where a.id = b.id and b.g = c.g limit 30
-test-sql-cache-same-alias: SQL_CACHE_REPORT=data2: file scans 8, rows cached 0, lookups 0;data: file scans 10, rows cached 24, lookups 1;
+test-sql-cache-same-alias: SQL_CACHE_REPORT=data2: file scans 8, rows cached 0, lookups 0, repeated 0;data: file scans 10, rows cached 24, lookups 1, repeated 0;
 
 # a subquery column with INTEGER affinity: '05' equals '5', which a lookup by text would miss
 test-sql-cache-numeric-subquery: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-numeric-subquery: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numl.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-numeric-subquery: SQL_CACHE_SQL=select s.n, typeof(s.n), b.k, b.w from (select cast(k as integer) as n from data where 0 union all select k from data) s left join data2 b on b.k = s.n
-test-sql-cache-numeric-subquery: SQL_CACHE_REPORT=data2: file scans 4, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-numeric-subquery: SQL_CACHE_REPORT=data2: file scans 4, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-numeric-cast: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-numeric-cast: SQL_CACHE_SQL=select a.k, a.n, b.k, b.w from data a left join data2 b on b.k = cast(a.k as integer)
-test-sql-cache-numeric-cast: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-numeric-cast: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # an integer compared as text is looked up by its text
 test-sql-cache-integer-key: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-integer-key: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.id = length(a.k) + 7 * (a.n % 4)
-test-sql-cache-integer-key: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-integer-key: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22, repeated 18;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
-# a blob equals no cell, though its bytes find rows in the copy: SQLite checks each row a lookup returns
+# a blob equals no cell, though cells have its bytes
 test-sql-cache-blob-value: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-blob-value: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-blob-value: SQL_CACHE_SQL=select a.k, a.n, b.k, b.w from data a left join data2 b on b.k = cast(a.k as blob)
-test-sql-cache-blob-value: SQL_CACHE_REPORT=data2: file scans 1, rows cached 10, lookups 16;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-blob-value: SQL_CACHE_REPORT=data2: file scans 1, rows cached 10, lookups 16, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-null-value: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-null-value: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-null-value: SQL_CACHE_SQL=select a.k, a.n, b.k, b.w from data a left join data2 b on b.k = nullif(a.k, '5')
-test-sql-cache-null-value: SQL_CACHE_REPORT=data2: file scans 1, rows cached 10, lookups 16;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-null-value: SQL_CACHE_REPORT=data2: file scans 1, rows cached 10, lookups 16, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # abs() raises an error on a row that a lookup would skip, and in a value that a lookup would take
 test-sql-cache-error-skipped-row: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-error-skipped-row: SQL_CACHE_SQL=select a.k, b.k from data a join data2 b on abs(cast(a.n as integer) + cast(b.z as integer)) >= 0 and b.k = a.k
 test-sql-cache-error-skipped-row: SQL_CACHE_RC=1
-test-sql-cache-error-skipped-row: SQL_CACHE_REPORT=data2: file scans 11, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-error-skipped-row: SQL_CACHE_REPORT=data2: file scans 11, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-error-in-value: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-error-in-value: SQL_CACHE_SQL=select a.k, b.k from data a left join data2 b on b.m = 'zzz' and b.k = abs(cast(a.n as integer))
-test-sql-cache-error-in-value: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-error-in-value: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-error-in-subquery: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-error-in-subquery: SQL_CACHE_SQL=select a.k, b.k from data a left join data2 b on b.m = 'zzz' and b.k = (select abs(cast(a.n as integer)))
-test-sql-cache-error-in-subquery: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-error-in-subquery: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-error-outer-term: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-error-outer-term: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.k = a.k and abs(cast(a.n as integer)) >= 0) c from data a
 test-sql-cache-error-outer-term: SQL_CACHE_RC=1
-test-sql-cache-error-outer-term: SQL_CACHE_REPORT=data2: file scans 10, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-error-outer-term: SQL_CACHE_REPORT=data2: file scans 10, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # LIKE raises an error for an ESCAPE that is not one character and for a pattern over 50000 bytes, so only
 # one with a literal pattern within that length, and no ESCAPE, lets its table use lookups
 test-sql-cache-like-escape: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-like-escape: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-like-escape: SQL_CACHE_SQL=select a.k, b.k, b.m from data a join data2 b on b.k = a.k and b.m like '1%' escape '!'
-test-sql-cache-like-escape: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-like-escape: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-like-pattern-column: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-like-pattern-column: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-longp.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-like-pattern-column: SQL_CACHE_SQL=select a.k, b.k from data a join data2 b on b.m like a.p and b.k = a.k || 'x'
 test-sql-cache-like-pattern-column: SQL_CACHE_RC=1
-test-sql-cache-like-pattern-column: SQL_CACHE_REPORT=data2: file scans 1, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-like-pattern-column: SQL_CACHE_REPORT=data2: file scans 1, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-like-pattern-long: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-like-pattern-long: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-like-pattern-long: SQL_CACHE_SQL=@${TMP_DIR}/sql-cache-like-long.sql
 test-sql-cache-like-pattern-long: SQL_CACHE_RC=1
-test-sql-cache-like-pattern-long: SQL_CACHE_REPORT=data2: file scans 1, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-like-pattern-long: SQL_CACHE_REPORT=data2: file scans 1, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-like: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-like: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-ea.csv ${TMP_DIR}/sql-cache-eb.csv
 test-sql-cache-like: SQL_CACHE_SQL=select a.k, b.k, b.m from data a join data2 b on b.k = a.k and b.m like '1%'
-test-sql-cache-like: SQL_CACHE_REPORT=data2: file scans 1, rows cached 12, lookups 12;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-like: SQL_CACHE_REPORT=data2: file scans 1, rows cached 12, lookups 12, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # SQLite runs one scan per value of an IN list, in the order of the list
 test-sql-cache-in-list: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-in-list: SQL_CACHE_SQL=select a.k, b.k, b.w from data a left join data2 b on b.k in ('abc', a.k, '5.0', '2')
-test-sql-cache-in-list: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-in-list: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-in-column: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-in-column: SQL_CACHE_SQL=select a.k, b.k, b.w from data a left join data2 b on b.k in (a.k)
-test-sql-cache-in-column: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-in-column: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-same-column-or: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-numo.csv ${TMP_DIR}/sql-cache-num.csv
 test-sql-cache-same-column-or: SQL_CACHE_SQL=select a.k, b.k, b.w from data a left join data2 b on b.k = a.k or b.k = '2'
-test-sql-cache-same-column-or: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-same-column-or: SQL_CACHE_REPORT=data2: file scans 16, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-nocase: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-case.csv ${TMP_DIR}/sql-cache-case2.csv
 test-sql-cache-nocase: SQL_CACHE_SQL=select a.k, a.v, b.k, b.w from data a join data2 b on b.k = a.k collate nocase
-test-sql-cache-nocase: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-nocase: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-rtrim: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-case.csv ${TMP_DIR}/sql-cache-case2.csv
 test-sql-cache-rtrim: SQL_CACHE_SQL=select a.k, a.v, b.k, b.w from data a join data2 b on b.k collate rtrim = a.k
-test-sql-cache-rtrim: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-rtrim: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # a NULL key matches no row, an empty one matches the empty cells
 test-sql-cache-null-keys: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv
 test-sql-cache-null-keys: SQL_CACHE_SQL=select a.k, a.v, a.u, b.k, b.w from data a left join data2 b on b.w = a.u
-test-sql-cache-null-keys: SQL_CACHE_REPORT=data2: file scans 9, rows cached 13, lookups 4;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-null-keys: SQL_CACHE_REPORT=data2: file scans 9, rows cached 13, lookups 4, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-null-keys-is: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv
 test-sql-cache-null-keys-is: SQL_CACHE_SQL=select a.k, a.v, a.u, b.k, b.w from data a left join data2 b on b.w is a.u
-test-sql-cache-null-keys-is: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-null-keys-is: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-missing-cells: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-short.csv
 test-sql-cache-missing-cells: SQL_CACHE_SQL=select a.rowid, b.rowid, b.v, typeof(b.v), typeof(b.u) from data a join data b on a.k = b.k
-test-sql-cache-missing-cells: SQL_CACHE_REPORT=data: file scans 10, rows cached 12, lookups 4;
+test-sql-cache-missing-cells: SQL_CACHE_REPORT=data: file scans 10, rows cached 12, lookups 4, repeated 0;
 
 test-sql-cache-two-keys: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-short.csv
 test-sql-cache-two-keys: SQL_CACHE_SQL=select a.rowid, b.rowid, a.k, b.v from data a left join data b on a.k = b.k and a.u = b.u
-test-sql-cache-two-keys: SQL_CACHE_REPORT=data: file scans 10, rows cached 12, lookups 4;
+test-sql-cache-two-keys: SQL_CACHE_REPORT=data: file scans 10, rows cached 12, lookups 4, repeated 0;
 
 test-sql-cache-correlated: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-correlated: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.k = a.k) c, (select max(b.w) from data2 b where b.k = a.k and b.cat = 'c1') m from data a
-test-sql-cache-correlated: SQL_CACHE_REPORT=data2: file scans 17, rows cached 40, lookups 44;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-correlated: SQL_CACHE_REPORT=data2: file scans 17, rows cached 40, lookups 44, repeated 24;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-not-exists: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-not-exists: SQL_CACHE_SQL=select a.k from data a where not exists (select 1 from data2 b where b.k = a.k and b.m = '2')
-test-sql-cache-not-exists: SQL_CACHE_REPORT=data2: file scans 13, rows cached 40, lookups 18;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-not-exists: SQL_CACHE_REPORT=data2: file scans 13, rows cached 40, lookups 18, repeated 3;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # scans that stop early count only what they read: nothing is copied
 test-sql-cache-short-limit: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv
 test-sql-cache-short-limit: SQL_CACHE_SQL=select a.n, b.n from data a join data b on a.k = b.k limit 5
-test-sql-cache-short-limit: SQL_CACHE_REPORT=data: file scans 3, rows cached 0, lookups 0;
+test-sql-cache-short-limit: SQL_CACHE_REPORT=data: file scans 3, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-exists-early-exit: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-exists-early-exit: SQL_CACHE_SQL=select a.k from data a where exists (select 1 from data2 b where b.cat = 'c' || (a.n % 3))
-test-sql-cache-exists-early-exit: SQL_CACHE_REPORT=data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-exists-early-exit: SQL_CACHE_REPORT=data2: file scans 30, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # after 4 lookups that return over a quarter of the rows, the scans read the file again
 test-sql-cache-low-selectivity: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-low-selectivity: SQL_CACHE_SQL=select a.k, a.v, b.w from data a join data2 b on b.cat = 'c' || (a.n % 3)
-test-sql-cache-low-selectivity: SQL_CACHE_REPORT=data2: file scans 27, rows cached 40, lookups 4;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-low-selectivity: SQL_CACHE_REPORT=data2: file scans 27, rows cached 40, lookups 4, repeated 1;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # lookups that return exactly a quarter of the rows continue
 test-sql-cache-quarter-of-rows: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-quarter.csv
 test-sql-cache-quarter-of-rows: SQL_CACHE_SQL=select a.n, b.n from data a join data b on a.k = b.k
-test-sql-cache-quarter-of-rows: SQL_CACHE_REPORT=data: file scans 10, rows cached 16, lookups 8;
+test-sql-cache-quarter-of-rows: SQL_CACHE_REPORT=data: file scans 10, rows cached 16, lookups 8, repeated 4;
 
 # a recursive step scans the table once per row of the queue
 test-sql-cache-recursive: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-recursive: SQL_CACHE_SQL=select * from (with recursive r(i, w) as (select 0, '' union all select i + 1, b.w from r, data2 b where b.id = r.i and r.i < 20) select * from r)
-test-sql-cache-recursive: SQL_CACHE_REPORT=data2: file scans 21, rows cached 0, lookups 0;data: file scans 0, rows cached 0, lookups 0;
+test-sql-cache-recursive: SQL_CACHE_REPORT=data2: file scans 21, rows cached 0, lookups 0, repeated 0;data: file scans 0, rows cached 0, lookups 0, repeated 0;
 
 # with lookups the planner would run this join in another order, so it runs without them. In the second
 # statement the two orders have the same EXPLAIN QUERY PLAN rows, and differ in which data2 scan is innermost
 test-sql-cache-plan-guard: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-plan-guard: SQL_CACHE_SQL=select a.k, a.cnt, b.n, c.w from (select k, count(*) cnt from data group by k) a cross join data b, data2 c where a.cnt = c.m limit 30
-test-sql-cache-plan-guard: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 1, rows cached 0, lookups 0;data: file scans 5, rows cached 0, lookups 0;
+test-sql-cache-plan-guard: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 1, rows cached 0, lookups 0, repeated 0;data: file scans 5, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-plan-guard-same-alias: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-plan-guard-same-alias: SQL_CACHE_SQL=select a.cnt, b.w, c.w, d.w, e.w, f.w from (select k, count(*) cnt from data group by k) a, (select * from data2 x) b, (select * from data2 x) c, (select * from data2 x) d, (select * from data2 x) e, (select * from data2 x) f where c.k = b.k limit 30
-test-sql-cache-plan-guard-same-alias: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 5, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-plan-guard-same-alias: SQL_CACHE_REPORT=csv lookups off: the query plan differs with them;data2: file scans 5, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
+# --memory keeps the copy in memory
 test-sql-cache-memory: SQL_CACHE_ARGS=--memory ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-memory: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-memory: SQL_CACHE_REPORT=
+test-sql-cache-memory: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22, repeated 12;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+# the rows of a lookup are kept for later scans with the same values: a value with no row, NULL cells, two keys
+test-sql-cache-repeat: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-repeat: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv
+test-sql-cache-repeat: SQL_CACHE_SQL=select a.rowid, b.rowid, b.k, b.w, typeof(b.w) from data a, data c left join data2 b on b.k = a.k
+test-sql-cache-repeat: SQL_CACHE_REPORT=data2: file scans 1, rows cached 13, lookups 144, repeated 138;data: file scans 13, rows cached 0, lookups 0, repeated 0;
+
+test-sql-cache-repeat-two-keys: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-repeat-two-keys: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-repeat-two-keys: SQL_CACHE_SQL=select a.n, b.id, b.w from data a, data c join data2 b on b.k = a.k and b.cat = 'c' || (a.n % 3) where c.n < 3
+test-sql-cache-repeat-two-keys: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 690, repeated 660;data: file scans 31, rows cached 0, lookups 0, repeated 0;
+
+# rows that do not fit are not kept: the store is given up if few values have repeated, and starts again otherwise
+test-sql-cache-repeat-full: SQL_CACHE_POINTS=--test-csv-cache eo
+test-sql-cache-repeat-full: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-repeat-full: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.j = 'j' || (a.n % 6)
+test-sql-cache-repeat-full: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 30, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+test-sql-cache-repeat-restart: SQL_CACHE_POINTS=--test-csv-cache eo
+test-sql-cache-repeat-restart: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-repeat-restart: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.j = 'j' || (case when cast(a.n as integer) < 15 then 0 else a.n % 6 end)
+test-sql-cache-repeat-restart: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 30, repeated 15;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+# the limit ends the scan before the lookup has returned every row, so its rows are not kept
+test-sql-cache-repeat-incomplete: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-repeat-incomplete: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-repeat-incomplete: SQL_CACHE_SQL=select a.n, (select b.w from data2 b where b.k = a.k) w from data a
+test-sql-cache-repeat-incomplete: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 30, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+# a subquery column with TEXT affinity that holds numbers: no conversion, so none equals a cell
+test-sql-cache-number-no-conversion: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-number-no-conversion: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-num.csv ${TMP_DIR}/sql-cache-num.csv
+test-sql-cache-number-no-conversion: SQL_CACHE_SQL=select s.n, typeof(s.n), b.k, b.w from (select k as n from data where 0 union all select cast(k as integer) from data) s left join data2 b on b.k = s.n
+test-sql-cache-number-no-conversion: SQL_CACHE_REPORT=data2: file scans 1, rows cached 10, lookups 10, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # columns from 63 up are copied together
 test-sql-cache-wide: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-wide.csv ${TMP_DIR}/sql-cache-wide.csv
 test-sql-cache-wide: SQL_CACHE_SQL=select a.c0, b.c1, b.c64, b.c69 from data a join data2 b on a.c65 = b.c65 and a.c0 = b.c0
-test-sql-cache-wide: SQL_CACHE_REPORT=data2: file scans 9, rows cached 20, lookups 12;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-wide: SQL_CACHE_REPORT=data2: file scans 9, rows cached 20, lookups 12, repeated 2;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # after the copy, an index or the read of a lookup row fails, the scans read the file
 test-sql-cache-build-fails: SQL_CACHE_POINTS=--test-csv-cache eb
 test-sql-cache-build-fails: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-build-fails: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-build-fails: SQL_CACHE_REPORT=data2: file scans 30, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-build-fails: SQL_CACHE_REPORT=data2: file scans 30, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-index-fails: SQL_CACHE_POINTS=--test-csv-cache ei
 test-sql-cache-index-fails: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-index-fails: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-index-fails: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-index-fails: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-read-fails: SQL_CACHE_POINTS=--test-csv-cache er1
 test-sql-cache-read-fails: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-read-fails: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-read-fails: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 1;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-read-fails: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 1;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-read-fails-mid-scan: SQL_CACHE_POINTS=--test-csv-cache er3
 test-sql-cache-read-fails-mid-scan: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-read-fails-mid-scan: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-read-fails-mid-scan: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 1;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-read-fails-mid-scan: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 1;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-read-fails-later: SQL_CACHE_POINTS=--test-csv-cache er30
 test-sql-cache-read-fails-later: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-read-fails-later: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-read-fails-later: SQL_CACHE_REPORT=data2: file scans 24, cache failed (disk I/O error), lookups 8;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-read-fails-later: SQL_CACHE_REPORT=data2: file scans 24, cache failed (disk I/O error), lookups 8;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # the copy lacks a column that a statement prepared after it was built uses
 test-sql-cache-stale-columns: SQL_CACHE_POINTS=--test-csv-cache ec
 test-sql-cache-stale-columns: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-stale-columns: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
-test-sql-cache-stale-columns: SQL_CACHE_REPORT=data2: file scans 31, rows cached 40, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-stale-columns: SQL_CACHE_REPORT=data2: file scans 31, rows cached 40, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+# a copy that passes the memory limit fails, and the scans read the file
+test-sql-cache-memory-limit: SQL_CACHE_POINTS=--test-csv-cache em
+test-sql-cache-memory-limit: SQL_CACHE_ARGS=--memory ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-big.csv
+test-sql-cache-memory-limit: SQL_CACHE_SQL=select a.n, b.pad from data a join data2 b on b.id = a.n
+test-sql-cache-memory-limit: SQL_CACHE_REPORT=data2: file scans 31, cache failed (database or disk is full), lookups 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # a scan that no column = value condition constrains reads the file once per outer row. Once such scans have
 # read the file 8 times, and 1 GiB again after the first, a warning names the table and the faster forms. The w
@@ -2325,61 +2369,61 @@ test-sql-cache-stale-columns: SQL_CACHE_REPORT=data2: file scans 31, rows cached
 test-sql-cache-warn: SQL_CACHE_POINTS=--test-csv-cache w
 test-sql-cache-warn: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-warn: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c from data a
-test-sql-cache-warn: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data2: file scans 30, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 test-sql-cache-warn-join: SQL_CACHE_POINTS=--test-csv-cache w
 test-sql-cache-warn-join: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-warn-join: SQL_CACHE_SQL=select count(*), max(b.w) from data a join data2 b on b.m < a.n
-test-sql-cache-warn-join: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn-join: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data2: file scans 30, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # 8 outer rows: a scan with a constraint would not be looking its rows up yet either
 test-sql-cache-warn-short-loop: SQL_CACHE_POINTS=--test-csv-cache w
 test-sql-cache-warn-short-loop: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-warn-short-loop: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c from data a where cast(a.n as integer) < 8
-test-sql-cache-warn-short-loop: SQL_CACHE_REPORT=data2: file scans 8, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn-short-loop: SQL_CACHE_REPORT=data2: file scans 8, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # the same statement on a file of over 1 MiB, without the test point: 30 scans read far less than 1 GiB
 test-sql-cache-warn-fast: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-big.csv
 test-sql-cache-warn-fast: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c from data a
-test-sql-cache-warn-fast: SQL_CACHE_REPORT=data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn-fast: SQL_CACHE_REPORT=data2: file scans 30, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # one warning for the statement, though it reads two tables again
 test-sql-cache-warn-once: SQL_CACHE_POINTS=--test-csv-cache w
 test-sql-cache-warn-once: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP_DIR}/sql-cache-d3.csv
 test-sql-cache-warn-once: SQL_CACHE_SQL=select a.k, (select count(*) from data2 b where b.m < a.n) c, (select count(*) from data3 c where c.id < a.n) d from data a
-test-sql-cache-warn-once: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data3: file scans 30, rows cached 0, lookups 0;data2: file scans 30, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn-once: SQL_CACHE_REPORT=Warning: table data2 has been read 8 times, once for each row of an outer query or join.;A join on column = column is faster, and so is a window function such as;  lag(x) over (partition by k order by cast(n as integer));data3: file scans 30, rows cached 0, lookups 0, repeated 0;data2: file scans 30, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # a scan with a constraint that reads the file, because its lookups return too many rows, does not warn
 test-sql-cache-warn-not-constrained: SQL_CACHE_POINTS=--test-csv-cache w
 test-sql-cache-warn-not-constrained: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-warn-not-constrained: SQL_CACHE_SQL=select a.k, a.v, b.w from data a join data2 b on b.cat = 'c' || (a.n % 3)
-test-sql-cache-warn-not-constrained: SQL_CACHE_REPORT=data2: file scans 27, rows cached 40, lookups 4;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn-not-constrained: SQL_CACHE_REPORT=data2: file scans 27, rows cached 40, lookups 4, repeated 1;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # two scans at two places of a statement, each run 5 times, are not one scan that runs 10 times. Neither has a
 # term that compares a column of its table
 test-sql-cache-warn-separate-scans: SQL_CACHE_POINTS=--test-csv-cache w
 test-sql-cache-warn-separate-scans: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-warn-separate-scans: SQL_CACHE_SQL=select a.n, (select count(*) from data2 b where b.m + 0 < a.n) c, (select count(*) from data2 b where b.m + 0 > a.n) d from data a where cast(a.n as integer) < 5
-test-sql-cache-warn-separate-scans: SQL_CACHE_REPORT=data2: file scans 10, rows cached 0, lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-warn-separate-scans: SQL_CACHE_REPORT=data2: file scans 10, rows cached 0, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # under a file size limit (ulimit -f, in blocks of 512 or 1024 bytes) a write of the copy past the limit fails, and
 # the scans read the file
 test-sql-cache-file-size-limit: SQL_CACHE_ULIMIT=ulimit -f 512 &&
 test-sql-cache-file-size-limit: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-limit.csv
 test-sql-cache-file-size-limit: SQL_CACHE_SQL=select count(*), max(b.pad) from data a join data2 b on b.id = a.n
-test-sql-cache-file-size-limit: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-file-size-limit: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # the index of rows under 256 bytes holds every column: the copy outgrows the page cache when the index is built
 test-sql-cache-file-size-limit-index: SQL_CACHE_ULIMIT=ulimit -f 512 &&
 test-sql-cache-file-size-limit-index: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-pad190.csv
 test-sql-cache-file-size-limit-index: SQL_CACHE_SQL=select count(*), sum(length(b.pad)) from data a join data2 b on b.id = a.n
-test-sql-cache-file-size-limit-index: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-file-size-limit-index: SQL_CACHE_REPORT=data2: file scans 31, cache failed (disk I/O error), lookups 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # the index of longer rows holds their key: nothing is written to a file
 test-sql-cache-file-size-limit-long-rows: SQL_CACHE_ULIMIT=ulimit -f 512 &&
 test-sql-cache-file-size-limit-long-rows: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-pad290.csv
 test-sql-cache-file-size-limit-long-rows: SQL_CACHE_SQL=select count(*), sum(length(b.pad)) from data a join data2 b on b.id = a.n
-test-sql-cache-file-size-limit-long-rows: SQL_CACHE_REPORT=data2: file scans 9, rows cached 4000, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-file-size-limit-long-rows: SQL_CACHE_REPORT=data2: file scans 9, rows cached 4000, lookups 22, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # the copy is built within the limit, and then the -o file passes it: SIGXFSZ ends the command (exit status 153),
 # as it ends the sql command without lookups
@@ -2387,7 +2431,13 @@ test-sql-cache-file-size-limit-output: SQL_CACHE_ULIMIT=ulimit -f 128 &&
 test-sql-cache-file-size-limit-output: SQL_CACHE_ARGS=-o ${TMP_DIR}/$@.o ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
 test-sql-cache-file-size-limit-output: SQL_CACHE_SQL=select a.*, b.*, c.* from data a join data2 b on a.k = b.k, data2 c
 test-sql-cache-file-size-limit-output: SQL_CACHE_RC=153
-test-sql-cache-file-size-limit-output: SQL_CACHE_REPORT=data2: file scans 102, rows cached 40, lookups 22;data: file scans 1, rows cached 0, lookups 0;
+test-sql-cache-file-size-limit-output: SQL_CACHE_REPORT=data2: file scans 102, rows cached 40, lookups 22, repeated 12;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+# with --memory no file is written: the same statement as file-size-limit gets its copy
+test-sql-cache-file-size-limit-memory: SQL_CACHE_ULIMIT=ulimit -f 512 &&
+test-sql-cache-file-size-limit-memory: SQL_CACHE_ARGS=--memory ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-limit.csv
+test-sql-cache-file-size-limit-memory: SQL_CACHE_SQL=select count(*), max(b.pad) from data a join data2 b on b.id = a.n
+test-sql-cache-file-size-limit-memory: SQL_CACHE_REPORT=data2: file scans 9, rows cached 100000, lookups 22, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # sql built with ZSV_SQL_TEST_CSV_CACHE: --test-csv-cache <points> copies a csv table at its first lookup (e), fails
 # the copy (b), an index (i) or the read of the n-th lookup row (r<n>), has a later statement use other columns (c),

@@ -65,7 +65,7 @@ const char *zsv_sql_usage_msg[] = {
   "  -C,--max-cols <n>     : change the maximum allowable columns. must be > 0 and < 2000",
   "  -o <filename>         : filename to save output to",
   "  --memory              : use in-memory instead of temporary db (see https://www.sqlite.org/inmemorydb.html).",
-  "                          No input is copied to temporary disk space for a join or subquery",
+  "                          A copy that a join or subquery makes is kept in memory as well, up to 1 GiB",
   "  --error-on-duplicate-columns : fail (non-zero exit) if the input has duplicate column names,",
   "                          instead of auto-disambiguating them (a, a_2, a_3, ...). Column-name",
   "                          comparison is case-insensitive",
@@ -373,7 +373,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         .in_memory = data.in_memory,
         .dedupe_cols = dedupe,
         .warn_dupe_rename = dedupe, // non-interactive: emit one-line rename summary on stderr
-        .csv_cache = !data.in_memory,
+        .csv_cache = 1,
       };
       struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
       if (!zdb)
@@ -496,7 +496,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             sqlite3_finalize(stmt);
         }
 
-        if (zdb->rc == SQLITE_OK && !err && my_sql && dbopts.csv_cache)
+        if (zdb->rc == SQLITE_OK && !err && my_sql)
           zsv_sql_allow_csv_lookups(zdb->db, my_sql, opts->verbose);
 
         if (zdb->rc == SQLITE_OK && !err && my_sql) {
