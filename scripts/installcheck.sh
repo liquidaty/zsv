@@ -21,18 +21,10 @@ BUILD_SHAREDLIB=$7
 BUILD_STATICLIB=$8
 
 if [ -n "$DESTDIR" ]; then
-  case "$BINDIR" in
-    /*) ROOT_BINDIR="$DESTDIR$BINDIR" ;;
-    *) ROOT_BINDIR="$DESTDIR/$BINDIR" ;;
-  esac
-  case "$LIBDIR" in
-    /*) ROOT_LIBDIR="$DESTDIR$LIBDIR" ;;
-    *) ROOT_LIBDIR="$DESTDIR/$LIBDIR" ;;
-  esac
-  case "$INCLUDEDIR" in
-    /*) ROOT_INCLUDEDIR="$DESTDIR$INCLUDEDIR" ;;
-    *) ROOT_INCLUDEDIR="$DESTDIR/$INCLUDEDIR" ;;
-  esac
+  # make install stages to these directories whatever BINDIR, LIBDIR and INCLUDEDIR are
+  ROOT_BINDIR=$DESTDIR/bin
+  ROOT_LIBDIR=$DESTDIR/lib
+  ROOT_INCLUDEDIR=$DESTDIR/include
 else
   ROOT_BINDIR=$BINDIR
   ROOT_LIBDIR=$LIBDIR
@@ -57,13 +49,6 @@ int main(void) {
   return version ? 0 : 1;
 }
 EOF
-
-is_standard_path_pair() {
-  [ -z "$DESTDIR" ] &&
-    { [ "$ROOT_INCLUDEDIR" = /usr/include ] || [ "$ROOT_INCLUDEDIR" = /usr/local/include ]; } &&
-    { [ "$ROOT_LIBDIR" = /usr/lib ] || [ "$ROOT_LIBDIR" = /usr/lib64 ] ||
-      [ "$ROOT_LIBDIR" = /usr/local/lib ] || [ "$ROOT_LIBDIR" = /usr/local/lib64 ]; }
-}
 
 fail() {
   echo "[ERR] $*" >&2
@@ -168,15 +153,10 @@ elif uname -s | grep -q Darwin; then
     [ -f "$ROOT_LIBDIR/libzsv.dylib" ] || fail "Missing $ROOT_LIBDIR/libzsv.dylib"
     list_shared_exports "$ROOT_LIBDIR/libzsv.dylib"
     echo "[INF] Testing dynamic linking with a test program"
-    if is_standard_path_pair; then
-      "$CC" "$TEST_SRC" -lzsv -o "$TEST_OUT_SHARED"
-      "$TEST_OUT_SHARED"
-    else
-      "$CC" -I"$ROOT_INCLUDEDIR" "$TEST_SRC" \
-        -L"$ROOT_LIBDIR" -lzsv -Wl,-rpath,"$ROOT_LIBDIR" \
-        -o "$TEST_OUT_SHARED"
-      "$TEST_OUT_SHARED"
-    fi
+    "$CC" -I"$ROOT_INCLUDEDIR" "$TEST_SRC" \
+      -L"$ROOT_LIBDIR" -lzsv -Wl,-rpath,"$ROOT_LIBDIR" \
+      -o "$TEST_OUT_SHARED"
+    "$TEST_OUT_SHARED"
     otool -L "$TEST_OUT_SHARED" | grep -q libzsv.dylib || fail "Sample executable is not linked to libzsv.dylib"
   fi
 else
@@ -197,15 +177,10 @@ else
     list_shared_exports "$SHARED"
     echo "[INF] Testing dynamic linking with a test program"
 
-    if is_standard_path_pair; then
-      "$CC" "$TEST_SRC" -lzsv -o "$TEST_OUT_SHARED"
-      "$TEST_OUT_SHARED"
-    else
-      "$CC" -I"$ROOT_INCLUDEDIR" "$TEST_SRC" \
-        -L"$ROOT_LIBDIR" -lzsv -Wl,-rpath,"$ROOT_LIBDIR" \
-        -o "$TEST_OUT_SHARED"
-      "$TEST_OUT_SHARED"
-    fi
+    "$CC" -I"$ROOT_INCLUDEDIR" "$TEST_SRC" \
+      -L"$ROOT_LIBDIR" -lzsv -Wl,-rpath,"$ROOT_LIBDIR" \
+      -o "$TEST_OUT_SHARED"
+    "$TEST_OUT_SHARED"
     if command -v ldd >/dev/null 2>&1; then
       ldd "$TEST_OUT_SHARED" | grep -q 'libzsv' || fail "Sample executable is not linked to libzsv"
     fi

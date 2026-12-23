@@ -129,4 +129,4 @@ clean-asan:
 	@rm -f ${ASAN_CONFIGFILE}
 	@rm -rf /tmp/zsv-build-asan
 
-.PHONY: help build install uninstall clean check test test-asan clean-asan
+.PHONY: help build install installcheck uninstall clean check test test-asan clean-asan

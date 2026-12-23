@@ -532,7 +532,7 @@ jobs:
         PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
         CC: x86_64-w64-mingw32-gcc
         MAKE: make
-        CMP: diff --text --strip-trailing-cr --ignore-trailing-space
+        CMP: diff --text --strip-trailing-cr
         CROSS_COMPILING: yes
         SHARED_LIB_ONLY: true
         RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
@@ -547,7 +547,7 @@ jobs:
         PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
         CC: x86_64-w64-mingw32-gcc
         MAKE: make
-        CMP: diff --text --strip-trailing-cr --ignore-trailing-space
+        CMP: diff --text --strip-trailing-cr
         CROSS_COMPILING: yes
         SHARED_LIB_ONLY: no
         RUN_TESTS: true

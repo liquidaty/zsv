@@ -21,8 +21,10 @@ else
     SHAREDLIB_EXT_LINK_NAME := dylib
     LIBZSV_RUNTIME_FLAGS += -Wl,-rpath,@loader_path/../lib
   endif
+  # for test binaries outside the build tree's bin; goes before LIBZSV_RUNTIME_FLAGS so that
+  # the built library is found ahead of an installed one
   ifneq ($(strip $(LIBZSV_BUILD_DIR)),)
-    LIBZSV_RUNTIME_FLAGS += -Wl,-rpath,${LIBZSV_BUILD_DIR}
+    LIBZSV_BUILD_RPATH=-Wl,-rpath,${LIBZSV_BUILD_DIR}
   endif
   ifeq ($(UNAME_S),Linux)
     ifneq ($(strip $(VERSION)),)

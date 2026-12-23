@@ -199,8 +199,8 @@ ${LIBZSV_STATIC_BUILD}: ${ZSV_OBJ}
 	@echo Built $@
 
 ${LIBZSV_SHARED_BUILD}: zsv.c zsv_internal.c
-	@mkdir -p `dirname "$@"`
-	${CC} ${CFLAGS} ${CFLAGS_VISIBILITY_HIDDEN} -DZSV_BUILD_SHARED -DZSV_VERSION=\"${VERSION}\" -I${INCLUDE_DIR} ${ZSV_OBJ_OPTS} -shared -fPIC ${LDFLAGS} ${LIBZSV_SHARED_LINK_FLAGS} -o $@ $< -I../app/external/sqlite3
+	@mkdir -p `dirname "$@"` ${BUILD_DIR}/objs
+	${CC} ${CFLAGS} ${CFLAGS_VISIBILITY_HIDDEN} -DZSV_BUILD_SHARED -DZSV_VERSION=\"${VERSION}\" -I${INCLUDE_DIR} ${ZSV_OBJ_OPTS} -shared -fPIC ${LDFLAGS} ${LIBZSV_SHARED_LINK_FLAGS} -MMD -MP -MT $@ -MF ${BUILD_DIR}/objs/zsv_shared.d -o $@ $< -I../app/external/sqlite3
 	@echo Built $@
 
 ifeq ($(MINGW),1)
@@ -267,4 +267,4 @@ clean:
 ${BUILD_DIR}/objs/zsv.o: zsv.c zsv_internal.c
 	@mkdir -p `dirname "$@"`
 	${CC} ${CFLAGS} -DZSV_VERSION=\"${VERSION}\" -I${INCLUDE_DIR} ${ZSV_OBJ_OPTS} -MMD -MP -o $@ -c $< -I../app/external/sqlite3
--include ${BUILD_DIR}/objs/zsv.d
+-include ${BUILD_DIR}/objs/zsv.d ${BUILD_DIR}/objs/zsv_shared.d

@@ -77,7 +77,7 @@ LIBZSV_BUILD=${BUILD_DIR}/lib/libzsv.a
 LIBZSV_LINK=${LIBZSV_BUILD}
 ifeq ($(ZSV_LIB_LINK_MODE),shared)
   LIBZSV_BUILD=${BUILD_DIR}/lib/libzsv.${SHAREDLIB_EXT_LINK_NAME}
-  LIBZSV_LINK=-L${BUILD_DIR}/lib -lzsv
+  LIBZSV_LINK=-L${BUILD_DIR}/lib -lzsv ${LIBZSV_BUILD_RPATH}
 endif
 
 export TMP_DIR=${THIS_LIB_BASE}/tmp
@@ -170,8 +170,9 @@ endif
 TESTS+=test-sample-select
 endif
 
-# Security regression test - only run when not cross-compiling
-ifneq ($(CROSS_COMPILING),yes)
+# Host-compiled, library API and security regression tests: every build except one
+# cross-compiled for Windows
+ifneq ($(WIN)-$(CROSS_COMPILING),1-yes)
   TESTS+=test-vuln-cve-underflow
   TESTS+=test-overflow-error-api # host-compiled check of overflow_error via the library API
   TESTS+=test-cut-row-cells-api # host-compiled check of cut-row cells via the library API
@@ -255,7 +256,7 @@ else
   REDIRECT2=-o
   ifeq ($(WIN),1)
     # Windows programs end their output lines in \r\n
-    CMP ?= diff --text --strip-trailing-cr --ignore-trailing-space
+    CMP ?= diff --text --strip-trailing-cr
   endif
   CMP ?= cmp
   export CMP
@@ -864,6 +865,7 @@ ${TMP_DIR}/select-clean-once.csv:
 CLEAN_ONCE_ARGS="--unescape -- b a a b" "--unescape -n -- 1 2000 1 2000" "--unescape -s y" "-w -- b b" "-w -s q" \
   "-e @ -- b b" "-e @ -s q" "-W --unescape -- a a" "--unescape --sample-size 5 --seed 1 -- a a"
 CLEAN_ONCE_JOBS=$(if $(filter 1,${ZSV_NO_PARALLEL}),,$(if $(filter emcc,${CCBN}),,1))
+# STRIP_CR as well as CMP: Windows text mode writes the \r\n in a cell as \r\r\n
 test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clean-once.csv
 	@${TEST_INIT}
 	@rm -f ${TMP_DIR}/$@.out ${TMP_DIR}/$@.j*
@@ -876,7 +878,7 @@ test-select-clean-once: ${BUILD_DIR}/bin/zsv_select${EXE} ${TMP_DIR}/select-clea
 	  ${PREFIX} $< ${TMP_DIR}/$@.merge.csv --unescape --merge $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; \
 	  echo "== -W --unescape (NUL first byte) $$a" >> ${TMP_DIR}/$@.out; \
 	  ${PREFIX} $< ${TMP_DIR}/$@.nul.csv -W --unescape $$a >> ${TMP_DIR}/$@.out 2>&1 || exit 1; done) || ${TEST_FAIL}
-	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+	@${STRIP_CR} ${TMP_DIR}/$@.out | ${CMP} - expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 ifneq (${CLEAN_ONCE_JOBS},)
 	@(for a in "--unescape" "-w" "-e @"; do for j in 1 4; do \
 	  ${PREFIX} $< ${TMP_DIR}/select-clean-once.csv $$a -j $$j -n -- 2 3 2 3 > ${TMP_DIR}/$@.j$$j || exit 1; done; \
@@ -909,7 +911,7 @@ SELECT_CHUNK_ALLOC_BUILD_EXE=${SELECT_CHUNK_ALLOC_BUILD_DIR}/zsv_select${EXE}
 ${SELECT_CHUNK_ALLOC_EXE}: ${BUILD_DIR}/bin/zsv_select${EXE}
 	${PARENT_MAKE_ECHO}${MAKE} $(if $(filter 1,$(QUIET)),-s --no-print-directory) -C .. ${SELECT_CHUNK_ALLOC_BUILD_EXE} CONFIGFILE=${CONFIGFILEPATH} \
 	  DEBUG=${DEBUG} STANDALONE_PFX=${SELECT_CHUNK_ALLOC_BUILD_DIR}/zsv_ \
-	  CFLAGS_O="$(if $(filter 1,${DEBUG}),-O0,-O3) -DZSV_SELECT_TEST_CHUNK_ALLOC"
+	  CFLAGS_O="$(if $(filter 1,${DEBUG}),-O0,-O3) -DZSV_SELECT_TEST_CHUNK_ALLOC ${LIBZSV_BUILD_RPATH}"
 	@test -f "${SELECT_CHUNK_ALLOC_EXE}" || { echo "Failed to build $@"; exit 1; }
 
 # SELECT_CHUNK_ALLOC_LEAKCHK(site and chunk, args): leak-check one failing chunk allocation. A recipe line of its own

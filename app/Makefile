@@ -477,20 +477,16 @@ help:
 DESTDIR ?=
 
 install: ${ZSV}
+# Windows looks for a DLL in the executable's directory, so whenever the shared library is built,
+# install the DLL next to zsv.exe
+ifeq ($(BUILD_SHAREDLIB),1)
+ifeq ($(WIN),1)
+	cp -p ${LIBZSV_BUILD_DIR}/libzsv.dll $(BINDIR)/
+endif
+endif
 ifneq ($(DESTDIR),)
 	mkdir -p $(DESTDIR)/bin
 	cp -p `dirname $<`/* $(DESTDIR)/bin/
-endif
-# For Windows, the DLL needs to be copied to the bin directory so that zsv.exe can find it at runtime.
-# The DLL is built in the lib directory, so we copy it to bin if DESTDIR is set (for staging) or to BINDIR if not.
-ifeq ($(ZSV_LIB_LINK_MODE),shared)
-ifeq ($(WIN),1)
-ifneq ($(DESTDIR),)
-	cp -p $(DESTDIR)/lib/libzsv.dll $(DESTDIR)/bin/
-else
-	cp -p $(LIBDIR)/libzsv.dll $(BINDIR)/
-endif
-endif
 endif
 
 benchmark: ${STANDALONE_PFX}select${EXE} ${STANDALONE_PFX}count${EXE} ${STANDALONE_PFX}2tsv${EXE}
