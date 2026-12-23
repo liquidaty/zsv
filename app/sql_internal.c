@@ -86,7 +86,7 @@ int zsv_sqlite3_add_csv(struct zsv_sqlite3_db *zdb, const char *csv_filename, st
       // causing a use-after-free / double-free in zsv_sqlite3_db_delete().
       zdb->rc = create_virtual_csv_table(csv_filename, zdb->db, &zdb->err_msg, zdb->table_count, zdb->dedupe_cols,
                                          zdb->warn_dupe_rename,
-                                         !zdb->csv_cache   ? ""
+                                         !zdb->csv_cache  ? ""
                                          : zdb->in_memory ? ",cache=memory"
                                                           : ",cache=1");
       if (zdb->rc == SQLITE_OK) {
