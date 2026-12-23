@@ -128,7 +128,7 @@ typedef struct zsvTable {
   char *zFilename;                /* Name of the CSV file */
   struct zsv_opts parser_opts;    /* template; per-cursor copies set .stream */
   struct zsv_prop_handler custom_prop_handler;
-  struct zsv_csv_cache *cache;    /* indexed lookups; NULL unless created with cache=1 */
+  struct zsv_csv_cache *cache;    /* indexed lookups; NULL unless created with cache=1 or cache=memory */
 } zsvTable;
 
 struct zsvTable *zsvTable_new(const char *filename) {
@@ -167,7 +167,7 @@ typedef struct zsvCursor {
 static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab);
 static void zsvCursor_free(struct zsvCursor *cur);
 /*
- * Indexed lookups for a csv table created with cache=1.
+ * Indexed lookups for a csv table created with cache=1 or cache=memory.
  *
  * A join, or a correlated subquery, scans its inner csv table once per outer row, and each
  * scan parses the whole file. Where such a scan is constrained by `column = value`, this
@@ -191,8 +191,12 @@ static void zsvCursor_free(struct zsvCursor *cur);
  *
  * The copy keeps its temporary disk space until the table is disconnected. A statement
  * whose own sort needs that space as well can fail with "database or disk is full" where
- * it succeeds when every scan reads the file. A copy in memory is limited to
- * ZSV_CSV_CACHE_MEMORY_BYTES; one that needs more fails as a copy on a full disk does.
+ * it succeeds when every scan reads the file.
+ *
+ * Memos, and copies in memory with their indexes, share zsv_csv_cache_memory. SQLite's page
+ * cache for a copy in a file, about 2 MB each, is not counted. Where memory runs out, a memo
+ * stops growing, a slot whose index does not fit reads the file, and so does every slot of a
+ * table whose copy does not fit.
  *
  * A scan that no constraint can serve keeps reading the file. zsv_csv_cache_warn() tells
  * the user once such scans have cost about a second.
@@ -222,18 +226,17 @@ static void zsvCursor_free(struct zsvCursor *cur);
 ** of 1000 bytes no longer fits its page, and then saves no seek */
 #define ZSV_CSV_CACHE_COVER_ROW_BYTES 256
 
-/* Memory that a copy made with cache=memory may use, its indexes and their sorts included. The
-** table may take a third: an index that holds every column, and the sort that builds it, are
-** each about as large */
-#define ZSV_CSV_CACHE_MEMORY_BYTES ((sqlite3_int64)1 << 30)
+/* A copy in memory may take this share of the memory that is left when it is built: an index
+** that holds every column, and the sort that builds it, each need about as much or more */
+#define ZSV_CSV_CACHE_COPY_SHARE 3
 
-/* Size limit of a slot's memo. When it is full, it starts again if it has answered at least as
-** many lookups as it has missed, and is given up otherwise */
-#define ZSV_CSV_CACHE_MEMO_BYTES (8u << 20)
-/* The limit while no lookup has repeated, where lookups return fewer rows than
-** ZSV_CSV_CACHE_MEMO_ROWS on average: a join on a unique key repeats none, and a repeated
-** lookup of one row saves little */
-#define ZSV_CSV_CACHE_MEMO_TRIAL_BYTES (1u << 20)
+/* Size limit of a slot's memo while no lookup has repeated, where lookups return fewer rows
+** than ZSV_CSV_CACHE_MEMO_ROWS on average: a join on a unique key repeats none, and a
+** repeated lookup of one row saves little. Any other memo may take all the memory that is
+** left. A join can go through every value before it repeats one, so a memo that returns
+** several rows per lookup grows without waiting for a repeat. A memo that is full starts
+** again if it has answered at least as many lookups as it has missed, and is given up otherwise */
+#define ZSV_CSV_CACHE_MEMO_TRIAL_BYTES (1 << 20)
 #define ZSV_CSV_CACHE_MEMO_ROWS 4
 #define ZSV_CSV_CACHE_MEMO_BUCKETS 4096 /* a power of 2 */
 
@@ -250,6 +253,21 @@ static void zsvCursor_free(struct zsvCursor *cur);
 #define ZSV_CSV_CACHE_WARN_REREAD_BYTES ((sqlite3_int64)1 << 30)
 
 extern sqlite3_module CsvModule;
+
+/* Bytes that the caches of the process may keep in memory, and keep now */
+static struct {
+  sqlite3_int64 nMax;
+  sqlite3_int64 nUsed;
+} zsv_csv_cache_memory;
+
+void zsv_csv_cache_set_memory(sqlite3_int64 nByte) {
+  zsv_csv_cache_memory.nMax = nByte;
+}
+
+static sqlite3_int64 zsv_csv_cache_memory_left(void) {
+  return zsv_csv_cache_memory.nMax > zsv_csv_cache_memory.nUsed ? zsv_csv_cache_memory.nMax - zsv_csv_cache_memory.nUsed
+                                                                : 0;
+}
 
 /*
  * The rows that a slot's lookups returned, by constraint values. `a` holds entries, at offsets
@@ -288,6 +306,7 @@ struct zsv_csv_cache_slot {
   int idxNum;
   struct zsv_csv_memo *memo; /* NULL before the first lookup, and once given up */
   unsigned char memoOff;     /* the memo was given up */
+  unsigned char fileOnly;    /* its index does not fit in memory: its scans read the file */
   sqlite3_int64 nScan;     /* its scans of the file */
   sqlite3_int64 nStreamed; /* bytes that those scans parsed */
   sqlite3_int64 nLookup;
@@ -315,9 +334,13 @@ struct zsv_csv_cache {
   sqlite3_int64 nRow;               /* rows in the copy */
   sqlite3_int64 nByte;              /* bytes in the cells of the copy */
   sqlite3_int64 nScan;              /* scans of the file */
+  sqlite3_int64 nMemory;            /* its share of zsv_csv_cache_memory.nUsed: a copy in memory */
   int nCached;                      /* columns in the copy */
   int nCol;
-  int aPos[]; /* per table column: its result column in a lookup and its parameter in the build; 0 if not cached */
+  struct {
+    int iPos; /* its result column in a lookup and its parameter in the build; 0 if not cached */
+    sqlite3_int64 nByte; /* bytes in its cells of the copy */
+  } aCol[]; /* per table column */
 };
 
 /*
@@ -328,8 +351,6 @@ struct zsv_csv_cache {
  *   i     the build of an index fails
  *   r<n>  the read of the n-th row that lookups return fails
  *   c     a statement prepared after the build uses other columns
- *   m     a copy in memory may use 64 KiB
- *   o     a memo holds at most 1000 bytes
  *   w     zsv_csv_cache_warn() does not wait for ZSV_CSV_CACHE_WARN_REREAD_BYTES
  */
 static const char *zsv_csv_cache_test_points;
@@ -350,9 +371,9 @@ static int zsv_csv_cache_new(struct zsvTable *pTab, const char *zName, size_t nC
   struct stat st;
   if (stat(pTab->zFilename, &st))
     return SQLITE_OK;
-  if (!(c = sqlite3_malloc64(sizeof(*c) + nCol * sizeof(c->aPos[0]))))
+  if (!(c = sqlite3_malloc64(sizeof(*c) + nCol * sizeof(c->aCol[0]))))
     return SQLITE_NOMEM;
-  memset(c, 0, sizeof(*c) + nCol * sizeof(c->aPos[0]));
+  memset(c, 0, sizeof(*c) + nCol * sizeof(c->aCol[0]));
   c->nFileBytes = (sqlite3_int64)st.st_size;
   c->memory = memory != 0;
   c->nCol = (int)nCol; /* a declared table has at most SQLITE_MAX_COLUMN columns */
@@ -373,12 +394,16 @@ static void zsv_csv_cache_drop(struct zsv_csv_cache *c, int rc) {
   }
   sqlite3_close_v2(c->db);
   c->db = NULL;
+  zsv_csv_cache_memory.nUsed -= c->nMemory;
+  c->nMemory = 0;
   c->rcFail = rc;
 }
 
 static void zsv_csv_memo_delete(struct zsv_csv_cache_slot *slot) {
-  if (slot->memo)
+  if (slot->memo) {
+    zsv_csv_cache_memory.nUsed -= slot->memo->nAlloc;
     sqlite3_free(slot->memo->a);
+  }
   sqlite3_free(slot->memo);
   slot->memo = NULL;
 }
@@ -545,15 +570,28 @@ static struct zsv_csv_cache_slot *zsv_csv_cache_slot(struct zsv_csv_cache *c, in
   return slot;
 }
 
-/* The text that a cell must have to equal cur's i-th constraint value, or NULL if none can: a
-** value that is NULL or a blob equals no text, nor does a number unless the comparison
-** converts it to text. *pn is set to the length */
+/*
+ * Leave in each constraint value of cur the text that a cell must have to equal it, or
+ * something that is not text if no cell can equal it: a cell is text, which equals no NULL,
+ * blob or number. A comparison that has TEXT affinity converts a number to text first, but,
+ * as OP_Eq does, only one that has no text form already (replace() can return one that has).
+ */
+static void zsv_csv_cache_convert_keys(struct zsvCursor *cur) {
+  for (int i = 0; i < cur->slot->nKey; i++) {
+    Mem *v = &cur->aKey[i];
+    if (v->flags & (MEM_Int | MEM_Real | MEM_IntReal)) {
+      if (cur->slot->aKey[i].text && !(v->flags & MEM_Str))
+        sqlite3VdbeMemStringify(v, SQLITE_UTF8, 1);
+      else
+        sqlite3VdbeMemSetNull(v);
+    }
+  }
+}
+
+/* The text of cur's i-th constraint value, with its length in *pn, or NULL if no cell equals it */
 static const char *zsv_csv_cache_key_text(const struct zsvCursor *cur, int i, int *pn) {
   sqlite3_value *v = &cur->aKey[i];
-  int type = sqlite3_value_type(v);
-  const char *z = NULL;
-  if (type == SQLITE_TEXT || (type != SQLITE_NULL && type != SQLITE_BLOB && cur->slot->aKey[i].text))
-    z = (const char *)sqlite3_value_text(v);
+  const char *z = sqlite3_value_type(v) == SQLITE_TEXT ? (const char *)sqlite3_value_text(v) : NULL;
   *pn = z ? sqlite3_value_bytes(v) : 0;
   return z;
 }
@@ -598,19 +636,38 @@ static void zsv_csv_cache_warn(const struct zsv_csv_cache *c, const struct zsv_c
   sqlite3_free(warning);
 }
 
-/* Keep db and its sorts in memory, and let its tables and indexes take nByte. A sort is never larger
-** than the table that it reads */
-static int zsv_csv_cache_memory_limit(sqlite3 *db, sqlite3_int64 nByte) {
-  char *z = sqlite3_mprintf("PRAGMA temp_store=MEMORY; PRAGMA page_size=4096; PRAGMA max_page_count=%lld", nByte / 4096);
+/* Keep db and its sorts in memory, and let its tables and indexes take nByte. A sort is not
+** limited: zsv_csv_cache_index_memory() estimates it */
+static int zsv_csv_cache_limit_db(sqlite3 *db, sqlite3_int64 nByte) {
+  char *z = sqlite3_mprintf("PRAGMA temp_store=MEMORY; PRAGMA page_size=4096; PRAGMA max_page_count=%lld",
+                            nByte / 4096 + 1);
   int rc = z ? sqlite3_exec(db, z, NULL, NULL, NULL) : SQLITE_NOMEM;
   sqlite3_free(z);
   return rc;
 }
 
+/* Count the memory of c's copy, which is in memory, in zsv_csv_cache_memory */
+static void zsv_csv_cache_count_memory(struct zsv_csv_cache *c) {
+  int nNow = 0, nHigh;
+  sqlite3_db_status(c->db, SQLITE_DBSTATUS_CACHE_USED, &nNow, &nHigh, 0);
+  zsv_csv_cache_memory.nUsed += nNow - c->nMemory;
+  c->nMemory = nNow;
+}
+
+/* About how much memory an index of c's copy on nCol columns with nByte bytes of cells takes,
+** with the sort that builds it. For each row the sort allocates a header of 16 bytes and the
+** record, and the index stores the record: a byte or more per column, up to 9 for the row
+** number, and the cells */
+static sqlite3_int64 zsv_csv_cache_index_memory(const struct zsv_csv_cache *c, int nCol, sqlite3_int64 nByte) {
+  sqlite3_int64 nRecord = nByte + c->nRow * (12 + nCol);
+  return (nRecord + c->nRow * 32) + (nRecord + nRecord / 4);
+}
+
 /*
  * Copy the columns in colUsed, whose last bit stands for column 63 and every later one,
- * into table t of a new private database. Its file is temporary: SQLite creates it once the
- * copy outgrows the page cache, and deletes it on close. Column i of the csv table is c<i>,
+ * into table t of a new private database. It is in memory if c->memory is set. Otherwise it has
+ * a temporary file, which SQLite creates once the copy outgrows the page cache, and deletes on
+ * close. Column i of the csv table is c<i>,
  * with no type, so that a cell is stored as it is: text, or NULL where the row has no such
  * cell. Rows are inserted in file order, so SQLite gives each, as n, the rowid it has in
  * the csv table.
@@ -622,7 +679,6 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   sqlite3_stmt *insert = NULL;
   sqlite3_str *cols = sqlite3_str_new(NULL), *params = sqlite3_str_new(NULL);
   char *zCols, *zParams, *zCreate, *zInsert;
-  sqlite3_int64 nMaxByte = zsv_csv_cache_test_point('m') ? 64 << 10 : ZSV_CSV_CACHE_MEMORY_BYTES;
   sqlite3_int64 nRow = 0, nByte = 0;
   zsv_sigxfsz_disposition sigxfsz;
   int n = 0;
@@ -632,8 +688,8 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   memset(&cur, 0, sizeof(cur));
   cur.base.pVtab = &pTab->base;
   for (int i = 0; i < c->nCol; i++) {
-    c->aPos[i] = (c->colUsed >> (i < 63 ? i : 63)) & 1 ? ++n : 0;
-    if (c->aPos[i]) {
+    c->aCol[i].iPos = (c->colUsed >> (i < 63 ? i : 63)) & 1 ? ++n : 0;
+    if (c->aCol[i].iPos) {
       sqlite3_str_appendf(cols, ",c%d", i);
       sqlite3_str_appendall(params, ",?");
     }
@@ -651,9 +707,9 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
     rc = sqlite3_open_v2(c->memory ? ":memory:" : "", &db,
                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
   if (rc == SQLITE_OK && c->memory)
-    rc = zsv_csv_cache_memory_limit(db, nMaxByte / 3);
+    rc = zsv_csv_cache_limit_db(db, zsv_csv_cache_memory_left() / ZSV_CSV_CACHE_COPY_SHARE);
   if (rc == SQLITE_OK) {
-    /* an index build then reads its sort file instead of mapping it, which keeps it out of
+    /* where sorts use files, an index build then reads its sort file instead of mapping it, which keeps it out of
     ** the resident set */
     sqlite3_test_control(SQLITE_TESTCTRL_SORTER_MMAP, db, 0);
     rc = sqlite3_exec(db, zCreate, NULL, NULL, NULL);
@@ -664,11 +720,12 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
     rc = zsvCursor_init(&cur, pTab);
   for (; rc == SQLITE_OK && cur.parser_status == zsv_status_row; nRow++) {
     for (int i = 0; rc == SQLITE_OK && i < c->nCol; i++)
-      if (c->aPos[i]) {
+      if (c->aCol[i].iPos) {
         /* the cell stays in the parser's buffer until the next row is read */
         struct zsv_cell cell = zsv_get_cell(cur.parser, (size_t)i);
-        rc = sqlite3_bind_text64(insert, c->aPos[i], (const char *)cell.str, cell.len, SQLITE_STATIC, SQLITE_UTF8);
+        rc = sqlite3_bind_text64(insert, c->aCol[i].iPos, (const char *)cell.str, cell.len, SQLITE_STATIC, SQLITE_UTF8);
         nByte += (sqlite3_int64)cell.len;
+        c->aCol[i].nByte += (sqlite3_int64)cell.len;
       }
     if (rc == SQLITE_OK) {
       sqlite3_step(insert);
@@ -680,7 +737,7 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
   if (rc == SQLITE_OK)
     rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
   if (rc == SQLITE_OK && c->memory)
-    rc = zsv_csv_cache_memory_limit(db, nMaxByte / 3 * 2);
+    rc = zsv_csv_cache_limit_db(db, zsv_csv_cache_memory_left());
   sqlite3_finalize(insert);
   zsvCursor_free(&cur);
   if (rc == SQLITE_OK) {
@@ -689,6 +746,8 @@ static int zsv_csv_cache_build(struct zsvTable *pTab) {
     c->nRow = nRow;
     c->nByte = nByte;
     c->colCached = c->colUsed;
+    if (c->memory)
+      zsv_csv_cache_count_memory(c);
     if (zsv_csv_cache_test_point('c'))
       c->colUsed = ~c->colCached;
   } else {
@@ -717,19 +776,28 @@ static int zsv_csv_cache_is_key(const struct zsv_csv_cache_slot *slot, int iCol)
  * the row number after zCols, so that its entries for one key are in file order. Where rows
  * are short (see ZSV_CSV_CACHE_COVER_ROW_BYTES) it holds every other column of the copy
  * after that, and a lookup reads them without a seek into the table for each row. The
- * lookup names the index, so that it cannot be prepared without one.
+ * lookup names the index, so that it cannot be prepared without one. If the copy is in
+ * memory and the index does not fit there, sets slot->fileOnly and returns SQLITE_FULL.
  */
-static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const struct zsv_csv_cache_slot *slot, const char *zCols,
+static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, struct zsv_csv_cache_slot *slot, const char *zCols,
                                  sqlite3_stmt **ppStmt) {
   sqlite3_str *index = sqlite3_str_new(NULL), *params = sqlite3_str_new(NULL);
   char *zParams, *zIndex, *zSelect;
   zsv_sigxfsz_disposition sigxfsz;
+  sqlite3_int64 nByte = 0; /* bytes of cells in the index */
+  int nCol = 0;            /* its columns */
   int rc;
+  int covering = c->nByte / ZSV_CSV_CACHE_COVER_ROW_BYTES < c->nRow;
   sqlite3_str_appendf(index, "CREATE INDEX IF NOT EXISTS \"%s\" ON t(%s,n", zCols, zCols);
-  if (c->nByte / ZSV_CSV_CACHE_COVER_ROW_BYTES < c->nRow)
-    for (int i = 0; i < c->nCol; i++)
-      if (c->aPos[i] && !zsv_csv_cache_is_key(slot, i))
+  for (int i = 0; i < c->nCol; i++) {
+    int is_key = zsv_csv_cache_is_key(slot, i);
+    if (is_key || (covering && c->aCol[i].iPos)) {
+      nByte += c->aCol[i].nByte;
+      nCol++;
+      if (!is_key)
         sqlite3_str_appendf(index, ",c%d", i);
+    }
+  }
   sqlite3_str_appendall(index, ")");
   for (int i = 0; i < slot->nKey; i++)
     sqlite3_str_appendall(params, i ? ",?" : "?");
@@ -740,10 +808,16 @@ static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const struct zsv_csv_c
   rc = zParams && zIndex && zSelect ? SQLITE_OK : SQLITE_NOMEM;
   if (rc == SQLITE_OK && zsv_csv_cache_test_point('i'))
     rc = SQLITE_IOERR;
+  if (rc == SQLITE_OK && c->memory && zsv_csv_cache_index_memory(c, nCol, nByte) > zsv_csv_cache_memory_left()) {
+    slot->fileOnly = 1;
+    rc = SQLITE_FULL;
+  }
   if (rc == SQLITE_OK) {
     ZSV_SIGXFSZ_IGNORE(sigxfsz); /* as in zsv_csv_cache_build() */
     rc = sqlite3_exec(c->db, zIndex, NULL, NULL, NULL);
     ZSV_SIGXFSZ_RESTORE(sigxfsz);
+    if (c->memory)
+      zsv_csv_cache_count_memory(c);
   }
   if (rc == SQLITE_OK)
     rc = sqlite3_prepare_v2(c->db, zSelect, -1, ppStmt, NULL);
@@ -756,25 +830,31 @@ static int zsv_csv_cache_prepare(struct zsv_csv_cache *c, const struct zsv_csv_c
 /* Make room for n more bytes in slot's memo. Returns 0 if that passes its limit or memory runs out */
 static int zsv_csv_memo_reserve(struct zsv_csv_cache_slot *slot, sqlite3_uint64 n) {
   struct zsv_csv_memo *memo = slot->memo;
-  unsigned int nMax = zsv_csv_cache_test_point('o')                                             ? 1000
-                      : memo->nHit || slot->nLookupRow / ZSV_CSV_CACHE_MEMO_ROWS >= slot->nLookup ? ZSV_CSV_CACHE_MEMO_BYTES
-                                                                                                : ZSV_CSV_CACHE_MEMO_TRIAL_BYTES;
+  sqlite3_uint64 nMax = (sqlite3_uint64)zsv_csv_cache_memory_left() + memo->nAlloc;
   sqlite3_uint64 nAlloc = memo->nAlloc ? memo->nAlloc : 1024;
   unsigned char *a;
+  if (nMax >= ZSV_CSV_MEMO_NULL)
+    nMax = ZSV_CSV_MEMO_NULL - 1;
+  if (nMax > ZSV_CSV_CACHE_MEMO_TRIAL_BYTES && !memo->nHit &&
+      slot->nLookupRow / ZSV_CSV_CACHE_MEMO_ROWS < slot->nLookup)
+    nMax = ZSV_CSV_CACHE_MEMO_TRIAL_BYTES;
   if (n > nMax || memo->nUsed + n > nMax)
     return 0;
+  if (memo->nUsed + n <= memo->nAlloc)
+    return 1;
   while (nAlloc < memo->nUsed + n)
     nAlloc *= 2;
-  if (nAlloc > memo->nAlloc) {
-    if (!(a = sqlite3_realloc64(memo->a, nAlloc)))
-      return 0;
-    memo->a = a;
-    memo->nAlloc = (unsigned int)nAlloc;
-  }
+  if (nAlloc > nMax)
+    nAlloc = nMax;
+  if (!(a = sqlite3_realloc64(memo->a, nAlloc)))
+    return 0;
+  zsv_csv_cache_memory.nUsed += (sqlite3_int64)nAlloc - memo->nAlloc;
+  memo->a = a;
+  memo->nAlloc = (unsigned int)nAlloc;
   return 1;
 }
 
-/* slot's memo is full: start it again or give it up (see ZSV_CSV_CACHE_MEMO_BYTES), unless a
+/* slot's memo is full: start it again or give it up (see ZSV_CSV_CACHE_MEMO_TRIAL_BYTES), unless a
 ** cursor is reading it */
 static void zsv_csv_memo_full(struct zsv_csv_cache_slot *slot) {
   struct zsv_csv_memo *memo = slot->memo;
@@ -959,7 +1039,7 @@ static void zsv_csv_memo_column(const struct zsvCursor *cur, sqlite3_context *ct
   const struct zsv_csv_cache *c = ((struct zsvTable *)cur->base.pVtab)->cache;
   const unsigned char *a = cur->slot->memo->a + cur->memoRow;
   const unsigned int *aEnd = ((const struct zsv_csv_memo_row *)a)->aEnd;
-  int i = c->aPos[iCol] - 1;
+  int i = c->aCol[iCol].iPos - 1;
   unsigned int start = i ? aEnd[i - 1] & ~ZSV_CSV_MEMO_NULL : 0;
   if (!(aEnd[i] & ZSV_CSV_MEMO_NULL))
     sqlite3_result_text(ctx, (const char *)a + zsv_csv_memo_row_header(c) + start, (int)(aEnd[i] - start),
@@ -1003,8 +1083,8 @@ static int zsv_csv_cache_next(struct zsvCursor *cur) {
  * a memo entry or of a lookup, having built the copy first if the table had none. Returns 0 if
  * the scan must read the file. A scan without arguments always does. One with arguments does
  * until the slot's scans have parsed
- * ZSV_CSV_CACHE_RESCAN_FILES times the file, and for good once the copy has failed or the
- * slot's lookups have proved too large.
+ * ZSV_CSV_CACHE_RESCAN_FILES times the file, and for good once the copy has failed, the
+ * slot's index does not fit in memory or its lookups have proved too large.
  */
 static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *idxStr, int argc, sqlite3_value **argv,
                                 int *pRc) {
@@ -1028,7 +1108,8 @@ static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *i
   ** keep their values for the whole scan; argv itself is reused */
   assert(argv[argc - 1] == argv[0] + (argc - 1));
   cur->aKey = argv[0];
-  if (c->rcFail || !(zsv_csv_cache_test_point('e') || zsv_csv_cache_rescanned(c, slot)))
+  zsv_csv_cache_convert_keys(cur);
+  if (c->rcFail || slot->fileOnly || !(zsv_csv_cache_test_point('e') || zsv_csv_cache_rescanned(c, slot)))
     return 0;
   if (!c->db && zsv_csv_cache_build(pTab) != SQLITE_OK)
     return 0;
@@ -1057,7 +1138,8 @@ static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *i
   if (rc != SQLITE_OK) {
     sqlite3_finalize(stmt);
     zsv_csv_memo_scan_end(cur);
-    zsv_csv_cache_drop(c, rc);
+    if (!slot->fileOnly)
+      zsv_csv_cache_drop(c, rc);
     return 0;
   }
   cur->lookup = stmt;
@@ -1069,7 +1151,7 @@ static int zsv_csv_cache_filter(struct zsvCursor *cur, int idxNum, const char *i
 /* The value of table column iCol in the current row of cur's lookup: text, or NULL, as a scan of
 ** the file gives it */
 static void zsv_csv_cache_column(const struct zsvCursor *cur, sqlite3_context *ctx, int iCol) {
-  int i = ((struct zsvTable *)cur->base.pVtab)->cache->aPos[iCol];
+  int i = ((struct zsvTable *)cur->base.pVtab)->cache->aCol[iCol].iPos;
   sqlite3_result_text(ctx, (const char *)sqlite3_column_text(cur->lookup, i), sqlite3_column_bytes(cur->lookup, i),
                       SQLITE_TRANSIENT);
 }

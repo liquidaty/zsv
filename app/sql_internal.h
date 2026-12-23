@@ -70,6 +70,13 @@ void zsv_csv_cache_lookups(sqlite3 *db, int allow);
 void zsv_csv_cache_scan_order(sqlite3_stmt *stmt, sqlite3_str *out);
 
 /**
+ * Set the memory, in bytes, that the lookups of all such tables of the process may use together: the rows of
+ * earlier lookups, kept for later scans with the same values, and the copies themselves for a table created
+ * with in_memory. It is 0 until set. Not safe to call while another thread runs a statement
+ */
+void zsv_csv_cache_set_memory(sqlite3_int64 nByte);
+
+/**
  * For test builds: take the test points that `points` names by letter (listed at the function's definition)
  * in every csv table of the process. `points` must stay valid
  */

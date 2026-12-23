@@ -1816,7 +1816,7 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} ${STDIN_ERROR_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
           test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
-          test-sql-join-err test-sql-err-output test-sql-cut-row test-sql-cache
+          test-sql-join-err test-sql-err-output test-sql-cut-row test-sql-cache test-sql-join-memory
 
 # min()/max() keep their best value across rows, so a cell must outlive the
 # parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
@@ -1897,6 +1897,28 @@ test-sql-dupcol-msg: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  grep -q 'duplicate column name "a" at columns 1 and 3' ${TMP_DIR}/$@.out \
 	    && [ "$$rc" -ne 0 ] && [ "$$rc" -lt 128 ] && ${TEST_PASS} || ${TEST_FAIL}
 
+# --join-memory takes a size, and takes precedence over ZSV_JOIN_MEMORY; an invalid size of either is an error.
+# A program that runs under ${RC_PREFIX} (wasm) does not see the variable
+test-sql-join-memory: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a\n1\n' > ${TMP_DIR}/$@.csv
+	@rm -f ${TMP_DIR}/$@.out; ok=1; \
+	  limit() { ${RC_PREFIX} $< -v "$$@" ${TMP_DIR}/$@.csv 'select * from data' 2>&1 | grep 'join memory limit' >> ${TMP_DIR}/$@.out; }; \
+	  limit; limit --memory; limit --join-memory 0; limit --join-memory 1000; limit --memory --join-memory 3k; \
+	  limit --join-memory 2G; \
+	  if [ -z "${RC_PREFIX}" ]; then \
+	    (ZSV_JOIN_MEMORY=5M; export ZSV_JOIN_MEMORY; limit; limit --join-memory 7); \
+	    ZSV_JOIN_MEMORY=5X $< ${TMP_DIR}/$@.csv 'select * from data' > ${TMP_DIR}/$@.err 2>&1 && ok=0; \
+	    grep -q 'Invalid ZSV_JOIN_MEMORY value (5X)' ${TMP_DIR}/$@.err || ok=0; \
+	  else \
+	    printf 'join memory limit: %s bytes\n' 5242880 7 >> ${TMP_DIR}/$@.out; \
+	  fi; \
+	  for bad in x -1 K 1KB 1T 99999999999999999999; do \
+	    ${RC_PREFIX} $< --join-memory $$bad ${TMP_DIR}/$@.csv 'select * from data' > ${TMP_DIR}/$@.err 2>&1 && ok=0; \
+	    grep -q 'Invalid --join-memory value' ${TMP_DIR}/$@.err || ok=0; \
+	  done; \
+	  [ $$ok = 1 ] && ${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
 # F7 G1/G2: duplicate input columns are auto-disambiguated by DEFAULT (no flag) ->
 # exit 0, header BV_NUM,name,amount,BV_NUM_2, and exactly ONE 'auto-renamed' stderr line.
 test-sql-dupcol-default: ${BUILD_DIR}/bin/zsv_sql${EXE}
@@ -1962,8 +1984,8 @@ SQL_CACHE_FIXTURES=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv ${TMP
   ${TMP_DIR}/sql-cache-eb.csv ${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv \
   ${TMP_DIR}/sql-cache-case.csv ${TMP_DIR}/sql-cache-case2.csv ${TMP_DIR}/sql-cache-wide.csv \
   ${TMP_DIR}/sql-cache-quarter.csv ${TMP_DIR}/sql-cache-longp.csv ${TMP_DIR}/sql-cache-like-long.sql \
-  ${TMP_DIR}/sql-cache-big.csv ${TMP_DIR}/sql-cache-limit.csv ${TMP_DIR}/sql-cache-pad190.csv \
-  ${TMP_DIR}/sql-cache-pad290.csv
+  ${TMP_DIR}/sql-cache-lim.csv ${TMP_DIR}/sql-cache-hash.csv ${TMP_DIR}/sql-cache-big.csv \
+  ${TMP_DIR}/sql-cache-limit.csv ${TMP_DIR}/sql-cache-pad190.csv ${TMP_DIR}/sql-cache-pad290.csv
 
 # k repeats 3 times in 30 rows; n is the row number
 ${TMP_DIR}/sql-cache-d1.csv:
@@ -2046,6 +2068,16 @@ ${TMP_DIR}/sql-cache-like-long.sql:
 	@mkdir -p ${TMP_DIR}
 	@awk 'BEGIN{printf "select a.k, b.k from data a join data2 b on b.m like \047"; for(i=0;i<50001;i++) printf "x"; print "\047 and b.k = a.k || \047x\047"}' > $@
 
+# the copy and the index of b fit the limit, and the index of c does not: c reads the file, and b keeps its lookups
+${TMP_DIR}/sql-cache-lim.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "k,g,i"; for(i=0;i<600;i++) printf "k%d,g%d,%d\n", i%200, i%150, i}' > $@
+
+# two values with the same length and the same hash (FNV-1a, 32 bits)
+${TMP_DIR}/sql-cache-hash.csv:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN{print "k,v"; for(i=1;i<=12;i++) printf "%s,%d\n", (i%6==1 ? "declinate" : (i%6==2 ? "macallums" : "k" i)), i}' > $@
+
 # 40000 rows, over 1 MiB
 ${TMP_DIR}/sql-cache-big.csv:
 	@mkdir -p ${TMP_DIR}
@@ -2076,11 +2108,12 @@ SQL_CACHE_TESTS=test-sql-cache-join test-sql-cache-schema-name test-sql-cache-se
   test-sql-cache-two-keys test-sql-cache-correlated test-sql-cache-not-exists test-sql-cache-short-limit \
   test-sql-cache-exists-early-exit test-sql-cache-low-selectivity test-sql-cache-quarter-of-rows \
   test-sql-cache-recursive test-sql-cache-plan-guard test-sql-cache-plan-guard-same-alias test-sql-cache-memory \
-  test-sql-cache-wide test-sql-cache-warn-fast
+  test-sql-cache-join-memory-0 test-sql-cache-wide test-sql-cache-warn-fast
 SQL_CACHE_POINT_TESTS=test-sql-cache-numeric-subquery test-sql-cache-blob-value test-sql-cache-null-value \
   test-sql-cache-like-escape test-sql-cache-like-pattern-column test-sql-cache-like-pattern-long \
-  test-sql-cache-like test-sql-cache-repeat test-sql-cache-repeat-two-keys test-sql-cache-repeat-full \
-  test-sql-cache-repeat-restart test-sql-cache-repeat-incomplete test-sql-cache-number-no-conversion \
+  test-sql-cache-like test-sql-cache-number-with-text test-sql-cache-memory-limit-index test-sql-cache-repeat \
+  test-sql-cache-repeat-two-keys test-sql-cache-repeat-full test-sql-cache-repeat-restart \
+  test-sql-cache-repeat-hash test-sql-cache-repeat-incomplete test-sql-cache-number-no-conversion \
   test-sql-cache-build-fails test-sql-cache-index-fails test-sql-cache-read-fails \
   test-sql-cache-read-fails-mid-scan test-sql-cache-read-fails-later test-sql-cache-stale-columns \
   test-sql-cache-memory-limit test-sql-cache-warn test-sql-cache-warn-join test-sql-cache-warn-short-loop \
@@ -2286,11 +2319,27 @@ test-sql-cache-memory: SQL_CACHE_ARGS=--memory ${TMP_DIR}/sql-cache-d1.csv ${TMP
 test-sql-cache-memory: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
 test-sql-cache-memory: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22, repeated 12;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
+# a number that has a text form as well, from replace(): it compares as a number, and none equals a cell
+test-sql-cache-number-with-text: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-number-with-text: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-num.csv ${TMP_DIR}/sql-cache-num.csv
+test-sql-cache-number-with-text: SQL_CACHE_SQL=select s.n, typeof(s.n), b.k, b.w from (select replace(cast(k as integer), '', '') as n from data limit 100) s left join data2 b on b.k = s.n
+test-sql-cache-number-with-text: SQL_CACHE_REPORT=data2: file scans 1, rows cached 10, lookups 10, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+# --join-memory 0 keeps no rows, and the copy, in a file, is still used
+test-sql-cache-join-memory-0: SQL_CACHE_ARGS=--join-memory 0 ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-join-memory-0: SQL_CACHE_SQL=select a.k, a.n, b.w from data a join data2 b on a.k = b.k
+test-sql-cache-join-memory-0: SQL_CACHE_REPORT=data2: file scans 9, rows cached 40, lookups 22, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+test-sql-cache-memory-limit-index: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-memory-limit-index: SQL_CACHE_ARGS=--join-memory 92K --memory ${TMP_DIR}/sql-cache-lim.csv
+test-sql-cache-memory-limit-index: SQL_CACHE_SQL=select count(*), max(c.i) from data a join data b on b.k = a.k join data c on c.g = b.g
+test-sql-cache-memory-limit-index: SQL_CACHE_REPORT=data: file scans 1802, rows cached 600, lookups 600, repeated 400;
+
 # the rows of a lookup are kept for later scans with the same values: a value with no row, NULL cells, two keys
 test-sql-cache-repeat: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-repeat: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-short.csv ${TMP_DIR}/sql-cache-short2.csv
-test-sql-cache-repeat: SQL_CACHE_SQL=select a.rowid, b.rowid, b.k, b.w, typeof(b.w) from data a, data c left join data2 b on b.k = a.k
-test-sql-cache-repeat: SQL_CACHE_REPORT=data2: file scans 1, rows cached 13, lookups 144, repeated 138;data: file scans 13, rows cached 0, lookups 0, repeated 0;
+test-sql-cache-repeat: SQL_CACHE_SQL=select a.rowid, b.rowid, b.k, b.v, typeof(b.v), typeof(b.u) from data a, data2 c left join data b on b.k = a.k
+test-sql-cache-repeat: SQL_CACHE_REPORT=data2: file scans 12, rows cached 0, lookups 0, repeated 0;data: file scans 2, rows cached 12, lookups 156, repeated 150;
 
 test-sql-cache-repeat-two-keys: SQL_CACHE_POINTS=--test-csv-cache e
 test-sql-cache-repeat-two-keys: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
@@ -2298,15 +2347,20 @@ test-sql-cache-repeat-two-keys: SQL_CACHE_SQL=select a.n, b.id, b.w from data a,
 test-sql-cache-repeat-two-keys: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 690, repeated 660;data: file scans 31, rows cached 0, lookups 0, repeated 0;
 
 # rows that do not fit are not kept: the store is given up if few values have repeated, and starts again otherwise
-test-sql-cache-repeat-full: SQL_CACHE_POINTS=--test-csv-cache eo
-test-sql-cache-repeat-full: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
-test-sql-cache-repeat-full: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.j = 'j' || (a.n % 6)
+test-sql-cache-repeat-full: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-repeat-full: SQL_CACHE_ARGS=--join-memory 1000 ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-repeat-full: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.j = 'j' || (case when cast(a.n as integer) < 6 then a.n % 6 else 0 end)
 test-sql-cache-repeat-full: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 30, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
-test-sql-cache-repeat-restart: SQL_CACHE_POINTS=--test-csv-cache eo
-test-sql-cache-repeat-restart: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
-test-sql-cache-repeat-restart: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.j = 'j' || (case when cast(a.n as integer) < 15 then 0 else a.n % 6 end)
-test-sql-cache-repeat-restart: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 30, repeated 15;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+test-sql-cache-repeat-restart: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-repeat-restart: SQL_CACHE_ARGS=--join-memory 1000 ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-d2.csv
+test-sql-cache-repeat-restart: SQL_CACHE_SQL=select a.n, b.id, b.w from data a join data2 b on b.j = 'j' || (case when cast(a.n as integer) < 15 then 0 when cast(a.n as integer) < 21 then a.n % 6 else 1 end)
+test-sql-cache-repeat-restart: SQL_CACHE_REPORT=data2: file scans 1, rows cached 40, lookups 30, repeated 23;data: file scans 1, rows cached 0, lookups 0, repeated 0;
+
+test-sql-cache-repeat-hash: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-repeat-hash: SQL_CACHE_ARGS=${TMP_DIR}/sql-cache-hash.csv
+test-sql-cache-repeat-hash: SQL_CACHE_SQL=select a.v, b.k, b.v from data a join data b on b.k = a.k
+test-sql-cache-repeat-hash: SQL_CACHE_REPORT=data: file scans 2, rows cached 12, lookups 12, repeated 2;
 
 # the limit ends the scan before the lookup has returned every row, so its rows are not kept
 test-sql-cache-repeat-incomplete: SQL_CACHE_POINTS=--test-csv-cache e
@@ -2358,8 +2412,8 @@ test-sql-cache-stale-columns: SQL_CACHE_SQL=select a.k, a.n, b.w from data a joi
 test-sql-cache-stale-columns: SQL_CACHE_REPORT=data2: file scans 31, rows cached 40, lookups 0, repeated 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
 # a copy that passes the memory limit fails, and the scans read the file
-test-sql-cache-memory-limit: SQL_CACHE_POINTS=--test-csv-cache em
-test-sql-cache-memory-limit: SQL_CACHE_ARGS=--memory ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-big.csv
+test-sql-cache-memory-limit: SQL_CACHE_POINTS=--test-csv-cache e
+test-sql-cache-memory-limit: SQL_CACHE_ARGS=--join-memory 64K --memory ${TMP_DIR}/sql-cache-d1.csv ${TMP_DIR}/sql-cache-big.csv
 test-sql-cache-memory-limit: SQL_CACHE_SQL=select a.n, b.pad from data a join data2 b on b.id = a.n
 test-sql-cache-memory-limit: SQL_CACHE_REPORT=data2: file scans 31, cache failed (database or disk is full), lookups 0;data: file scans 1, rows cached 0, lookups 0, repeated 0;
 
