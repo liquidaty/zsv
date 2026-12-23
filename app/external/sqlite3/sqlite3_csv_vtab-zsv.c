@@ -49,6 +49,7 @@ SQLITE_EXTENSION_INIT1
 #include <ctype.h>
 #include <stdio.h>
 #include <limits.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <zsv.h>
 #include <zsv/utils/string.h>
@@ -56,6 +57,28 @@ SQLITE_EXTENSION_INIT1
 #include <zsv/utils/prop.h>
 #include <zsv/utils/signal.h>
 #include "sqlite3_csv_vtab-mem.c"
+
+/*
+ * A write that would take a file past the process's file size limit (RLIMIT_FSIZE) raises
+ * SIGXFSZ, which by default ends the process. ZSV_SIGXFSZ_IGNORE(saved) ignores the signal,
+ * so that the write fails with EFBIG, and stores its previous disposition in `saved`;
+ * ZSV_SIGXFSZ_RESTORE(saved) sets that again with signal(), so a handler that was installed
+ * with sigaction() loses its flags and mask. Both do nothing on a platform without the
+ * signal, and on wasi, where signal() needs the emulation library at link time. The
+ * disposition belongs to the whole process: use the pair where no other thread depends on it.
+ *
+ * Defined here because a build that copies this file may use installed zsv headers of an
+ * earlier version
+ */
+#if defined(SIGXFSZ) && !defined(__wasi__)
+typedef void (*zsv_sigxfsz_disposition)(int);
+#define ZSV_SIGXFSZ_IGNORE(saved) ((saved) = signal(SIGXFSZ, SIG_IGN))
+#define ZSV_SIGXFSZ_RESTORE(saved) ((void)((saved) != SIG_ERR && signal(SIGXFSZ, (saved)) == SIG_ERR))
+#else
+typedef int zsv_sigxfsz_disposition;
+#define ZSV_SIGXFSZ_IGNORE(saved) ((saved) = 0)
+#define ZSV_SIGXFSZ_RESTORE(saved) ((void)(saved))
+#endif
 
 #ifndef SQLITE_OMIT_VIRTUALTABLE
 
