@@ -1,0 +1,2 @@
+count(*),sum(length(b.pad))
+30,5850

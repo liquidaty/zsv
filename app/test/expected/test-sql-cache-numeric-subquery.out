@@ -1,0 +1,16 @@
+n,typeof(s.n),k,w
+05,text,5,w1
+05,text,05,w2
+05,text,5.0,w3
+05,text, 5,w4
+05,text,5e0,w5
+05,text,+5,w7
+5,text,5,w1
+5,text,05,w2
+5,text,5.0,w3
+5,text, 5,w4
+5,text,5e0,w5
+5,text,+5,w7
+abc,text,abc,w8
+2.0,text,2,w9
+2.0,text,2.0,w10

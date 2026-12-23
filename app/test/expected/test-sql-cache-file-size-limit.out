@@ -1,0 +1,2 @@
+count(*),max(b.pad)
+30,padding text 0000029

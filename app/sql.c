@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <ctype.h>
 #include <sys/stat.h>
 // #include <sqlite3.h>
 #include "external/sqlite3/sqlite3.h"
@@ -26,6 +27,12 @@
 #include "sql_authorizer.h"
 
 #include <unistd.h> // unlink
+
+// memory that lookups may keep, see zsv_csv_cache_set_memory(): the environment variable that sets it when
+// --join-memory does not, and the bytes when neither does, without and with --memory
+#define ZSV_SQL_JOIN_MEMORY_ENV "ZSV_JOIN_MEMORY"
+#define ZSV_SQL_JOIN_MEMORY_DEFAULT ((sqlite3_int64)64 << 20)
+#define ZSV_SQL_JOIN_MEMORY_IN_MEMORY ((sqlite3_int64)1 << 30)
 
 #ifndef STRING_LIST
 #define STRING_LIST
@@ -52,6 +59,8 @@ const char *zsv_sql_usage_msg[] = {
   "Loads your CSV file into a table named 'data', then runs your sql, which must be a single",
   "statement that starts with 'select '.",
   "If multiple files are specified, tables will be named data, data2, data3, ...",
+  "A join, or a correlated subquery, that reads a file again for each outer row to find the rows with",
+  "equal values may copy the columns it uses to temporary disk space, and look the rows up there instead.",
   "",
   "Options:",
   "  --join-indexes <n1...>: specify one or more column names to join multiple files by",
@@ -62,7 +71,13 @@ const char *zsv_sql_usage_msg[] = {
   "  -b                    : output with BOM",
   "  -C,--max-cols <n>     : change the maximum allowable columns. must be > 0 and < 2000",
   "  -o <filename>         : filename to save output to",
-  "  --memory              : use in-memory instead of temporary db (see https://www.sqlite.org/inmemorydb.html)",
+  "  --memory              : use in-memory instead of temporary db (see https://www.sqlite.org/inmemorydb.html).",
+  "                          A copy that a join or subquery makes is kept in memory as well",
+  "  --join-memory <size>  : memory that joins and subqueries may use, all together, to keep rows they look up",
+  "                          again: a number of bytes, or a number followed by K, M or G. With --memory, this",
+  "                          includes the copies. A lower limit can make a query slower, and does not change its",
+  "                          output. Defaults to environment variable " ZSV_SQL_JOIN_MEMORY_ENV " or, if that is not",
+  "                          set, to 64M, or 1G with --memory",
   "  --error-on-duplicate-columns : fail (non-zero exit) if the input has duplicate column names,",
   "                          instead of auto-disambiguating them (a, a_2, a_3, ...). Column-name",
   "                          comparison is case-insensitive",
@@ -122,6 +137,80 @@ static char is_select_sql(const char *s) {
                                                         (const unsigned char *)s, strlen("select "));
 }
 
+/*
+ * The plan of the statement that `eqp` explains, as text: the detail of each row of EXPLAIN QUERY PLAN up to
+ * " VIRTUAL TABLE INDEX" (what follows is the csv table's own choice of lookup), then the order in which the
+ * statement starts its virtual table scans, which tells apart two loops that the rows describe alike.
+ * Returns NULL if the statement does not compile or memory runs out. Free the text with sqlite3_free()
+ */
+static char *zsv_sql_plan(sqlite3 *db, const char *eqp) {
+  sqlite3_stmt *stmt = NULL;
+  sqlite3_str *plan = sqlite3_str_new(db);
+  int rc = sqlite3_prepare_v2(db, eqp, -1, &stmt, NULL);
+  while (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+    const char *detail = (const char *)sqlite3_column_text(stmt, 3);
+    const char *cut = detail ? strstr(detail, " VIRTUAL TABLE INDEX") : NULL;
+    if (!detail)
+      rc = SQLITE_NOMEM;
+    else
+      sqlite3_str_appendf(plan, "%.*s\n", cut ? (int)(cut - detail) : (int)strlen(detail), detail);
+  }
+  if (stmt && rc == SQLITE_OK && (rc = sqlite3_reset(stmt)) == SQLITE_OK) // sqlite3_reset: the last step's result
+    zsv_csv_cache_scan_order(stmt, plan);
+  sqlite3_finalize(stmt);
+  char *text = sqlite3_str_finish(plan);
+  if (rc != SQLITE_OK) {
+    sqlite3_free(text);
+    text = NULL;
+  }
+  return text;
+}
+
+/*
+ * Allow index lookups on the csv tables (see zsv_csv_cache_lookups()) if `sql` has the same plan with them
+ * as without: the same loops, nested in the same order, so that it returns the same rows in the same order.
+ * Otherwise, and when either plan cannot be read, the statement runs without lookups
+ */
+static void zsv_sql_allow_csv_lookups(sqlite3 *db, const char *sql, char verbose) {
+  char *eqp = sqlite3_mprintf("EXPLAIN QUERY PLAN %s", sql);
+  char *plan = eqp ? zsv_sql_plan(db, eqp) : NULL;
+  if (plan) {
+    zsv_csv_cache_lookups(db, 1);
+    char *lookup_plan = zsv_sql_plan(db, eqp);
+    if (!lookup_plan || strcmp(plan, lookup_plan)) {
+      zsv_csv_cache_lookups(db, 0);
+      if (verbose && lookup_plan)
+        fprintf(stderr, "csv lookups off: the query plan differs with them\n");
+    }
+    sqlite3_free(lookup_plan);
+  }
+  sqlite3_free(plan);
+  sqlite3_free(eqp);
+}
+
+/*
+ * Set *out to the size that `s`, the value of `name`, gives: digits, then optionally K, M or G for a power of
+ * 1024. Returns non-zero, after printing an error, if it is invalid
+ */
+static int zsv_sql_parse_size(const char *name, const char *s, sqlite3_int64 *out) {
+  static const char units[] = "KMG";
+  const sqlite3_int64 max = (sqlite3_int64)1 << 50;
+  size_t digits = strspn(s, "0123456789");
+  const char *unit = s[digits] ? strchr(units, toupper((unsigned char)s[digits])) : NULL;
+  int valid = digits > 0 && (!s[digits] || (unit && !s[digits + 1]));
+  sqlite3_int64 n = 0;
+  for (size_t i = 0; valid && i < digits; i++)
+    valid = (n = n * 10 + (s[i] - '0')) <= max;
+  for (int i = unit ? (int)(unit - units) + 1 : 0; valid && i > 0; i--)
+    valid = (n *= 1024) <= max;
+  if (!valid) {
+    fprintf(stderr, "Invalid %s value (%s): must be a number of bytes, or a number followed by K, M or G\n", name, s);
+    return 1;
+  }
+  *out = n;
+  return 0;
+}
+
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *opts,
                                struct zsv_prop_handler *custom_prop_handler) {
   /**
@@ -137,6 +226,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   else {
     struct zsv_sql_data data = {0};
     const char *my_sql = NULL;
+    const char *join_memory = NULL;
+    sqlite3_int64 join_memory_bytes = 0;
     struct string_list **next_input_filename = &data.more_input_filenames;
 
     struct zsv_csv_writer_options writer_opts = zsv_writer_get_default_opts();
@@ -203,6 +294,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         writer_opts.output_path = zsv_next_arg(++arg_i, argc, argv, &err);
       else if (!strcmp(arg, "--memory"))
         data.in_memory = 1;
+      else if (!strcmp(arg, "--join-memory")) {
+        if ((join_memory = zsv_next_arg(++arg_i, argc, argv, &err)))
+          err = zsv_sql_parse_size(arg, join_memory, &join_memory_bytes);
+      }
+#ifdef ZSV_SQL_TEST_CSV_CACHE // test builds only (app/test/Makefile)
+      else if (!strcmp(arg, "--test-csv-cache"))
+        zsv_csv_cache_test(zsv_next_arg(++arg_i, argc, argv, &err));
+#endif
       else if (!strcmp(arg, "--rename-duplicate-columns"))
         data.rename_dup_cols = 1;
       else if (!strcmp(arg, "--error-on-duplicate-columns"))
@@ -239,6 +338,18 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         err = 1;
         fprintf(stderr, "Unrecognized option: %s\n", arg);
       }
+    }
+
+    if (!err && !join_memory) {
+      if ((join_memory = getenv(ZSV_SQL_JOIN_MEMORY_ENV)) && *join_memory)
+        err = zsv_sql_parse_size(ZSV_SQL_JOIN_MEMORY_ENV, join_memory, &join_memory_bytes);
+      else
+        join_memory_bytes = data.in_memory ? ZSV_SQL_JOIN_MEMORY_IN_MEMORY : ZSV_SQL_JOIN_MEMORY_DEFAULT;
+    }
+    if (!err) {
+      zsv_csv_cache_set_memory(join_memory_bytes);
+      if (opts->verbose)
+        fprintf(stderr, "join memory limit: %lld bytes\n", (long long)join_memory_bytes);
     }
 
     if (!err && data.rename_dup_cols && data.error_on_dup_cols) {
@@ -315,6 +426,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
         .in_memory = data.in_memory,
         .dedupe_cols = dedupe,
         .warn_dupe_rename = dedupe, // non-interactive: emit one-line rename summary on stderr
+        .csv_cache = 1,
       };
       struct zsv_sqlite3_db *zdb = zsv_sqlite3_db_new(&dbopts);
       if (!zdb)
@@ -436,6 +548,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           if (stmt)
             sqlite3_finalize(stmt);
         }
+
+        if (zdb->rc == SQLITE_OK && !err && my_sql)
+          zsv_sql_allow_csv_lookups(zdb->db, my_sql, opts->verbose);
 
         if (zdb->rc == SQLITE_OK && !err && my_sql) {
           sqlite3_stmt *stmt = NULL;

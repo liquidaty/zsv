@@ -1,0 +1,10 @@
+k,v,k,w
+abc,1,abc,x1
+abc,1,abc ,x3
+ABC,2,ABC,x2
+abc ,4,abc,x1
+abc ,4,abc ,x3
+XYZ,6,XYZ,x4
+q,8,q,x5
+abc,10,abc,x1
+abc,10,abc ,x3
