@@ -102,6 +102,7 @@ typedef struct zsvTable {
   char *zFilename;                /* Name of the CSV file */
   struct zsv_opts parser_opts;    /* template; per-cursor copies set .stream */
   struct zsv_prop_handler custom_prop_handler;
+  struct zsv_csv_cache *cache;    /* indexed lookups; NULL unless created with cache=1 */
 } zsvTable;
 
 struct zsvTable *zsvTable_new(const char *filename) {
@@ -127,9 +128,15 @@ typedef struct zsvCursor {
   sqlite3_vtab_cursor base;       /* Base class.  Must be first */
   FILE *stream;                   /* this cursor's own handle on the CSV file */
   zsv_parser parser;
-  enum zsv_status parser_status;
+  enum zsv_status parser_status;  /* zsv_status_row while the scan is on a row */
   sqlite_int64 rowCount;
+  struct zsv_csv_cache_slot *slot; /* the constrained scan this is, if any */
+  sqlite3_stmt *lookup;           /* the scan reads this instead of the file */
 } zsvCursor;
+
+static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab);
+static void zsvCursor_free(struct zsvCursor *cur);
+#include "sqlite3_csv_vtab-cache.c"
 
 /*
 ** The xConnect and xCreate methods do the same thing, but they must be
@@ -147,6 +154,8 @@ static int zsvtabCreate(
 
 static void zsvTable_delete(struct zsvTable *z) {
   if(z) {
+    if(z->cache)
+      zsv_csv_cache_delete(z->cache, z->parser_opts.verbose);
     sqlite3_free(z->zFilename);
     sqlite3_free(z);
   }
@@ -155,6 +164,8 @@ static void zsvTable_delete(struct zsvTable *z) {
 /* Release a cursor's parser and file handle. Idempotent: safe to call on a
 ** partially-initialized or already-freed cursor. */
 static void zsvCursor_free(struct zsvCursor *cur) {
+  if(cur->slot)
+    zsv_csv_cache_scan_end(cur);
   if(cur->parser) {
     zsv_delete(cur->parser);
     cur->parser = NULL;
@@ -207,6 +218,8 @@ static int zsvCursor_check(struct zsvCursor *cur) {
 /* Open a fresh parser for this cursor, positioned at the first data row.
 ** Skips the header row exactly as zsvtabConnect does when building the schema. */
 static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
+  if(pTab->cache)
+    pTab->cache->nScan++;
   if(zsvOpenParser(pTab, &cur->stream, &cur->parser) != SQLITE_OK)
     return SQLITE_ERROR;
   if((cur->parser_status = zsv_next_row(cur->parser)) != zsv_status_row) /* header */
@@ -352,6 +365,9 @@ done:
 /**
  * Parameters:
  *    filename=FILENAME          Name of file containing CSV content
+ *    cache=1                    Let repeated scans constrained by column = value
+ *                               read an indexed copy of the rows, once
+ *                               zsv_csv_cache_lookups() allows it
  *
  * The number of columns in the first row of the input file determines the
  * column names and column count
@@ -366,15 +382,16 @@ static int zsvtabConnect(
   (void)(_pAux);
   zsvTable pTmp = { 0 };
   int rc = SQLITE_OK;        /* Result code from this routine */
-  #define ZSVTABCONNECT_PARAM_MAX 3
+  #define ZSVTABCONNECT_PARAM_MAX 4
   static const char *azParam[ZSVTABCONNECT_PARAM_MAX] = {
-     "filename", "dedupe", "warn_renames"
+     "filename", "dedupe", "warn_renames", "cache"
   };
   char *azPValue[ZSVTABCONNECT_PARAM_MAX]; /* Parameter values */
   memset(azPValue, 0, sizeof(azPValue));
 # define CSV_FILENAME     (azPValue[0])
 # define CSV_DEDUPE       (azPValue[1])
 # define CSV_WARN_RENAMES (azPValue[2])
+# define CSV_CACHE        (azPValue[3])
 
   char *schema = NULL;
   zsvTable *pNew = NULL;
@@ -456,6 +473,9 @@ static int zsvtabConnect(
     asprintf(&errmsg, "bad schema: '%s' - %s", schema, sqlite3_errmsg(db));
     goto zsvtab_connect_error;
   }
+  if(CSV_CACHE && atoi(CSV_CACHE) != 0
+     && zsv_csv_cache_new(pNew, argv[2], zsv_cell_count(hdr_parser)) != SQLITE_OK)
+    goto zsvtab_connect_oom;
   for(unsigned int i=0; i<sizeof(azPValue)/sizeof(azPValue[0]); i++) {
     sqlite3_free(azPValue[i]);
   }
@@ -496,17 +516,18 @@ zsvtab_connect_error:
 }
 
 /*
-** Only a forward full table scan is supported.  xBestIndex is mostly
-** a no-op.  If CSVTEST_FIDX is set, then the presence of equality
-** constraints lowers the estimated cost, which is fiction, but is useful
-** for testing certain kinds of virtual table behavior.
+** A forward full table scan, which is the only plan of a table without a
+** cache. One with a cache may also use column = value constraints (see
+** zsv_csv_cache_best_index).
 */
 static int zsvtabBestIndex(
   sqlite3_vtab *tab,
   sqlite3_index_info *pIdxInfo
 ){
-  (void)(tab);
+  zsvTable *pTab = (zsvTable*)tab;
   pIdxInfo->estimatedCost = 1000000;
+  if(pTab->cache)
+    zsv_csv_cache_best_index(pTab->cache, pIdxInfo);
   return SQLITE_OK;
 }
 
@@ -541,22 +562,22 @@ static int zsvtabClose(sqlite3_vtab_cursor *cur){
 }
 
 /*
-** Only a full table scan is supported.  So xFilter simply (re)opens this
-** cursor's own parser at the start of the file.
+** A scan with arguments (the values of the constraints that xBestIndex
+** used) reads the rows that have those values from the table's cache when
+** it can. Any other scan (re)opens this cursor's own parser at the start
+** of the file.
 */
 static int zsvtabFilter(
   sqlite3_vtab_cursor *pVtabCursor,
   int idxNum, const char *idxStr,
   int argc, sqlite3_value **argv
 ){
-  (void)(idxNum);
-  (void)(idxStr);
-  (void)(argc);
-  (void)(argv);
   struct zsvCursor *pCur = (struct zsvCursor*)pVtabCursor;
   zsvTable *pTab = (zsvTable*)pVtabCursor->pVtab;
 
   zsvCursor_free(pCur); // discard any prior scan (xFilter may be called repeatedly)
+  if(argc && pTab->cache && zsv_csv_cache_lookup(pCur, idxNum, idxStr, argc, argv))
+    return zsv_csv_cache_next(pCur); // to the first row
   int rc = zsvCursor_init(pCur, pTab);
   if(rc != SQLITE_OK)
     zsvCursor_free(pCur);
@@ -570,6 +591,8 @@ static int zsvtabFilter(
 */
 static int zsvtabNext(sqlite3_vtab_cursor *cur){
   struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  if(pCur->lookup)
+    return zsv_csv_cache_next(pCur);
   pCur->parser_status = zsv_next_row(pCur->parser);
   pCur->rowCount++;
   return zsvCursor_check(pCur);
@@ -594,6 +617,10 @@ static int zsvtabColumn(
   int i                       /* Which column to return */
 ){
   struct zsvCursor *pCur = (struct zsvCursor*)cur;
+  if(pCur->lookup) {
+    zsv_csv_cache_column(pCur, ctx, i);
+    return SQLITE_OK;
+  }
   struct zsv_cell c = zsv_get_cell(pCur->parser, i);
   // the cell points into the parser buffer, which a later row overwrites, and
   // SQLite may hold the value across rows (e.g. min()/max()), so it must copy

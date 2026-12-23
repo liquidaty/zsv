@@ -1,0 +1,2 @@
+count(*),max(b.w),min(c.z)
+2325,w9,z0
