@@ -13,6 +13,8 @@ l                         right                     Move right one column
 <down>                    down                      Move down one row
 <left>                    left                      Move left one column
 <right>                   right                     Move right one column
+<tab>                     right                     Move right one column
+<shift><tab>              left                      Move left one column
 <ctrl>d                   pagedown                  Move down one page
 <ctrl>u                   pageup                    Move up one page
 <page up>                 pagedown                  Move down one page
@@ -32,9 +34,7 @@ F                         filtercol                 Filter on this column
 ^J                        <Enter>                   Follow hyperlink (if any)
 ^M                        <Enter>                   Follow hyperlink (if any)
 v                         pivot                     Group rows by the column
-V                         pivotexpr                 Group rows with group-by
+V                         pivotexpr                 Group rows by a SQL expre
                           where                     Filter by sql expression
                           errors                    Show errors (if any)
-                          errors-clear              Clear any/all errors
-                          compare                   Highlight differences bet
 <esc> to exit help Key(s)

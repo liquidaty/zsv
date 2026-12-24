@@ -165,6 +165,8 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
   { .ch = KEY_DOWN,            .proc_id = zsvsheet_builtin_proc_move_down,     },
   { .ch = KEY_LEFT,            .proc_id = zsvsheet_builtin_proc_move_left,     },
   { .ch = KEY_RIGHT,           .proc_id = zsvsheet_builtin_proc_move_right,    },
+  { .ch = '\t',                .proc_id = zsvsheet_builtin_proc_move_right,    },
+  { .ch = KEY_BTAB,            .proc_id = zsvsheet_builtin_proc_move_left,     },
 
   { .ch = ZSVSHEET_CTRL('d'),  .proc_id = zsvsheet_builtin_proc_pg_down,       },
   { .ch = ZSVSHEET_CTRL('u'),  .proc_id = zsvsheet_builtin_proc_pg_up,         },
@@ -337,6 +339,8 @@ struct zsvsheet_key_binding zsvsheet_emacs_key_bindings[] = {
   { .ch = KEY_DOWN,            .proc_id = zsvsheet_builtin_proc_move_down,     },
   { .ch = KEY_LEFT,            .proc_id = zsvsheet_builtin_proc_move_left,     },
   { .ch = KEY_RIGHT,           .proc_id = zsvsheet_builtin_proc_move_right,    },
+  { .ch = '\t',                .proc_id = zsvsheet_builtin_proc_move_right,    },
+  { .ch = KEY_BTAB,            .proc_id = zsvsheet_builtin_proc_move_left,     },
 
   { .ch = ZSVSHEET_CTRL('v'),  .proc_id = zsvsheet_builtin_proc_pg_down,       },
   { .ch = ZSVSHEET_CTRL('u'),  .proc_id = zsvsheet_builtin_proc_pg_up,         },
@@ -413,6 +417,8 @@ struct zsvsheet_ch_name zsvsheet_common_ch_names[] = {
   { .ch = KEY_DOWN,           .name = "<down>"          },
   { .ch = KEY_LEFT,           .name = "<left>"          },
   { .ch = KEY_RIGHT,          .name = "<right>"         },
+  { .ch = '\t',               .name = "<tab>"           },
+  { .ch = KEY_BTAB,           .name = "<shift><tab>"    },
   { .ch = ZSVSHEET_CTRL('a'), .name = "<ctrl>a"         },
   { .ch = ZSVSHEET_CTRL('c'), .name = "<ctrl>c"         },
   { .ch = ZSVSHEET_CTRL('d'), .name = "<ctrl>d"         },

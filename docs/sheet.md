@@ -120,6 +120,8 @@ Press `?` to see a list of commands:
 | <down>         | down       | Move down one row                                   |
 | <left>         | left       | Move left one column                                |
 | <right>        | right      | Move right one column                               |
+| <tab>          | right      | Move right one column                               |
+| <shift><tab>   | left       | Move left one column                                |
 | <ctrl>d        | pagedown   | Move down one page                                  |
 | <ctrl>u        | pageup     | Move up one page                                    |
 | <page up>      | pagedown   | Move down one page                                  |
@@ -138,8 +140,8 @@ Press `?` to see a list of commands:
 | ?              | help       | Display a list of actions and key-…                 |
 | ^J             | <Enter>    | Follow hyperlink (if any)                           |
 | ^M             | <Enter>    | Follow hyperlink (if any)                           |
-| v              | pivot      | Group rows by the column under the…                 |
-| V              | pivotexpr  | Group rows with group-by SQL expre…                 |
+| v              | pivot      | Group rows by the column under the cursor           |
+| V              | pivotexpr  | Group rows by a SQL expression, e.g. `:pivotexpr substr(City,1,1)` |
 |                | where      | Filter by sql expression                            |
 | o              | sort       | Sort rows by the column under the …                 |
 | O              | sortdesc   | (alias: sort!) Sort rows…                           |
@@ -359,7 +361,8 @@ Editing the text restarts the cycle from the new prefix.
 
 ## Navigation
 
-Use arrow keys to move one row or column at a time, or `Shift-right`,
+Use arrow keys to move one row or column at a time, `Tab` or `Shift-Tab` to
+move one column right or left, or `Shift-right`,
 `Shirt-left`, `G` or `g g` to move to the last column, the first column, the
 last row or the first row, respectively
 
@@ -505,7 +508,9 @@ src="https://github.com/user-attachments/assets/06389c59-7b14-4435-ba81-5b1da62d
 
 ## Unique values of current column
 
-Press `v` to generate a pivot table on the unique values of your current column.
+Move to a column and press `v`, or enter `:pivot`, to generate a pivot table on
+the unique values of that column. The cursor starts on the row numbers, which are
+not part of an opened file's data and cannot be pivoted on.
 For example, after navigating to the Country column in worldcitiespop_mil.csv
 and pressing `v`:
 
@@ -534,8 +539,16 @@ for files with a column named `rowid` (same rule as under Sort below).
 
 ### Custom values / expression
 
-Press `V` to generate a pivot table based on a custom SQL expression. For
-example, after loading worldcitiespop_mil.csv and pressing `V`, then entering
+Press `V`, or enter `:pivotexpr`, to generate a pivot table based on a custom SQL
+expression. The prompt shows an example that uses the column under the cursor,
+such as `substr([City],1,1)`, which counts rows by the first letter of City.
+The expression can also follow the command: `:pivotexpr substr(City,1,1)`.
+
+Put a column name that contains spaces in brackets, e.g. `length([Accent City])`.
+When the expression follows the command, `"` quoting is consumed and whitespace
+runs collapse, as with `:sortexpr`.
+
+For example, after loading worldcitiespop_mil.csv and pressing `V`, then entering
 `case when latitude > 35 then '>35' else '<=35' end`:
 
 <img width="643" height="91" alt="image"

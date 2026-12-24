@@ -2991,6 +2991,10 @@ test-sheet-all: \
 	test-sheet-prop-cmd-opt \
 	test-sheet-pivot-1 \
 	test-sheet-pivot-V \
+	test-sheet-pivot-command \
+	test-sheet-pivot-rownum \
+	test-sheet-pivot-example \
+	test-sheet-tab-nav \
 	test-sheet-pivot-rowid \
 	test-sheet-sqlfilter-1 \
 	test-sheet-sqlfilter-dupcol \
@@ -3672,6 +3676,100 @@ test-sheet-pivot-V: ${BUILD_DIR}/bin/zsv_sheet${EXE}
 	tmux -L $@ send-keys -t $@ j j j j j j j j j j j j j j j j j j j j j j j ENTER && \
 	${EXPECT} $@ drilldown && \
 	${TEST_PASS} || ${TEST_FAIL})
+
+# :pivot and :pivotexpr typed as commands do what the v and V keys do. :pivot is refused on the row
+# numbers, as is an argument it would otherwise ignore. The :pivotexpr prompt gives an example that
+# uses the column under the cursor (from the row numbers, the first visible data column); an example
+# that names a column with a space in it works as shown
+test-sheet-pivot-command: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'City,Home City\nNY,Oslo\nLA,Rome\nNY,Oban\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ ":pivot" Enter && \
+	${EXPECT} $@ refused && \
+	tmux -L $@ send-keys -t $@ ":pivotexpr" Enter && \
+	${EXPECT} $@ prompt-first && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ refused && \
+	tmux -L $@ send-keys -t $@ Right ":pivot" Enter && \
+	${EXPECT} $@ groups && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ back && \
+	tmux -L $@ send-keys -t $@ ":pivot City" Enter && \
+	${EXPECT} $@ argument && \
+	tmux -L $@ send-keys -t $@ Right ":pivotexpr" Enter && \
+	${EXPECT} $@ prompt && \
+	tmux -L $@ send-keys -t $@ "substr([Home City],1,1)" Enter && \
+	${EXPECT} $@ expr && \
+	tmux -L $@ send-keys -t $@ Enter && \
+	${EXPECT} $@ drilldown && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ expr && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ back-2 && \
+	tmux -L $@ send-keys -t $@ ":pivotexpr substr(City, 1, 1)" Enter && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# In a filter result, the :pivotexpr example skips the added row numbers and a hidden column. A
+# "Row #" column that the opened file has itself is data, so v on it is not refused
+test-sheet-pivot-rownum: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'City,Home City\nNY,Oslo\nLA,Rome\nNY,Oban\n' > ${TMP_DIR}/$@.csv
+	@printf 'Row #,City\n7,NY\n7,LA\n8,NY\n' > ${TMP_DIR}/$@-own.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "f" "NY" Enter && \
+	${EXPECT} $@ filtered && \
+	tmux -L $@ send-keys -t $@ ":hide-column City" Enter && \
+	${EXPECT} $@ hidden && \
+	tmux -L $@ send-keys -t $@ "V" && \
+	${EXPECT} $@ prompt && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ hidden && \
+	tmux -L $@ send-keys -t $@ "e" "${TMP_DIR}/$@-own.csv" Enter && \
+	${EXPECT} $@ own && \
+	tmux -L $@ send-keys -t $@ "v" && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# The :pivotexpr example for a name with surrounding spaces (which the SQL table trims), for a UTF-8
+# name, and none for a name that brackets cannot quote; :pivotexpr "" says what it takes
+test-sheet-pivot-example: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf ' City ,\303\200,a]b\nNY,1,2\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "V" && \
+	${EXPECT} $@ padded && \
+	tmux -L $@ send-keys -t $@ Escape Right Right "V" && \
+	${EXPECT} $@ utf8 && \
+	tmux -L $@ send-keys -t $@ Escape Right "V" && \
+	${EXPECT} $@ bracket && \
+	tmux -L $@ send-keys -t $@ Escape ':pivotexpr ""' Enter && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# <tab> and <shift><tab> move right and left outside edit mode, stopping at the last and first column
+test-sheet-tab-nav: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\np,x\nq,y\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ Tab && \
+	${EXPECT} $@ right && \
+	tmux -L $@ send-keys -t $@ Tab Tab && \
+	${EXPECT} $@ last && \
+	tmux -L $@ send-keys -t $@ BTab && \
+	${EXPECT} $@ right && \
+	tmux -L $@ send-keys -t $@ BTab BTab && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
 
 test-sheet-sqlfilter: test-sheet-sqlfilter-1 test-sheet-sqlfilter-dupcol test-sheet-sqlfilter-rowid
 	@${KILL_SUBTEST_SESSIONS}

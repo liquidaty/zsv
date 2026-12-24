@@ -71,6 +71,25 @@ static zsvsheet_status zsv_sqlite3_to_csv(zsvsheet_proc_context_t pctx, struct z
   return zst;
 }
 
+/* Join the arguments of a command that takes a SQL expression into buff, single-space separated:
+ * SQL is whitespace-insensitive. Returns 0, or -1 if they do not fit: a truncated expression can
+ * be valid but different SQL */
+static int zsvsheet_join_params(const struct zsvsheet_proc_context *ctx, char *buff, size_t buffsize) {
+  size_t pos = 0;
+  for (int i = 0; i < ctx->num_params; i++) {
+    const char *p = ctx->params[i].u.string;
+    size_t len = strlen(p);
+    if (len >= buffsize - 1 - pos - (pos ? 1 : 0))
+      return -1;
+    if (pos)
+      buff[pos++] = ' ';
+    memcpy(buff + pos, p, len);
+    pos += len;
+  }
+  buff[pos] = '\0';
+  return 0;
+}
+
 static int is_constant_expression(sqlite3 *db, const char *expr, int *err) {
   sqlite3_stmt *stmt = NULL;
   // We try to prepare "SELECT [expr]". If this succeeds, the expression
