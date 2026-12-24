@@ -1,0 +1,8 @@
+Row #                                   Home City
+1                                       Oslo
+3                                       Oban
+
+
+
+
+Group by SQL expr, e.g. substr([Home City],1,1):

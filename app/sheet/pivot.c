@@ -5,6 +5,7 @@
  */
 
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include "../external/sqlite3/sqlite3.h"
 #include <zsv/ext/implementation.h>
@@ -188,6 +189,29 @@ static void zsvsheet_check_buffer_updates(struct zsvsheet_ui_buffer *ub,
                                           struct zsvsheet_display_dimensions *display_dims,
                                           struct zsvsheet_sheet_context *handler_state);
 
+// Prompt for a group-by expression, with an example that uses the column under the cursor (or the
+// first visible data column, from a row-number column)
+static void zsvsheet_pivot_expr_prompt(struct zsvsheet_proc_context *ctx, struct zsvsheet_ui_buffer *uib, size_t col,
+                                       char *expr, size_t expr_size) {
+  const struct zsvsheet_sheet_context *state = (struct zsvsheet_sheet_context *)ctx->subcommand_context;
+  const size_t columns = state->display_info.dimensions->columns;
+  const size_t col_count = zsvsheet_screen_buffer_cols(uib->buffer);
+  if (col < zsvsheet_ui_buffer_rownum_cols(uib))
+    col = zsvsheet_ui_buffer_visible_col(uib, zsvsheet_ui_buffer_rownum_cols(uib), col_count);
+  const char *name = col < col_count ? zsvsheet_ui_buffer_get_header(uib, col) : NULL;
+  char usable = name && *name;
+  for (const char *s = name; usable && *s; s++)
+    usable = *s != ']' && !iscntrl((unsigned char)*s); // ']' cannot be written inside [name]
+
+  // [name] rather than "name", which SQLite reads as a string where no such column is in scope,
+  // so that is_constant_expression() would refuse it
+  char prompt[128];
+  int n = usable ? snprintf(prompt, sizeof(prompt), "Group by SQL expr, e.g. substr([%s],1,1)", name) : -1;
+  if (n < 0 || (size_t)n >= sizeof(prompt) || (size_t)n > columns * 2 / 3) // leave room to type
+    snprintf(prompt, sizeof(prompt), "Group by SQL expr");
+  zsvsheet_ext_prompt(ctx, expr, expr_size, "%s", prompt);
+}
+
 /**
  * Here we define a custom command for the zsv `sheet` feature
  */
@@ -196,11 +220,6 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
   const char *expr;
   char column_name_expr;
   struct zsvsheet_rowcol rc;
-  int ch = zsvsheet_ext_keypress(ctx);
-
-  if (ch < 0)
-    return zsvsheet_status_error;
-
   zsvsheet_buffer_t buff = zsvsheet_buffer_current(ctx);
   const char *data_filename = NULL;
   if (buff)
@@ -209,20 +228,38 @@ static zsvsheet_status zsvsheet_pivot_handler(struct zsvsheet_proc_context *ctx)
   if (!data_filename) // TO DO: check that the underlying data is a tabular file and we know how to parse
     return zsvsheet_status_ok;
 
+  struct zsvsheet_ui_buffer *uib = buff;
+  if (zsvsheet_buffer_get_selected_cell(buff, &rc) != zsvsheet_status_ok)
+    return zsvsheet_status_error;
+
   char *selected_cell_str_dup = NULL;
   switch (ctx->proc_id) {
   case zsvsheet_builtin_proc_pivot_expr:
-    zsvsheet_ext_prompt(ctx, result_buffer, sizeof(result_buffer), "Pivot table: Enter group-by SQL expr");
+    if (ctx->num_params > 0) {
+      if (zsvsheet_join_params(ctx, result_buffer, sizeof(result_buffer))) {
+        zsvsheet_ui_buffer_set_status(uib, "Expression too long");
+        return zsvsheet_status_ok;
+      }
+    } else
+      zsvsheet_pivot_expr_prompt(ctx, uib, rc.col, result_buffer, sizeof(result_buffer));
     if (*result_buffer == '\0')
       return zsvsheet_status_ok;
     expr = result_buffer;
     column_name_expr = 0;
     break;
   case zsvsheet_builtin_proc_pivot_cur_col:
-    if (zsvsheet_buffer_get_selected_cell(buff, &rc) != zsvsheet_status_ok)
-      return zsvsheet_status_error;
+    if (ctx->num_params > 0) {
+      zsvsheet_ui_buffer_set_status(uib, "Move to the column to pivot on, then :pivot with no argument");
+      return zsvsheet_status_ok;
+    }
+    // sheet's own row-number column is not in the data file; a "Row #" the file carries (e.g. a filter
+    // result's) is
+    if (rc.col < zsvsheet_ui_buffer_data_col_offset(uib)) {
+      zsvsheet_ui_buffer_set_status(uib, "Cannot pivot on row numbers; move to another column");
+      return zsvsheet_status_ok;
+    }
     const unsigned char *selected_cell_str =
-      zsvsheet_screen_buffer_cell_display(((struct zsvsheet_ui_buffer *)buff)->buffer, rc.row, rc.col);
+      zsvsheet_screen_buffer_cell_display(uib->buffer, rc.row, rc.col);
     while (selected_cell_str && *selected_cell_str == ' ')
       selected_cell_str++;
     size_t len = selected_cell_str ? strlen((const char *)selected_cell_str) : 0;

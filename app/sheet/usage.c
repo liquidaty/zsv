@@ -36,6 +36,15 @@ const char *zsvsheet_usage_msg[] = {
   "  status line clears after a few seconds (ZSVSHEET_STATUS_TIMEOUT_MS sets that,",
   "  0 to keep it until replaced). :quithint shows how to quit.",
   "",
+  "Pivot tables:",
+  "  v (or :pivot) counts the rows for each value of the column under the cursor:",
+  "  move to a column first, since the cursor starts on the row numbers. V (or",
+  "  :pivotexpr) counts them for each value of a SQL expression, which it prompts",
+  "  for or takes as an argument. For example, to count by first letter of City:",
+  "    :pivotexpr substr(City,1,1)",
+  "  Put a column name that contains spaces in brackets: substr([Home City],1,1).",
+  "  <enter> on a row of the result shows the rows it counts; <esc> goes back.",
+  "",
   NULL,
 };
 

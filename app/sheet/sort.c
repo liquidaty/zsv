@@ -160,22 +160,11 @@ static zsvsheet_status zsvsheet_sort_handler(struct zsvsheet_proc_context *ctx) 
   struct zsvsheet_rowcol rc = {0};
 
   if (is_expr) {
-    if (ctx->num_params > 0) { // join params; SQL is whitespace-insensitive
-      size_t pos = 0;
-      for (int i = 0; i < ctx->num_params; i++) {
-        const char *p = ctx->params[i].u.string;
-        size_t len = strlen(p);
-        // never silently truncate: a truncated expression can be valid-but-different SQL
-        if (len >= sizeof(expr_buffer) - 1 - pos - (pos ? 1 : 0)) {
-          zsvsheet_ui_buffer_set_status(buff, "Expression too long");
-          return zsvsheet_status_ok;
-        }
-        if (pos)
-          expr_buffer[pos++] = ' ';
-        memcpy(expr_buffer + pos, p, len);
-        pos += len;
+    if (ctx->num_params > 0) {
+      if (zsvsheet_join_params(ctx, expr_buffer, sizeof(expr_buffer))) {
+        zsvsheet_ui_buffer_set_status(buff, "Expression too long");
+        return zsvsheet_status_ok;
       }
-      expr_buffer[pos] = '\0';
     } else {
       if (!ctx->invocation.interactive)
         return zsvsheet_status_error;

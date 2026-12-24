@@ -1,0 +1,8 @@
+Row #                     City                      Home City
+1                         NY                        Oslo
+2                         LA                        Rome
+3                         NY                        Oban
+
+
+
+Move to the column to pivot on, then :pivot with no argument NY
