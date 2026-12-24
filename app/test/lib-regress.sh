@@ -14,6 +14,8 @@ EXE="${3:-}"
 RUN="${4:-}"
 rm -rf "$TMP" && mkdir -p "$TMP" || exit 1
 
+CMP=${CMP:-"cmp -s"}
+
 rc=0
 n=0
 
@@ -29,8 +31,8 @@ regress_run() {
   code=$?
   printf '%s' "$want_out" > "$TMP/want-out"
   printf '%s' "$want_err" > "$TMP/want-err"
-  if [ "$code" != 0 ] || { [ "$want_out" != - ] && ! cmp -s "$TMP/out" "$TMP/want-out"; } ||
-    { [ "$want_err" != - ] && ! cmp -s "$TMP/err" "$TMP/want-err"; }; then
+  if [ "$code" != 0 ] || { [ "$want_out" != - ] && ! $CMP "$TMP/out" "$TMP/want-out"; } ||
+    { [ "$want_err" != - ] && ! $CMP "$TMP/err" "$TMP/want-err"; }; then
     echo "  FAIL [$label]: exit $code"
     echo "    stdout: $(head -c 300 "$TMP/out")"
     echo "    stderr: $(head -c 300 "$TMP/err")"

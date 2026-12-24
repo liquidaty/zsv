@@ -44,7 +44,13 @@ Optional features:
   --without-pdcurses      on Windows/MinGW, use ncurses instead of PDCurses;
                           PDCurses is the default there and is bootstrapped into
                           the build dir if not already installed
-  --enable-shared         build/install zsv shared library
+  --enable-static         build/install zsv static library [yes]
+  --disable-static        do not build/install zsv static library
+  --enable-shared         build/install zsv shared library [no]
+  --disable-shared        do not build/install zsv shared library
+                          When both libraries are enabled, both are built and installed, but
+                          binaries link with the static library. To build and link against
+                          only the shared library, use --enable-shared --disable-static.
   --ncurses-dynamic       compile without NCURSES_STATIC
   --enable-lto            compile with LTO (works with some but not all platforms/compilers) [no]
   --enable-whole-program  compile without -fwhole-program even if no -flto [yes]
@@ -347,6 +353,7 @@ MINIMAL=no
 
 TRY_SHEET=auto
 BUILD_SHAREDLIB=0
+BUILD_STATICLIB=1
 TRY_LTO=no
 TRY_WHOLE_PROGRAM=auto
 FORCE_AVX2=auto
@@ -432,6 +439,9 @@ for arg ; do
         --enable-shared|--enable-shared=yes) BUILD_SHAREDLIB=1;;
         --disable-shared|--enable-shared=no) BUILD_SHAREDLIB=0;;
 
+        --enable-static|--enable-static=yes) BUILD_STATICLIB=1;;
+        --disable-static|--enable-static=no) BUILD_STATICLIB=0;;
+
         --enable-lto|--enable-lto=yes) TRY_LTO=yes;;
         --enable-lto=auto) TRY_LTO=auto;;
         --disable-lto|--enable-lto=no) TRY_LTO=no;;
@@ -462,6 +472,15 @@ for arg ; do
         *) ;;
     esac
 done
+
+if [ "$BUILD_SHAREDLIB" = "0" ] && [ "$BUILD_STATICLIB" = "0" ]; then
+    fail "$0: at least one of --enable-shared or --enable-static is required"
+fi
+if [ "$BUILD_STATICLIB" = "1" ]; then
+    ZSV_LIB_LINK_MODE=static
+else
+    ZSV_LIB_LINK_MODE=shared
+fi
 
 echo "config will be saved to $CONFIGFILE"
 
@@ -1075,6 +1094,8 @@ PDCURSES_BUILTIN = $PDCURSES_BUILTIN
 ZSV_EXTRAS = $ZSV_EXTRAS
 
 BUILD_SHAREDLIB = $BUILD_SHAREDLIB
+BUILD_STATICLIB = $BUILD_STATICLIB
+ZSV_LIB_LINK_MODE = $ZSV_LIB_LINK_MODE
 
 ZSVSHEET_BUILD = $ZSVSHEET_BUILD
 
@@ -1127,6 +1148,12 @@ if [ "$BUILD_SHAREDLIB" = "1" ]; then
 else
     printf '%-64s*\n' "*  - build shared library: no"
 fi
+if [ "$BUILD_STATICLIB" = "1" ]; then
+    printf '%-64s*\n' "*  - build static library: yes"
+else
+    printf '%-64s*\n' "*  - build static library: no"
+fi
+printf '%-64s*\n' "*  - link executables with: $ZSV_LIB_LINK_MODE library"
 
 if [ "$ZSVSHEET_BUILD" = "1" ]; then
     printf '%-64s*\n' "*  - build sheet feature: yes"

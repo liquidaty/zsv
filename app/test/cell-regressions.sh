@@ -16,6 +16,8 @@
 #   bin_dir holds the standalone zsv_<command> binaries; runner: command that runs them, e.g. node for an emcc build
 set -u
 
+CMP=${CMP:-"cmp -s"}
+
 REGRESS_NAME=cell-regressions
 # shellcheck source-path=SCRIPTDIR source=lib-regress.sh
 . "$(dirname "$0")/lib-regress.sh"
@@ -29,7 +31,7 @@ check_err() {
   $RUN "$BIN/zsv_check$EXE" "$@" > "$TMP/out" 2>&1
   code=$?
   printf '%b' "$want_out" > "$TMP/want-out"
-  if [ "$code" != 1 ] || ! cmp -s "$TMP/out" "$TMP/want-out"; then
+  if [ "$code" != 1 ] || ! $CMP "$TMP/out" "$TMP/want-out"; then
     echo "  FAIL [$label]: exit $code"
     echo "    output: $(head -c 300 "$TMP/out")"
     rc=1
@@ -103,9 +105,9 @@ a
     $RUN "$BIN/zsv_echo$EXE" --parser compat > "$TMP/trim.$p" 2> /dev/null
 done
 n=$((n + 1))
-if ! printf 'a,b,a,b,b\nx,y,x,y,y\n1,,1,,\n"p""q","r""s","p""q","r""s","r""s"\n"a, b",z,"a, b",z,z\nw,,w,,\nv,w,v,w,w\n"a""x b",a\000,"a""x b",a\000,a\000\nq\000,c,q\000,c,c\n' |
-  cmp -s - "$TMP/trim.compat" ||
-  ! cmp -s "$TMP/trim.compat" "$TMP/trim.fast"; then
+printf 'a,b,a,b,b\nx,y,x,y,y\n1,,1,,\n"p""q","r""s","p""q","r""s","r""s"\n"a, b",z,"a, b",z,z\nw,,w,,\nv,w,v,w,w\n"a""x b",a\000,"a""x b",a\000,a\000\nq\000,c,q\000,c,c\n' > "$TMP/trim.expected"
+if ! $CMP "$TMP/trim.expected" "$TMP/trim.compat" ||
+  ! $CMP "$TMP/trim.compat" "$TMP/trim.fast"; then
   echo "  FAIL [select trim]: compat $(cat "$TMP/trim.compat"); fast $(cat "$TMP/trim.fast")"
   rc=1
 fi
@@ -120,8 +122,8 @@ if $RUN "$BIN/zsv_select$EXE" --help 2> /dev/null | grep -q -- --jobs; then # no
   $RUN "$BIN/zsv_select$EXE" --parser fast -n "$TMP/par.csv" -- 1 2 1 3 > "$TMP/par.serial" 2> /dev/null
   # shellcheck disable=SC2086
   $RUN "$BIN/zsv_select$EXE" --parser fast -j 4 -n "$TMP/par.csv" -- 1 2 1 3 > "$TMP/par.j4" 2> "$TMP/par.err"
-  if [ "$(wc -l < "$TMP/par.j4")" -ne 150000 ] || ! cmp -s "$TMP/par.serial" "$TMP/par.j4" ||
-    [ "$(sed -n 2p "$TMP/par.j4")" != '"a1",x1,"a1","b""1"' ]; then
+  if [ "$(wc -l < "$TMP/par.j4")" -ne 150000 ] || ! $CMP "$TMP/par.serial" "$TMP/par.j4" ||
+    [ "$(sed -n 2p "$TMP/par.j4" | tr -d '\015')" != '"a1",x1,"a1","b""1"' ]; then
     echo "  FAIL [select fast -j 4]: $(head -c 300 "$TMP/par.err")"
     rc=1
   fi

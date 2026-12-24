@@ -139,15 +139,33 @@ LIB_SUFFIX?=
 ZSV_OBJ=${BUILD_DIR}/objs/zsv.o
 LIBZSV_STATIC=libzsv${LIB_SUFFIX}.a
 LIBZSV_STATIC_BUILD=${BUILD_DIR}/lib/${LIBZSV_STATIC}
-LIBZSV_BUILD=${LIBZSV_STATIC_BUILD}
-LIBZSV_INSTALL=${LIBDIR}/${LIBZSV_STATIC}
+LIBZSV_BUILD=
+LIBZSV_INSTALL=
+
+ifeq ($(BUILD_STATICLIB),1)
+  LIBZSV_BUILD+=${LIBZSV_STATIC_BUILD}
+  LIBZSV_INSTALL+=${LIBDIR}/${LIBZSV_STATIC}
+endif
 
 ifeq ($(BUILD_SHAREDLIB),1)
   LIBZSV_SHARED=libzsv.${SHAREDLIB_EXT}
   LIBZSV_SHARED_BUILD+=${BUILD_DIR}/lib/${LIBZSV_SHARED}
   LIBZSV_BUILD+=${LIBZSV_SHARED_BUILD}
   LIBZSV_INSTALL+=${LIBDIR}/${LIBZSV_SHARED}
+  ifeq ($(MINGW),1)
+    LIBZSV_SHARED_IMPORT=libzsv.${SHAREDLIB_IMPORT_EXT}
+    LIBZSV_SHARED_IMPORT_BUILD=${BUILD_DIR}/lib/${LIBZSV_SHARED_IMPORT}
+    LIBZSV_BUILD+=${LIBZSV_SHARED_IMPORT_BUILD}
+    LIBZSV_INSTALL+=${LIBDIR}/${LIBZSV_SHARED_IMPORT}
+    LIBZSV_SHARED_LINK_FLAGS=-Wl,--out-implib,${LIBZSV_SHARED_IMPORT_BUILD}
+  endif
+  ifeq ($(UNAME_S),Darwin)
+    LIBZSV_SHARED_LINK_FLAGS=-Wl,-install_name,@rpath/libzsv.dylib
+  endif
   ifeq ($(UNAME_S),Linux)
+    LIBZSV_SHARED_SONAME_LINK=${BUILD_DIR}/lib/libzsv.$(SHAREDLIB_EXT_SO_NAME)
+    LIBZSV_SHARED_LINK=${BUILD_DIR}/lib/libzsv.$(SHAREDLIB_EXT_LINK_NAME)
+    LIBZSV_BUILD+=${LIBZSV_SHARED_SONAME_LINK} ${LIBZSV_SHARED_LINK}
     LDFLAGS += -Wl,-soname,libzsv.$(SHAREDLIB_EXT_SO_NAME)
   endif
   ifeq ($(WIN),)
@@ -181,9 +199,22 @@ ${LIBZSV_STATIC_BUILD}: ${ZSV_OBJ}
 	@echo Built $@
 
 ${LIBZSV_SHARED_BUILD}: zsv.c zsv_internal.c
-	@mkdir -p `dirname "$@"`
-	${CC} ${CFLAGS} ${CFLAGS_VISIBILITY_HIDDEN} -DZSV_BUILD_SHARED -DZSV_VERSION=\"${VERSION}\" -I${INCLUDE_DIR} ${ZSV_OBJ_OPTS} -shared -fPIC ${LDFLAGS} -o $@ $< -I../app/external/sqlite3
+	@mkdir -p `dirname "$@"` ${BUILD_DIR}/objs
+	${CC} ${CFLAGS} ${CFLAGS_VISIBILITY_HIDDEN} -DZSV_BUILD_SHARED -DZSV_VERSION=\"${VERSION}\" -I${INCLUDE_DIR} ${ZSV_OBJ_OPTS} -shared -fPIC ${LDFLAGS} ${LIBZSV_SHARED_LINK_FLAGS} -MMD -MP -MT $@ -MF ${BUILD_DIR}/objs/zsv_shared.d -o $@ $< -I../app/external/sqlite3
 	@echo Built $@
+
+ifeq ($(MINGW),1)
+${LIBZSV_SHARED_IMPORT_BUILD}: ${LIBZSV_SHARED_BUILD}
+	@test -f "$@" || { rm -f "${LIBZSV_SHARED_BUILD}"; ${MAKE} "${LIBZSV_SHARED_BUILD}"; }
+endif
+
+ifeq ($(UNAME_S),Linux)
+${LIBZSV_SHARED_SONAME_LINK}: ${LIBZSV_SHARED_BUILD}
+	ln -sf ${LIBZSV_SHARED} $@
+
+${LIBZSV_SHARED_LINK}: ${LIBZSV_SHARED_SONAME_LINK}
+	ln -sf libzsv.$(SHAREDLIB_EXT_SO_NAME) $@
+endif
 
 ../include/zsv.h: ../include/zsv.h.in
 ifeq ($(ZSV_EXTRAS),1)
@@ -228,7 +259,7 @@ else
 endif
 
 clean:
-	rm -rf ${BUILD_DIR}/objs ${LIBZSV_BUILD}
+	rm -rf ${BUILD_DIR}/objs ${LIBZSV_BUILD} ${LIBZSV_SHARED_BUILD} ${LIBZSV_SHARED_SONAME_LINK} ${LIBZSV_SHARED_LINK}
 	rm -f ../include/zsv.h
 
 .PHONY: build install uninstall clean ${LIBZSV_INSTALL}
@@ -236,4 +267,4 @@ clean:
 ${BUILD_DIR}/objs/zsv.o: zsv.c zsv_internal.c
 	@mkdir -p `dirname "$@"`
 	${CC} ${CFLAGS} -DZSV_VERSION=\"${VERSION}\" -I${INCLUDE_DIR} ${ZSV_OBJ_OPTS} -MMD -MP -o $@ -c $< -I../app/external/sqlite3
--include ${BUILD_DIR}/objs/zsv.d
+-include ${BUILD_DIR}/objs/zsv.d ${BUILD_DIR}/objs/zsv_shared.d

@@ -19,6 +19,11 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      shared_lib_tests:
+        description: 'Run shared lib tests (Linux and macOS)'
+        required: false
+        type: boolean
+        default: false
       wsl:
         description: 'Enable WSL job'
         required: false
@@ -41,6 +46,7 @@ env:
   ARTIFACT_DIR: .artifacts
   ARTIFACT_RETENTION_DAYS: 5
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  SHARED_LIB_TESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.shared_lib_tests || 'false' }}
 
 jobs:
   tag:
@@ -147,7 +153,20 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
 
-    - name: Test
+    - name: Test and Build (shared library only)
+      env:
+        PREFIX: ${{ matrix.prefix }}
+        CC: ${{ matrix.cc }}
+        MAKE: make
+        SHARED_LIB_ONLY: true
+        RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
+      run: |
+        ./scripts/ci-build.sh
+
+    - name: Test (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
@@ -157,7 +176,7 @@ jobs:
       run: |
         ./scripts/ci-build.sh
 
-    - name: Build
+    - name: Build (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
@@ -296,7 +315,19 @@ jobs:
     - name: Set up homebrew dependencies
       run: brew install --quiet coreutils tree tmux sqlite3
 
-    - name: Test
+    - name: Test and Build (shared library only)
+      env:
+        PREFIX: ${{ matrix.prefix }}
+        CC: ${{ matrix.gcc }}
+        MAKE: make
+        SHARED_LIB_ONLY: true
+        RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
+      run: ./scripts/ci-build.sh
+
+    - name: Test (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
@@ -305,7 +336,7 @@ jobs:
         SKIP_BUILD: true
       run: ./scripts/ci-build.sh
 
-    - name: Build
+    - name: Build (static library only)
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
@@ -462,37 +493,74 @@ jobs:
   ci-linux-mingw:
     needs: [tag, clang-format, cppcheck, shellcheck]
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     env:
       TAG: ${{ needs.tag.outputs.TAG }}
+      WINEARCH: win64
+      WINEDEBUG: "-all"
+      WINEPATH: "/usr/x86_64-w64-mingw32/lib"
+      DISPLAY: ""
 
     outputs:
       TAG: ${{ needs.tag.outputs.TAG }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
-
-    - name: Set up apt dependencies
-      run: |
-        sudo apt update
-        sudo apt install -y mingw-w64
+    - name: Install apt dependencies
+      uses: awalsh128/cache-apt-pkgs-action@v2
+      with:
+        packages: mingw-w64 tmux sqlite3
 
     - name: Set up nuget
       uses: nuget/setup-nuget@v4
       with:
         nuget-version: latest
 
+    - name: Checkout
+      uses: actions/checkout@v7
+
     # PDCurses is bootstrapped automatically by the build (configure detects it
     # is not installed and app/Makefile builds the vendored copy), same as the
     # other vendored externals -- no manual provisioning step needed here.
 
-    - name: Build
+    # To be removed after migration to Ubuntu 26.04 LTS
+    - name: Set up WineHQ Stable
+      run: ./scripts/ci-setup-wine.sh
+
+    - name: Test and Build (shared library only)
       env:
         PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
         CC: x86_64-w64-mingw32-gcc
         MAKE: make
+        CMP: diff --text --strip-trailing-cr
+        CROSS_COMPILING: yes
+        SHARED_LIB_ONLY: true
+        RUN_TESTS: ${{ env.SHARED_LIB_TESTS }}
+        SKIP_BUILD: false
+        SKIP_ZIP_ARCHIVE: true
+        SKIP_TAR_ARCHIVE: true
+      run: |
+        ./scripts/ci-build.sh
+
+    - name: Test (static library only)
+      env:
+        PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
+        CC: x86_64-w64-mingw32-gcc
+        MAKE: make
+        CMP: diff --text --strip-trailing-cr
+        CROSS_COMPILING: yes
+        SHARED_LIB_ONLY: no
+        RUN_TESTS: true
+        SKIP_BUILD: true
+      run: |
+        ./scripts/ci-build.sh
+
+    - name: Build (static library only)
+      env:
+        PREFIX: ${{ env.AMD64_WINDOWS_MINGW }}
+        CC: x86_64-w64-mingw32-gcc
+        MAKE: make
+        CROSS_COMPILING: yes
         RUN_TESTS: false
       run: |
         ./scripts/ci-build.sh
