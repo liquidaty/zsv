@@ -1,4 +1,4 @@
-.TH ZSV "1" "February 2026" "zsv 1.3.0" "User Commands"
+.TH ZSV "1" "" "" "User Commands"
 .SH NAME
 zsv \- tabular data swiss-army knife
 .SH DESCRIPTION
@@ -71,33 +71,50 @@ disable default behavior of ignoring leading blank rows
 insert the provided CSV as the first row (in position 0)
 e.g. \fB\-\-header\-row\fR 'col1,col2,"my col 3"'
 .TP
+\fB\-\-stdin\-filename\fR <path>
+apply saved file properties associated with the given path
+to input read from stdin
+.TP
+\fB\-\-only\-crlf\fR
+only treat CRLF as row delimiter
+CR or LF alone are treated as normal chars that do not require quotes
+.TP
 \fB\-1\fR,\fB\-\-apply\-overwrites\fR
 automatically apply overwrites saved via `overwrite` command
+.TP
+\fB\-\-parser\fR <default|fast|compat>
+select parser engine. 'fast' uses branchless SIMD
+(aarch64 NEON or x86\-64 AVX2/SSE2).
+\&'compat' uses the scalar engine that works with
+all CSV including non\-4180\-compliant quoting
 .TP
 \fB\-v\fR,\fB\-\-verbose\fR
 verbose output
 .SS "Commands that parse CSV or other tabular data:"
 .TP
-\fBselect\fR
-extract rows/columns by name or position and perform other basic and 'cleanup' operations
-.TP
 \fBecho\fR
 write tabular input to stdout with optional cell overwrites
 .TP
-\fBoverwrite\fR
-save, modify or apply overwrites
-.TP
-\fBsql\fR
-run ad\-hoc SQL
+\fBcheck\fR
+check for anomalies (column counts, utf8 encoding etc)
 .TP
 \fBcount\fR
 print the number of rows
 .TP
+\fBselect\fR
+extract rows/columns by name or position and perform other basic and 'cleanup' operations
+.TP
 \fBdesc\fR
 describe each column
 .TP
+\fBsql\fR
+run ad\-hoc SQL on one or more CSV files
+.TP
 \fBpretty\fR
 pretty print for console display
+.TP
+\fBserialize\fR
+convert into 3\-column format (id, column name, cell value)
 .TP
 \fBflatten\fR
 flatten a table consisting of N groups of data, each with 1 or
@@ -106,17 +123,23 @@ more rows in the table, into a table of N rows
 \fB2json\fR
 convert CSV or sqlite3 db table to json
 .TP
+\fB2toon\fR
+convert CSV or sqlite3 db table to TOON
+.TP
 \fB2tsv\fR
 convert to tab\-delimited text
-.TP
-\fBserialize\fR
-convert into 3\-column format (id, column name, cell value)
 .TP
 \fBstack\fR
 stack tables vertically, aligning columns with common names
 .TP
+\fBpaste\fR
+horizontally paste two tables together: given inputs X, Y, ... of N rows
+.TP
 \fBcompare\fR
 compare two or more tables and output differences
+.TP
+\fBoverwrite\fR
+save, modify or apply overwrites
 .SS "Other commands:"
 .TP
 \fB2db\fR
