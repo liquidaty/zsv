@@ -2993,6 +2993,7 @@ test-sheet-all: \
 	test-sheet-pivot-V \
 	test-sheet-pivot-command \
 	test-sheet-pivot-rownum \
+	test-sheet-pivot-example \
 	test-sheet-tab-nav \
 	test-sheet-pivot-rowid \
 	test-sheet-sqlfilter-1 \
@@ -3733,6 +3734,24 @@ test-sheet-pivot-rownum: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	tmux -L $@ send-keys -t $@ "e" "${TMP_DIR}/$@-own.csv" Enter && \
 	${EXPECT} $@ own && \
 	tmux -L $@ send-keys -t $@ "v" && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# The :pivotexpr example for a name with surrounding spaces (which the SQL table trims), for a UTF-8
+# name, and none for a name that brackets cannot quote; :pivotexpr "" says what it takes
+test-sheet-pivot-example: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf ' City ,\303\200,a]b\nNY,1,2\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "V" && \
+	${EXPECT} $@ padded && \
+	tmux -L $@ send-keys -t $@ Escape Right Right "V" && \
+	${EXPECT} $@ utf8 && \
+	tmux -L $@ send-keys -t $@ Escape Right "V" && \
+	${EXPECT} $@ bracket && \
+	tmux -L $@ send-keys -t $@ Escape ':pivotexpr ""' Enter && \
 	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
 
 # <tab> and <shift><tab> move right and left outside edit mode, stopping at the last and first column
