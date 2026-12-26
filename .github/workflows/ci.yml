@@ -180,7 +180,6 @@ jobs:
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.cc }}
-        SYSCONFDIR: /etc
         MAKE: make
         RUN_TESTS: false
         SKIP_BUILD: false
@@ -340,7 +339,6 @@ jobs:
       env:
         PREFIX: ${{ matrix.prefix }}
         CC: ${{ matrix.gcc }}
-        SYSCONFDIR: /etc
         MAKE: make
         RUN_TESTS: false
         SKIP_BUILD: false
@@ -451,7 +449,7 @@ jobs:
         export PREFIX=${{ env.AMD64_FREEBSD_GCC }}
         export CC=gcc13
         export MAKE=gmake
-        RUN_TESTS=false SKIP_BUILD=false SYSCONFDIR=/etc ./scripts/ci-build.sh
+        RUN_TESTS=false SKIP_BUILD=false ./scripts/ci-build.sh
 
     - name: Prepare build artifacts for upload
       run: ./scripts/ci-prepare-artifacts-for-upload.sh
@@ -702,7 +700,6 @@ jobs:
       env:
         PREFIX: ${{ env.AMD64_LINUX_MUSL }}
         CC: gcc
-        SYSCONFDIR: /etc
         MAKE: make
         RUN_TESTS: false
         STATIC_BUILD: "1"
