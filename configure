@@ -12,6 +12,11 @@ Defaults for the options are specified in brackets.
 
 Configuration:
   --config-file=FILE      save config to FILE [config.mk]
+  --sysconfdir=SYSCONFDIR system-wide configuration directory
+                          [Unix: PREFIX/etc; Windows: LOCALAPPDATA; Emscripten: /tmp]
+                          An empty --sysconfdir or SYSCONFDIR value uses /etc
+                          For *nix systems, use /etc for distribution packages;
+                          this configures the global zsv.ini directory as /etc/zsv
 
 Optional configuration:
   --minimal=yes           do not include extra features (default=no)
@@ -334,6 +339,27 @@ elif [ "$PREFIX" = "${PREFIX#/}" ]; then
     PREFIX="$PWD/$PREFIX"
 fi
 
+# SYSCONFDIR=$SYSCONFDIR
+# The system configuration directory is independent of the installation prefix
+# once explicitly overridden.
+SYSCONFDIR_SET=no
+if [ "${SYSCONFDIR+x}" = "x" ]; then
+    SYSCONFDIR_SET=yes
+fi
+for arg ; do
+    case "$arg" in
+        --sysconfdir=*) SYSCONFDIR=${arg#*=}; SYSCONFDIR_SET=yes ;;
+        SYSCONFDIR=*) SYSCONFDIR=${arg#*=}; SYSCONFDIR_SET=yes ;;
+    esac
+done
+if [ "$SYSCONFDIR_SET" = "no" ]; then
+    SYSCONFDIR=$PREFIX/etc
+elif [ "$SYSCONFDIR" = "" ]; then
+    SYSCONFDIR=/etc
+elif [ "$SYSCONFDIR" = "${SYSCONFDIR#/}" ]; then
+    SYSCONFDIR="$PWD/$SYSCONFDIR"
+fi
+
 # EXEC_PREFIX=$EXEC_PREFIX
 for arg ; do
     case "$arg" in
@@ -381,6 +407,9 @@ for arg ; do
 
         --config-file=*) CONFIGFILE=${arg#*=} ;;
         CONFIGFILE=*) CONFIGFILE=${arg#*=} ;;
+
+        --sysconfdir=*) ;; # already handled
+        SYSCONFDIR=*) ;; # already handled
 
         --jq-prefix=*) JQ_PREFIX=${arg#*=} ;;
         JQ_PREFIX=*) JQ_PREFIX=${arg#*=} ;;
@@ -1019,6 +1048,14 @@ printf "creating %s... " "$CONFIGFILE"
 cmdline=$(quote "$0")
 for i ; do cmdline="$cmdline $(quote "$i")" ; done
 
+# Use the configured SYSCONFDIR as the compiled-in PREFIX for global configuration.
+# An explicit -DPREFIX in CFLAGS takes precedence unless --sysconfdir
+# or SYSCONFDIR was set explicitly.
+if [ "$SYSCONFDIR_SET" = "yes" ] || ! printf '%s\n' "$CFLAGS" | grep -E -- '(^|[[:space:]])-DPREFIX($|=)' >/dev/null 2>&1; then
+    CFLAGS="$CFLAGS -DPREFIX=\\\"${SYSCONFDIR}\\\""
+    CFLAGS="${CFLAGS# }"
+fi
+
 exec 3>&1 1> "$CONFIGFILE"
 
 [ -z "$LIBDIR" ] && LIBDIR=$EXEC_PREFIX/lib
@@ -1032,6 +1069,7 @@ EXEC_PREFIX = $EXEC_PREFIX
 BINDIR = $EXEC_PREFIX/bin
 LIBDIR = $LIBDIR
 INCLUDEDIR = $EXEC_PREFIX/include
+SYSCONFDIR = $SYSCONFDIR
 
 DOCPREFIX = $DOCDIR
 MANPREFIX = $MANDIR
@@ -1125,6 +1163,8 @@ echo ""
 echo "*****************************************************************"
 echo "*  zsv build configuration                                      *"
 echo "*****************************************************************"
+
+printf '%-64s*\n' "*  - sysconfdir: $SYSCONFDIR"
 
 if [ "$JQ_PREFIX" != "" ]; then
     printf '%-64s*\n' "*  - jq-prefix: $JQ_PREFIX"
