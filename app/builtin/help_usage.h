@@ -11,7 +11,7 @@ static const char *usage[] = {
   "        LOCALAPPDATA environment variable value, if set",
   "        otherwise, C:\\temp",
 #else
-  "        otherwise, " PREFIX "/etc",
+  "        otherwise, " ZSV_CONFIG_DIR,
 #endif
 #endif
   "  " ZSV_USAGE_PROG " help [<command>]",

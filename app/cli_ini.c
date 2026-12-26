@@ -14,22 +14,6 @@
 #define INI_CALL_HANDLER_ON_NEW_SECTION 1
 #include <ini.h>
 
-/**
- * PREFIX is compile-time option specifying where init data will reside
- * on *x operating systems, when building from source, this should be
- * "/usr/local". For packaged distributions, this should be ""
- * on Windows, this should be either LOCALAPPDATA or APPDATA
- */
-#ifndef PREFIX
-#if defined(_WIN32)
-#define PREFIX "LOCALAPPDATA"
-#elif defined(__EMSCRIPTEN__)
-#define PREFIX "/tmp"
-#else
-#define PREFIX "/usr/local"
-#endif
-#endif
-
 static void write_extension_config(struct zsv_ext *ext, FILE *f) {
   fprintf(f, "[%s]\n\n", ext->id);
 }
@@ -183,7 +167,7 @@ static size_t get_ini_file(char *buff, size_t buffsize, char global) {
   size_t len = 0;
   int n = 0;
   if (global) {
-    len = zsv_get_config_dir(buff, buffsize, PREFIX);
+    len = zsv_get_config_dir(buff, buffsize);
     if (len > 0)
       n = snprintf(buff + len, buffsize - len, "%czsv", FILESLASH);
   } else {

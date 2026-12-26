@@ -16,7 +16,7 @@ Configuration:
                           [Unix: PREFIX/etc; Windows: LOCALAPPDATA; Emscripten: /tmp]
                           An empty --sysconfdir or SYSCONFDIR value uses /etc
                           For *nix systems, use /etc for distribution packages;
-                          this configures the global zsv.ini directory as /etc/zsv
+                          this configures the global zsv.ini directory as /etc/zsv/zsv.ini
 
 Optional configuration:
   --minimal=yes           do not include extra features (default=no)
@@ -1048,11 +1048,11 @@ printf "creating %s... " "$CONFIGFILE"
 cmdline=$(quote "$0")
 for i ; do cmdline="$cmdline $(quote "$i")" ; done
 
-# Use the configured SYSCONFDIR as the compiled-in PREFIX for global configuration.
-# An explicit -DPREFIX in CFLAGS takes precedence unless --sysconfdir
+# Use the configured SYSCONFDIR as the compiled-in ZSV_CONFIG_DIR for global configuration.
+# An explicit -DZSV_CONFIG_DIR in CFLAGS takes precedence unless --sysconfdir
 # or SYSCONFDIR was set explicitly.
-if [ "$SYSCONFDIR_SET" = "yes" ] || ! printf '%s\n' "$CFLAGS" | grep -E -- '(^|[[:space:]])-DPREFIX($|=)' >/dev/null 2>&1; then
-    CFLAGS="$CFLAGS -DPREFIX=\\\"${SYSCONFDIR}\\\""
+if [ "$SYSCONFDIR_SET" = "yes" ] || ! printf '%s\n' "$CFLAGS" | grep -E -- '(^|[[:space:]])-DZSV_CONFIG_DIR($|=)' >/dev/null 2>&1; then
+    CFLAGS="$CFLAGS -DZSV_CONFIG_DIR=\\\"${SYSCONFDIR}\\\""
     CFLAGS="${CFLAGS# }"
 fi
 
