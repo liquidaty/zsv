@@ -18,7 +18,7 @@
 #error build with -DZSV_SYSTEM_TMPDIR='"<relative dir>"'
 #endif
 #define SYSTMP ZSV_SYSTEM_TMPDIR
-#define PREFIX "zt"
+#define FILENAME_PREFIX "zt"
 #define DIR_MODE 0755
 #define RO_DIR_MODE 0555
 #define ERRBUF_SIZE 4096
@@ -101,7 +101,7 @@ static char *get_temp(int err_fd) {
       close(fd);
     return NULL;
   }
-  char *fn = zsv_get_temp_filename(PREFIX);
+  char *fn = zsv_get_temp_filename(FILENAME_PREFIX);
   int e = errno;
   fflush(stderr);
   dup2(saved, 2);
@@ -132,7 +132,7 @@ static void case_unset(void) {
     return;
   unsetenv("TMPDIR");
   char *fn = get_temp(-1);
-  CHECK(starts_with(fn, SYSTMP "/" PREFIX), "unset: got %s", fn ? fn : "NULL");
+  CHECK(starts_with(fn, SYSTMP "/" FILENAME_PREFIX), "unset: got %s", fn ? fn : "NULL");
   CHECK(!*errtext, "unset: unexpected stderr: %s", errtext);
   done_with(fn);
 }
@@ -145,7 +145,7 @@ static void case_tmpdir(void) {
   if (path_in(want, sizeof(want), case_dir, "t"))
     return;
   setenv("TMPDIR", want, 1);
-  strncat(want, "/" PREFIX, sizeof(want) - strlen(want) - 1);
+  strncat(want, "/" FILENAME_PREFIX, sizeof(want) - strlen(want) - 1);
   char *fn = get_temp(-1);
   CHECK(starts_with(fn, want), "tmpdir: got %s, expected %s...", fn ? fn : "NULL", want);
   CHECK(!*errtext, "tmpdir: unexpected stderr: %s", errtext);
@@ -158,7 +158,7 @@ static void case_empty(void) {
     return;
   setenv("TMPDIR", "", 1);
   char *fn = get_temp(-1);
-  CHECK(starts_with(fn, SYSTMP "/" PREFIX), "empty: got %s", fn ? fn : "NULL");
+  CHECK(starts_with(fn, SYSTMP "/" FILENAME_PREFIX), "empty: got %s", fn ? fn : "NULL");
   CHECK(!*errtext, "empty: unexpected stderr: %s", errtext);
   done_with(fn);
 }
@@ -172,7 +172,7 @@ static void case_missing_tmpdir(void) {
     return;
   setenv("TMPDIR", missing, 1);
   char *fn = get_temp(-1);
-  CHECK(starts_with(fn, SYSTMP "/" PREFIX), "missing: got %s", fn ? fn : "NULL");
+  CHECK(starts_with(fn, SYSTMP "/" FILENAME_PREFIX), "missing: got %s", fn ? fn : "NULL");
   snprintf(msg, sizeof(msg), "cannot create temporary file in %s: ", missing);
   CHECK(strstr(errtext, msg), "missing: stderr lacks '%s': %s", msg, errtext);
   CHECK(strstr(errtext, "Warning: using " SYSTMP " for temporary files"), "missing: no fallback warning: %s", errtext);
@@ -183,7 +183,7 @@ static void case_missing_tmpdir(void) {
 static void case_cwd(void) {
   setenv("TMPDIR", "nonexistent", 1);
   char *fn = get_temp(-1);
-  CHECK(starts_with(fn, "./" PREFIX), "cwd: got %s", fn ? fn : "NULL");
+  CHECK(starts_with(fn, "./" FILENAME_PREFIX), "cwd: got %s", fn ? fn : "NULL");
   CHECK(strstr(errtext, "Warning: using . for temporary files"), "cwd: no fallback warning: %s", errtext);
   done_with(fn);
 }

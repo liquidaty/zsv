@@ -30,7 +30,7 @@
  * prefix should be determined at compile time e.g. /usr/local or ""
  * @return length written to buff, or 0 if failed
  */
-size_t zsv_get_config_dir(char *buff, size_t buffsize, const char *prefix);
+size_t zsv_get_config_dir(char *buff, size_t buffsize);
 
 /**
  * Get the path of the current executable

@@ -31,6 +31,22 @@
 #endif
 
 /**
+ * ZSV_CONFIG_DIR is compile-time option specifying where init data will reside
+ * on *x operating systems, when building from source, this should be
+ * "/usr/local/etc". For packaged distributions, this should be "/etc"
+ * on Windows, this should be either LOCALAPPDATA or APPDATA
+ */
+#ifndef ZSV_CONFIG_DIR
+#if defined(_WIN32)
+#define ZSV_CONFIG_DIR "LOCALAPPDATA"
+#elif defined(__EMSCRIPTEN__)
+#define ZSV_CONFIG_DIR "/tmp"
+#else
+#define ZSV_CONFIG_DIR "/usr/local/etc"
+#endif
+#endif
+
+/**
  * Most of these functions require the caller to provide a buffer, in which case
  * the buffer size should be at least FILENAME_MAX
  */
@@ -48,10 +64,9 @@ static size_t chop_slash(char *buff, size_t len) {
  * prefix should be determined at compile time e.g. /usr/local or ""
  * @return length written to buff, or 0 if failed
  */
-size_t zsv_get_config_dir(char *buff, size_t buffsize, const char *prefix) {
+size_t zsv_get_config_dir(char *buff, size_t buffsize) {
 #if defined(_WIN32)
   const char *env_val = getenv("ZSV_CONFIG_DIR");
-  (void)(prefix);
   //  if(!(env_val && *env_val))
   //    env_val = getenv(prefix);
   if (!(env_val && *env_val))
@@ -60,15 +75,14 @@ size_t zsv_get_config_dir(char *buff, size_t buffsize, const char *prefix) {
     env_val = "C:\\temp";
   int written = snprintf(buff, buffsize, "%s", env_val);
 #elif defined(__EMSCRIPTEN__)
-  (void)(prefix);
-  int written = snprintf(buff, buffsize, "/tmp");
+  int written = snprintf(buff, buffsize, ZSV_CONFIG_DIR);
 #else
   int written;
   const char *env_val = getenv("ZSV_CONFIG_DIR");
   if (env_val && *env_val)
     written = snprintf(buff, buffsize, "%s", env_val);
   else
-    written = snprintf(buff, buffsize, "%s/etc", prefix ? prefix : "");
+    written = snprintf(buff, buffsize, "%s", ZSV_CONFIG_DIR);
 #endif
   if (written > 0 && ((size_t)written) < buffsize)
     return chop_slash(buff, written);
