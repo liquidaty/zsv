@@ -328,10 +328,17 @@ __attribute__((always_inline)) static inline size_t zsv_strlast_position(const u
 }
 
 size_t zsv_strlast(const unsigned char *s, size_t len, int32_t *codepoint) {
+  // ASCII first, and before any call: zsv_strtrim() reads the last character of each cell
+  if (LIKELY(len && s[len - 1] < 0x80)) {
+    *codepoint = s[len - 1];
+    return 1;
+  }
   size_t position = zsv_strlast_position(s, len);
   if (position) {
     position--;
-    return zsv_strnext(s + position, len - position, codepoint);
+    size_t n = zsv_strnext(s + position, len - position, codepoint);
+    if (position + n == len) // else the bytes after this character are not UTF-8
+      return n;
   }
   return 0;
 }

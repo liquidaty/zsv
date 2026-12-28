@@ -139,7 +139,8 @@ size_t zsv_strnext(const unsigned char *s, size_t len, int32_t *codepoint);
 
 /**
  * Get the last UTF8 codepoint in a string
- * Return: length of last character (in bytes), or 0 on error or end of string
+ * Return: length of last character (in bytes), or 0 on error or end of string. A string
+ * that ends in bytes that are not UTF8 is an error
  */
 size_t zsv_strlast(const unsigned char *s, size_t len, int32_t *codepoint);
 

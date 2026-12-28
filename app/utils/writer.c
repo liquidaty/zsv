@@ -49,12 +49,14 @@ struct zsv_csv_writer_options zsv_writer_get_default_opts(void) {
   return zsv_csv_writer_default_opts;
 }
 
-// zsv_csv_quote() returns:
+// zsv_csv_quote_len() returns:
 // - NULL if no quoting needed
 // - buff if buff size was large enough to hold result
 // - newly-allocated char * if buff not large enough, and was able to get from heap
 // in last case, caller must free
-unsigned char *zsv_csv_quote(const unsigned char *utf8_value, size_t len, unsigned char *buff, size_t buffsize) {
+// *quoted_len is set to the length of the quoted value, which may contain NUL, when the result is not NULL
+static unsigned char *zsv_csv_quote_len(const unsigned char *utf8_value, size_t len, unsigned char *buff,
+                                        size_t buffsize, size_t *quoted_len) {
   char need = 0;
   unsigned quotes = 0;
   for (unsigned int i = 0; i < len; i++) {
@@ -92,8 +94,14 @@ unsigned char *zsv_csv_quote(const unsigned char *utf8_value, size_t len, unsign
     }
     target[mem_length - 2] = '"';
     target[mem_length - 1] = '\0';
+    *quoted_len = mem_length - 1;
   }
   return target;
+}
+
+unsigned char *zsv_csv_quote(const unsigned char *utf8_value, size_t len, unsigned char *buff, size_t buffsize) {
+  size_t quoted_len;
+  return zsv_csv_quote_len(utf8_value, len, buff, buffsize, &quoted_len);
 }
 
 // to do: test #define ZSV_OUTPUT_BUFF_SIZE 65536 * 4 * 8
@@ -292,11 +300,12 @@ static inline enum zsv_writer_status zsv_writer_cell_aux(zsv_csv_writer w, const
                                                          char check_if_needs_quoting) {
   if (len) {
     if (check_if_needs_quoting) {
-      unsigned char *quoted_s = zsv_csv_quote(s, len, w->buff, w->buffsize);
+      size_t quoted_len;
+      unsigned char *quoted_s = zsv_csv_quote_len(s, len, w->buff, w->buffsize, &quoted_len);
       if (!quoted_s)
         zsv_output_buff_write(&w->out, s, len);
       else {
-        zsv_output_buff_write(&w->out, quoted_s, strlen((char *)quoted_s));
+        zsv_output_buff_write(&w->out, quoted_s, quoted_len);
         if (!(w->buff && quoted_s == w->buff))
           free(quoted_s);
       }

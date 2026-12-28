@@ -169,6 +169,12 @@ int main(void) {
     size_t len = 9;
     const unsigned char *t = zsv_strtrim((const unsigned char *)" \t\xC2\xA0x y\t ", &len);
     CHECK(len == 3 && !memcmp(t, "x y", 3), "trim ASCII and U+00A0 whitespace: got %zu bytes", len);
+    // a string that ends in bytes that are not UTF-8 has no last character, so trimming keeps them
+    CHECK(zsv_strlast((const unsigned char *)"a \x80", 3, &cp) == 0, "last char: stray continuation byte");
+    CHECK(zsv_strlast((const unsigned char *)"\xC3\xA9\xA9", 3, &cp) == 0, "last char: U+00E9 and a stray byte");
+    len = 4;
+    t = zsv_strtrim((const unsigned char *)" a \x80", &len);
+    CHECK(len == 3 && !memcmp(t, "a \x80", 3), "trim keeps a stray continuation byte: got %zu bytes", len);
   }
 
   if (failures)

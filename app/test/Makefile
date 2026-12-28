@@ -137,7 +137,7 @@ TESTS+=test-fast-count-row-ends test-select-overwrite-header test-fast-header-qu
 TESTS+=test-blank-quoted-rows test-cut-row-numbers test-select-help-options test-count-cut-row test-parser-fast
 TESTS+=test-tab-auto-recognize
 # select and select-pull cell cleaning; test-select-chunk-alloc and test-select-jobs-serial are with the parallel tests
-TESTS+=test-select-clean-once test-select-pull-clean-once test-select-search-nul
+TESTS+=test-select-clean-once test-select-pull-clean-once test-select-search-nul test-select-raw-bytes
 # The redline tests pin output determinism via SOURCE_DATE_EPOCH and exercise the unified
 # `cli` / `--help-topic` routing. emscripten's getenv does not see host env vars (only a
 # minimal built-in ENV), and that multi-binary orchestration is not set up in the emcc/wasm
@@ -976,6 +976,18 @@ ifeq ($(HAVE_PCRE2_8),1)
 else
 	@echo "  regex not available in this build"
 endif
+
+# Cell bytes that are not text reach the output unchanged: a NUL inside a cell that needs quotes, and
+# bytes that are not UTF-8 after a space at the end of a cell. The input is its own expected output
+# $(call select_raw_bytes,program-and-options)
+select_raw_bytes=${PREFIX} ${BUILD_DIR}/bin/$(1) ${TMP_DIR}/$@.csv ${REDIRECT} ${TMP_DIR}/$@.out && \
+  ${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL}
+test-select-raw-bytes: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv_select-pull${EXE}
+	@${TEST_INIT}
+	@printf 'a,b\n"x,\000y""z",2\nprice \200,20 \260\n"p, \200\200",\303\251 \251\n' > ${TMP_DIR}/$@.csv
+	@$(call select_raw_bytes,zsv_select${EXE} --parser compat)
+	@$(call select_raw_bytes,zsv_select${EXE} --parser fast)
+	@$(call select_raw_bytes,zsv_select-pull${EXE})
 
 # A quoted header cell: select --parser fast writes and matches it unquoted, as compat does, also
 # when header rows are merged (-d)
