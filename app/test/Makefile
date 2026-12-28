@@ -3108,6 +3108,16 @@ test-sheet-all: \
 	test-sheet-quit-signal-ignored \
 	${SHEET_ONLY_CRLF_TESTS} \
 	test-sheet-edit-help \
+	test-sheet-undo-cell \
+	test-sheet-undo-struct \
+	test-sheet-undo-large \
+	test-sheet-undo-save \
+	test-sheet-undo-other-view \
+	test-sheet-undo-commit \
+	test-sheet-undo-limit \
+	test-sheet-undo-mode \
+	test-sheet-undo-cut \
+	test-sheet-undo-columns \
 	${SHEET_REGEX_TESTS}
 	@rm -f tmux-*.log zSE*
 	@(for SESSION in $^; do ! tmux -L "$$SESSION" kill-server 2>/dev/null || true; done && ${TEST_PASS} || ${TEST_FAIL})
@@ -5666,6 +5676,331 @@ test-sheet-suspend: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	${EXPECT} $@ moved && \
 	tmux -L $@ send-keys -t $@ ":q" Enter && \
 	${TYPE_COMMAND} $@ exit && \
+	${WAIT_FOR_EXIT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# undo and redo of cell edits: a stored value is a step, the cursor goes to the cell, and a new edit
+# drops what was undone. Undoing everything leaves nothing to save (:q does not ask), and a short
+# row its length
+test-sheet-undo-cell: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B,C\n1,x,y\n2\n3,p,q\n' > ${TMP_DIR}/$@.csv && cp ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-orig.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ none && \
+	tmux -L $@ send-keys -t $@ "l" "i" C-a "X" Enter ":cell \"a b\"" Enter "j" "l" ":cell Z" Enter "h" "k" "k" ":cell HDR" Enter && \
+	${EXPECT} $@ edited && \
+	tmux -L $@ send-keys -t $@ "G" "u" && \
+	${EXPECT} $@ header && \
+	tmux -L $@ send-keys -t $@ C-r && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ ":undo" Enter "u" "u" "u" && \
+	${EXPECT} $@ all && \
+	tmux -L $@ send-keys -t $@ ":w $@-out.csv" Enter C-r ":redo" Enter ":cell new" Enter C-r && \
+	${EXPECT} $@ dropped && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ to-second && \
+	tmux -L $@ send-keys -t $@ ":undo 2" Enter && \
+	${EXPECT} $@ usage && \
+	tmux -L $@ send-keys -t $@ "u" "u" && \
+	${EXPECT} $@ clean && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	cmp ${TMP_DIR}/$@-orig.csv ${TMP_DIR}/$@.csv && \
+	cmp ${TMP_DIR}/$@-orig.csv ${TMP_DIR}/$@-out.csv && ${TEST_PASS} || ${TEST_FAIL})
+
+# undo and redo of every row and column insert and delete, with cell edits before and between them:
+# undoing them all gives back the file's bytes, and redoing them all the bytes they had given
+test-sheet-undo-struct: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B,C\n1,x,y\n2\n3,"p,p",q\n4,r,s\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 10 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "l" "l" ":cell E" Enter C-o "d" "d" C-o "o" ":cell new" Enter C-o "O" "l" C-o "c" ":cell c" Enter C-o "C" && \
+	${EXPECT} $@ inserted && \
+	tmux -L $@ send-keys -t $@ "h" C-o "d" "c" "G" C-o "d" "r" "g" "g" "k" C-o "d" "d" C-o "O" ":w $@-1.csv" Enter && \
+	${EXPECT} $@ done && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ header-insert && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ header-delete && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ row-delete && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ column-delete && \
+	tmux -L $@ send-keys -t $@ "u" "u" "u" "u" "u" "u" && \
+	${EXPECT} $@ two-left && \
+	tmux -L $@ send-keys -t $@ "u" "u" && \
+	${EXPECT} $@ undone && \
+	tmux -L $@ send-keys -t $@ ":w $@-2.csv" Enter && \
+	${EXPECT} $@ undone-saved && \
+	tmux -L $@ send-keys -t $@ C-r C-r C-r C-r C-r C-r C-r C-r C-r C-r C-r C-r ":w $@-3.csv" Enter && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ "u" "u" "u" "u" "u" "u" "u" "u" "u" "u" "u" "u" && \
+	${EXPECT} $@ undone-again && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	cmp ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-2.csv && \
+	cmp ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-3.csv && \
+	! cmp -s ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv && ${TEST_PASS} || ${TEST_FAIL})
+
+# undo moves to a change far from the screen, through the restored file's index, also from
+# the header while the rows below it are scrolled
+test-sheet-undo-large: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@(echo n,v; seq 1 3000 | sed 's/.*/&,&/') > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "G" C-o "d" "d" "1500G" "l" ":cell far" Enter "g" "g" C-o "d" "d" "G" && \
+	${EXPECT} $@ done && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ top && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ middle && \
+	tmux -L $@ send-keys -t $@ "g" "g" "u" && \
+	${EXPECT} $@ bottom && \
+	tmux -L $@ send-keys -t $@ C-r C-r && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ "u" "u" && \
+	${EXPECT} $@ undone && \
+	tmux -L $@ send-keys -t $@ "1497G" ":cell m" Enter "g" "g" "k" ":cell H" Enter "1500G" "u" "u" && \
+	${EXPECT} $@ from-header && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# undo goes back past a save, in place or not, and the result is itself unsaved until the next save.
+# If the opened file was moved away, a save says that undo cannot go back to it, and later steps still work
+test-sheet-undo-save: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\n1,x\n2,y\n' > ${TMP_DIR}/$@.csv && cp ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-orig.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "l" "l" ":cell X" Enter ":w" Enter "u" && \
+	${EXPECT} $@ in-place && \
+	tmux -L $@ send-keys -t $@ C-r && \
+	${EXPECT} $@ in-place-redone && \
+	tmux -L $@ send-keys -t $@ "u" ":cell Q" Enter && \
+	${EXPECT} $@ diverged && \
+	tmux -L $@ send-keys -t $@ "u" C-o "d" "d" ":w" Enter && \
+	${EXPECT} $@ saved && \
+	printf 'A,B\n2,y\n' | cmp - ${TMP_DIR}/$@.csv && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ undone && \
+	tmux -L $@ send-keys -t $@ ":w" Enter && \
+	${EXPECT} $@ undone-saved && \
+	cmp ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-orig.csv && \
+	tmux -L $@ send-keys -t $@ C-r && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ clean && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	tmux -L $@ new-session -x 110 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open-wide && \
+	tmux -L $@ send-keys -t $@ C-o "d" "d" "l" "l" ":cell Y" Enter && \
+	${EXPECT} $@ before-move && \
+	mv ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-moved.csv && \
+	tmux -L $@ send-keys -t $@ ":w" Enter && \
+	${EXPECT} $@ moved && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ moved-undone && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ moved-none && \
+	tmux -L $@ send-keys -t $@ ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	printf 'A,B\n2,Y\n' | cmp - ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL})
+
+# a view's undo can lead back to the file it opened, also after another view of that file saves over it
+test-sheet-undo-other-view: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\n1,x\n2,y\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ C-o "d" "d" "e" "$@.csv" Enter && \
+	${EXPECT} $@ second && \
+	tmux -L $@ send-keys -t $@ "l" "l" ":cell LONGER" Enter ":w" Enter && \
+	${EXPECT} $@ second-saved && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ back && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ undone && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	printf 'A,B\n1,LONGER\n2,y\n' | cmp - ${TMP_DIR}/$@.csv && ${TEST_PASS} || ${TEST_FAIL})
+
+# a filter writes pending edits to a new data file: undo and redo still work across it, and the
+# filter result has a history of its own
+test-sheet-undo-commit: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\n1,foo\n2,bar\n3,food\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "l" "l" ":cell foot" Enter "f" "foo" Enter && \
+	${EXPECT} $@ filtered && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ own-history && \
+	tmux -L $@ send-keys -t $@ "l" ":cell mine" Enter "u" && \
+	${EXPECT} $@ own-undone && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ back && \
+	tmux -L $@ send-keys -t $@ ":cell again" Enter "u" && \
+	${EXPECT} $@ second && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ first && \
+	tmux -L $@ send-keys -t $@ C-r C-r && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ "u" "u" "f" "foot" Enter && \
+	${EXPECT} $@ filtered-undone && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ back-again && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${WAIT_FOR_EXIT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# undo keeps the temp files of inserts and deletes up to a size limit, dropping the oldest steps but
+# never the latest insert or delete, and removes them all on exit. A save that drops steps says so
+test-sheet-undo-limit: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@(echo n; seq 1 50) > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	D=$$(mktemp -d ${TMP_DIR}/$@.XXXXXX) && \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && TMPDIR=$$D ZSVSHEET_UNDO_MAX_BYTES=300 ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ ":cell a" Enter C-o "d" "d" C-o "d" "d" C-o "d" "d" C-o "d" "d" C-o "d" "d" && \
+	${EXPECT} $@ deleted && \
+	[ -n "$$(ls $$D)" ] && \
+	tmux -L $@ send-keys -t $@ "u" "u" "u" "u" "u" "u" && \
+	${EXPECT} $@ oldest && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
+	${EXPECT} $@ still-modified && \
+	tmux -L $@ send-keys -t $@ "yes" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	[ -z "$$(ls $$D)" ] && \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && TMPDIR=$$D ZSVSHEET_UNDO_MAX_BYTES=1 ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ C-o "d" "d" C-o "d" "d" C-o "d" "d" "u" "u" "u" && \
+	${EXPECT} $@ latest && \
+	tmux -L $@ send-keys -t $@ ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	tmux -L $@ new-session -x 110 -y 6 -d -s $@ "cd ${TMP_DIR} && TMPDIR=$$D ZSVSHEET_UNDO_MAX_BYTES=1 ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open-wide && \
+	tmux -L $@ send-keys -t $@ C-o "d" "d" C-o "d" "d" ":w" Enter && \
+	${EXPECT} $@ save-drops && \
+	tmux -L $@ send-keys -t $@ "u" "u" && \
+	${EXPECT} $@ after-save && \
+	tmux -L $@ send-keys -t $@ ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	[ -z "$$(ls $$D)" ] && ${TEST_PASS} || ${TEST_FAIL})
+
+# edit mode's undo and redo keys. While a value is typed they do nothing, and <ctrl>z suspends
+# outside edit mode only, before and after it
+test-sheet-undo-mode: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\n1,x\n2,y\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 7 -d -s $@ "cd ${TMP_DIR} && exec env PS1='$$ ' SHEET='${PREFIX} $<' sh -i" && \
+	${TYPE_COMMAND} $@ '$$SHEET $@.csv' && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ ":editmode" Enter && \
+	${EXPECT} $@ on && \
+	tmux -L $@ send-keys -t $@ Right Right "u" Enter "v" Enter C-z && \
+	${EXPECT} $@ undo && \
+	tmux -L $@ send-keys -t $@ C-z && \
+	${EXPECT} $@ undo-2 && \
+	tmux -L $@ send-keys -t $@ C-y && \
+	${EXPECT} $@ redo && \
+	tmux -L $@ send-keys -t $@ C-o "u" && \
+	${EXPECT} $@ prefix-undo && \
+	tmux -L $@ send-keys -t $@ C-o C-r && \
+	${EXPECT} $@ prefix-redo && \
+	tmux -L $@ send-keys -t $@ "t" C-z C-y "w" Enter && \
+	${EXPECT} $@ typing && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ off && \
+	tmux -L $@ send-keys -t $@ C-z && \
+	${TYPE_COMMAND} $@ '[ $$? -gt 128 ] && echo SUSP""ENDED' && \
+	for i in $$(seq 50); do tmux -L $@ capture-pane -p -t $@ | grep -q SUSPENDED && break; sleep 0.1; done && \
+	tmux -L $@ capture-pane -p -t $@ | grep -q SUSPENDED && \
+	${TYPE_COMMAND} $@ fg && \
+	tmux -L $@ send-keys -t $@ ":editmode" Enter && \
+	${EXPECT} $@ on-again && \
+	tmux -L $@ send-keys -t $@ C-z && \
+	${EXPECT} $@ resumed && \
+	tmux -L $@ send-keys -t $@ Escape ":q!" Enter && \
+	${TYPE_COMMAND} $@ exit && \
+	${WAIT_FOR_EXIT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# undo gives back the whole of a value longer than the screen holds, also once a filter has written
+# the edit to a new data file
+test-sheet-undo-cut: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@(echo A,B; awk 'BEGIN{printf "1,\""; for(i=0;i<5000;i++) printf "%09d,", i; print "\""}'; echo 2,y) > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 60 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ "l" "l" ":cell s" Enter "f" "y" Enter && \
+	${EXPECT} $@ filtered && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ back && \
+	tmux -L $@ send-keys -t $@ "u" ":w $@-1.csv" Enter && \
+	${EXPECT} $@ undone && \
+	tmux -L $@ send-keys -t $@ ":cell t" Enter "u" C-r && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ "u" ":w $@-2.csv" Enter && \
+	${EXPECT} $@ undone-2 && \
+	tmux -L $@ send-keys -t $@ ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	cmp ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-1.csv && \
+	cmp ${TMP_DIR}/$@.csv ${TMP_DIR}/$@-2.csv && ${TEST_PASS} || ${TEST_FAIL})
+
+# columns hidden on either side of an insert stay hidden through its undo and redo; an edit in a
+# hidden column is undone where it is; column changes wait while :compare is on; a file with only a
+# header works
+test-sheet-undo-columns: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@(echo A,B,C,D,E; seq 1 1200 | sed 's/.*/&,b,c,d,e/'; echo 1,2,3,4,5,6,7,8) > ${TMP_DIR}/$@.csv
+	@printf 'A,B\n' > ${TMP_DIR}/$@-1.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ ":hide-column B" Enter ":hide-column D" Enter "l" "l" C-o "c" && \
+	${EXPECT} $@ inserted && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ undone && \
+	tmux -L $@ send-keys -t $@ C-r && \
+	${EXPECT} $@ redone && \
+	tmux -L $@ send-keys -t $@ "u" && \
+	${EXPECT} $@ undone-again && \
+	tmux -L $@ send-keys -t $@ ":cell HID" Enter ":hide-column" Enter "u" && \
+	${EXPECT} $@ hidden-edit && \
+	tmux -L $@ send-keys -t $@ ":unhide-column" Enter C-o "d" "c" ":compare 1v2" Enter "u" && \
+	${EXPECT} $@ compare && \
+	tmux -L $@ send-keys -t $@ ":q!" Enter && \
+	${WAIT_FOR_EXIT} $@ && \
+	tmux -L $@ new-session -x 80 -y 6 -d -s $@ "cd ${TMP_DIR} && ${PREFIX} $< $@-1.csv" && \
+	${EXPECT} $@ open-1 && \
+	tmux -L $@ send-keys -t $@ "k" "l" ":cell H" Enter C-o "o" "u" && \
+	${EXPECT} $@ header-only && \
+	tmux -L $@ send-keys -t $@ C-r && \
+	${EXPECT} $@ header-only-redone && \
+	tmux -L $@ send-keys -t $@ "u" "u" && \
+	${EXPECT} $@ header-only-undone && \
+	tmux -L $@ send-keys -t $@ ":q" Enter && \
 	${WAIT_FOR_EXIT} $@ && ${TEST_PASS} || ${TEST_FAIL})
 
 # a buffer without a file (help) saves its cells

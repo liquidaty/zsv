@@ -218,11 +218,18 @@ static size_t zsvsheet_ui_buffer_max_cols(const struct zsvsheet_ui_buffer *uib) 
 }
 
 // Show the parser's current row, row 0 of uib's data file, as the header: a reload through the
-// index starts past it and never rewrites buffer row 0 (see read_data())
+// index starts past it and never rewrites buffer row 0 (see read_data()). Pending edits apply
 static enum zsvsheet_priv_status zsvsheet_ui_buffer_show_header(struct zsvsheet_ui_buffer *uib, zsv_parser parser) {
   enum zsvsheet_priv_status stat = zsvsheet_ui_buffer_fit_cols(uib, zsv_cell_count(parser));
   if (stat == zsvsheet_priv_status_ok)
     stat = zsvsheet_ui_buffer_write_parsed_row(uib, parser, 0, 0, zsvsheet_ui_buffer_data_col_offset(uib));
+  const struct zsvsheet_edits *e = &uib->edits;
+  for (size_t i = 0; i < e->count && !e->items[i].row && stat == zsvsheet_priv_status_ok; i++) {
+    const struct zsvsheet_cell_edit *c = &e->items[i];
+    if ((stat = zsvsheet_ui_buffer_fit_cols(uib, c->col + 1)) == zsvsheet_priv_status_ok)
+      stat = zsvsheet_screen_buffer_write_cell_w_len(uib->buffer, 0, c->col + zsvsheet_ui_buffer_data_col_offset(uib),
+                                                     c->value, c->len);
+  }
   return stat;
 }
 

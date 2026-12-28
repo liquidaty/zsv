@@ -1,5 +1,5 @@
 Key(s)                    Action                    Description
-<ctrl>o d c               delete-column             Delete the column under t
-:save                     save                      As :w, but does nothing w
 :save-rownum              save-rownum               As :w, keeping a Row # co
-Sort only available for tabular data buffers :save-rownum
+u                         undo                      Undo the last cell edit,
+<ctrl>r                   redo                      Redo what was last undone
+Sort only available for tabular data buffers <ctrl>r

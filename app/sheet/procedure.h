@@ -50,6 +50,8 @@ enum {
   zsvsheet_builtin_proc_edit,
   zsvsheet_builtin_proc_write,
   zsvsheet_builtin_proc_edit_mode,
+  zsvsheet_builtin_proc_undo,
+  zsvsheet_builtin_proc_redo,
   zsvsheet_builtin_proc_quit_hint,
   zsvsheet_builtin_proc_copy_cell,
   zsvsheet_builtin_proc_hide_column,

@@ -295,6 +295,8 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
     .ch_name = ":save-rownum",
     .proc_id = zsvsheet_builtin_proc_save_rownum,
   },
+  { .ch = 'u',                 .proc_id = zsvsheet_builtin_proc_undo,          },
+  { .ch = ZSVSHEET_CTRL('r'),  .proc_id = zsvsheet_builtin_proc_redo,          },
   { .ch = -1                                                                   }
 };
 /* clang-format on */
@@ -425,6 +427,7 @@ struct zsvsheet_ch_name zsvsheet_common_ch_names[] = {
   { .ch = ZSVSHEET_CTRL('e'), .name = "<ctrl>e"         },
   { .ch = ZSVSHEET_CTRL('f'), .name = "<ctrl>f"         },
   { .ch = ZSVSHEET_CTRL('h'), .name = "<ctrl>f"         },
+  { .ch = ZSVSHEET_CTRL('r'), .name = "<ctrl>r"         },
   { .ch = ZSVSHEET_CTRL('u'), .name = "<ctrl>u"         },
   { .ch = ZSVSHEET_CTRL('v'), .name = "<ctrl>v"         },
   { .ch = KEY_NPAGE,          .name = "<page up>"       },

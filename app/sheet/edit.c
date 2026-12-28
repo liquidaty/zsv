@@ -68,6 +68,39 @@ static int zsvsheet_export_warn(void *ctx, const char *fmt, ...) {
   return 0;
 }
 
+// A parser that reads a buffer's data from its first row, the header
+struct zsvsheet_data_reader {
+  FILE *stream;
+  zsv_parser parser;
+  struct zsvsheet_export_warning warning;
+};
+
+// Open data_filename (NULL: uib's own file), read with opts. Returns 0, or -1 with the reason in
+// err. Close r either way
+static int zsvsheet_data_reader_open(struct zsvsheet_data_reader *r, struct zsvsheet_ui_buffer *uib,
+                                     const char *data_filename, const struct zsv_opts *opts, char *err, size_t errsz) {
+  memset(r, 0, sizeof(*r));
+  const char *src = data_filename ? data_filename : uib->filename;
+  struct zsv_opts o = *opts;
+  if (!(o.stream = r->stream = zsv_fopen(src, "rb"))) {
+    snprintf(err, errsz, "%s: %s", src, strerror(errno));
+    return -1;
+  }
+  o.errprintf = zsvsheet_export_warn;
+  o.errf = &r->warning;
+  if (zsv_new_with_properties(&o, uib->custom_prop_handler, src, &r->parser) != zsv_status_ok) {
+    snprintf(err, errsz, "unable to read %s", src);
+    return -1;
+  }
+  return 0;
+}
+
+static void zsvsheet_data_reader_close(struct zsvsheet_data_reader *r) {
+  zsv_delete(r->parser);
+  if (r->stream)
+    fclose(r->stream);
+}
+
 // Write an empty row of `cols` cells (at least one: a row needs a cell to be written)
 static enum zsv_writer_status zsvsheet_export_blank_row(zsv_csv_writer w, size_t cols) {
   enum zsv_writer_status wstat = zsv_writer_status_ok;
@@ -81,19 +114,11 @@ static int zsvsheet_export_file_rows(struct zsvsheet_ui_buffer *uib, zsv_csv_wri
                                      char *err, size_t errsz) {
   int rc = -1;
   const char *src = uib->data_filename ? uib->data_filename : uib->filename;
-  zsv_parser parser = NULL;
-  struct zsvsheet_export_warning warning = {0};
-  struct zsv_opts opts = uib->zsv_opts;
-  if (!(opts.stream = zsv_fopen(src, "rb"))) {
-    snprintf(err, errsz, "%s: %s", src, strerror(errno));
-    return -1;
-  }
-  opts.errprintf = zsvsheet_export_warn;
-  opts.errf = &warning;
-  if (zsv_new_with_properties(&opts, uib->custom_prop_handler, src, &parser) != zsv_status_ok) {
-    snprintf(err, errsz, "unable to read %s", src);
+  struct zsvsheet_data_reader reader;
+  if (zsvsheet_data_reader_open(&reader, uib, uib->data_filename, &uib->zsv_opts, err, errsz))
     goto out;
-  }
+  const zsv_parser parser = reader.parser;
+  const struct zsvsheet_export_warning *warning = &reader.warning;
 
   // the written file is read back with the same column limit, so no row may exceed it
   const size_t max_cols = zsvsheet_ui_buffer_max_cols(uib);
@@ -115,7 +140,7 @@ static int zsvsheet_export_file_rows(struct zsvsheet_ui_buffer *uib, zsv_csv_wri
   enum zsv_writer_status wstat = zsv_writer_status_ok;
   size_t row = 0;
   for (;
-       wstat == zsv_writer_status_ok && !warning.warned && !too_wide && (zst = zsv_next_row(parser)) == zsv_status_row;
+       wstat == zsv_writer_status_ok && !warning->warned && !too_wide && (zst = zsv_next_row(parser)) == zsv_status_row;
        row++) {
     size_t n = zsv_cell_count(parser);
     size_t row_end = k; // edits [k, row_end) belong to this row
@@ -172,15 +197,15 @@ static int zsvsheet_export_file_rows(struct zsvsheet_ui_buffer *uib, zsv_csv_wri
       header_cols = written_cols;
     widest = written_cols > widest ? written_cols : widest;
   }
-  const char read_all = !warning.warned && !too_wide && wstat == zsv_writer_status_ok &&
+  const char read_all = !warning->warned && !too_wide && wstat == zsv_writer_status_ok &&
                         (zst == zsv_status_done || zst == zsv_status_no_more_input);
   if (read_all && row == row_insert_at) { // after the last row
     wstat = zsvsheet_export_blank_row(w, header_cols);
     widest = header_cols > widest ? header_cols : widest;
   }
 
-  if (warning.warned)
-    snprintf(err, errsz, "%s", warning.msg);
+  if (warning->warned)
+    snprintf(err, errsz, "%s", warning->msg);
   else if (too_wide)
     snprintf(err, errsz, "a row would have more than %zu columns (--max-column-count)", max_cols);
   else if (wstat != zsv_writer_status_ok)
@@ -198,13 +223,15 @@ static int zsvsheet_export_file_rows(struct zsvsheet_ui_buffer *uib, zsv_csv_wri
     snprintf(err, errsz, "%s has fewer rows than when it was edited", src);
   else {
     rc = 0;
-    if (op)
+    if (op) {
       op->widest = widest;
+      op->src_widest = src_widest;
+      op->src_bytes = zsv_cum_scanned_length(parser);
+    }
   }
 
 out:
-  zsv_delete(parser);
-  fclose(opts.stream);
+  zsvsheet_data_reader_close(&reader);
   return rc;
 }
 
@@ -272,28 +299,24 @@ static struct zsv_opts zsvsheet_data_file_opts(const struct zsv_opts *src) {
 }
 
 // Make uib read a file that already holds every edit and the rows ix indexes: take
-// ownership of new_data_filename (NULL: keep reading the current file, which has been
-// rewritten) and of ix
-static void zsvsheet_ui_buffer_adopt(struct zsvsheet_ui_buffer *uib, char *new_data_filename, struct zsv_index *ix) {
-  zsvsheet_ui_buffer_stop_worker(uib); // it may be reading the old file or index
-
-  pthread_mutex_lock(&uib->mutex);
-  struct zsv_index *old_ix = uib->index;
-  uib->index = ix;
-  uib->index_started = 1;
-  uib->index_ready = 1;
-  pthread_mutex_unlock(&uib->mutex);
-  zsv_index_delete(old_ix);
-
-  if (new_data_filename) {
-    if (uib->data_filename) { // a temp file the buffer owns
-      unlink(uib->data_filename);
-      free(uib->data_filename);
-    }
-    uib->data_filename = new_data_filename;
-  }
-  zsvsheet_edits_clear(&uib->edits);
-  uib->zsv_opts = zsvsheet_data_file_opts(&uib->zsv_opts);
+// ownership of new_data_filename (NULL: keep reading the buffer's own file, which has been
+// rewritten) and of ix. The state uib had goes to prior, or if that is NULL is freed
+static void zsvsheet_ui_buffer_adopt(struct zsvsheet_ui_buffer *uib, char *new_data_filename, struct zsv_index *ix,
+                                     struct zsvsheet_data_state *prior) {
+  if (!prior)
+    zsvsheet_ui_buffer_stop_worker(uib); // the index it builds is not needed
+  struct zsvsheet_data_state st = {
+    .data_filename = new_data_filename,
+    .index = ix,
+    .zsv_opts = zsvsheet_data_file_opts(&uib->zsv_opts),
+    .dimensions = uib->dimensions,
+    .data_id = ++uib->last_data_id,
+  };
+  zsvsheet_ui_buffer_swap_state(uib, &st);
+  if (prior)
+    *prior = st;
+  else
+    zsvsheet_data_state_clear(&st);
 }
 
 // Outcome of zsvsheet_ui_buffer_rewrite()
@@ -304,9 +327,12 @@ enum zsvsheet_rewrite_status {
 };
 
 // Write uib's pending edits, and op if non-NULL (setting its widest), into a new temp data file
-// that uib then reads, so that whatever reads the file sees them, and show the file's header row
+// that uib then reads, so that whatever reads the file sees them, and show the file's header row.
+// Unless this fails, the state uib had goes to prior (NULL: it is freed)
 static enum zsvsheet_rewrite_status zsvsheet_ui_buffer_rewrite(struct zsvsheet_ui_buffer *uib,
-                                                               struct zsvsheet_struct_op *op, char *err, size_t errsz) {
+                                                               struct zsvsheet_struct_op *op,
+                                                               struct zsvsheet_data_state *prior, char *err,
+                                                               size_t errsz) {
   if (!uib->edits.count && !op)
     return zsvsheet_rewrite_ok;
   enum zsvsheet_rewrite_status rc = zsvsheet_rewrite_failed;
@@ -336,7 +362,7 @@ static enum zsvsheet_rewrite_status zsvsheet_ui_buffer_rewrite(struct zsvsheet_u
     snprintf(err, errsz, "unable to read the temporary file");
     goto out;
   }
-  zsvsheet_ui_buffer_adopt(uib, tmp, ix);
+  zsvsheet_ui_buffer_adopt(uib, tmp, ix, prior);
   tmp = NULL;
   ix = NULL;
   rc = zsvsheet_rewrite_ok;
@@ -361,7 +387,7 @@ out:
 // there are none, or the header could not be fully shown, which the status then says), or -1
 // with a message in err
 static int zsvsheet_ui_buffer_commit_edits(struct zsvsheet_ui_buffer *uib, char *err, size_t errsz) {
-  enum zsvsheet_rewrite_status rc = zsvsheet_ui_buffer_rewrite(uib, NULL, err, errsz);
+  enum zsvsheet_rewrite_status rc = zsvsheet_ui_buffer_rewrite(uib, NULL, NULL, err, errsz);
   if (rc == zsvsheet_rewrite_header_unshown)
     zsvsheet_ui_buffer_set_status(uib, err);
   return rc == zsvsheet_rewrite_failed ? -1 : 0;
@@ -372,9 +398,48 @@ static char zsvsheet_save_drops_rownum(const struct zsvsheet_ui_buffer *uib, cha
   return uib->rownum_added && !keep_rownum;
 }
 
+// Copy the file src names over the file dest names. Returns 0 if all of it was written, else -1
+static int zsvsheet_copy_file(const char *src, const char *dest) {
+  FILE *in = zsv_fopen(src, "rb");
+  FILE *out = in ? zsv_fopen(dest, "wb") : NULL;
+  int failed = !out || zsv_copy_file_ptr(in, out) || ferror(in);
+  if (out && fclose(out))
+    failed = 1;
+  if (in)
+    fclose(in);
+  return failed ? -1 : 0;
+}
+
+// Before a save replaces the file at path: an undo step, of uib or of a buffer beneath it, may lead
+// back to that file as it is now, so give the step a copy. Drop the steps up to it instead if the
+// file it needs is gone (path_is_new: the save just created path), is not plain CSV (a copy under
+// another name may not read back as it does), is over the size limit, or cannot be copied.
+// Returns whether any were dropped
+static char zsvsheet_undo_keep_source(struct zsvsheet_ui_buffer *uib, const char *path, char path_is_new) {
+  char dropped = 0;
+  for (struct zsvsheet_ui_buffer *b = uib; b; b = b->prior) {
+    struct zsvsheet_undo *u = &b->undo;
+    size_t i = 0; // the one step that can lead back to b's own file: later ones lead to temp files
+    while (i < u->pos && !(u->items[i].state && !u->items[i].state->data_filename))
+      i++;
+    if (i == u->pos || !b->filename || !zsv_same_file(b->filename, path)) // -1: cannot tell
+      continue;
+    char *copy = b->filename_plain_csv && !path_is_new ? zsv_get_temp_filename(ZSVSHEET_COMMIT_TEMP_PREFIX) : NULL;
+    u->items[i].state->data_filename = copy;
+    if (copy && zsvsheet_undo_trim(u)) // before copying; this step is the first the limit drops
+      dropped = 1;
+    else if (!copy || zsvsheet_copy_file(b->filename, copy)) {
+      zsvsheet_undo_drop_oldest(u, i + 1);
+      dropped = 1;
+    }
+  }
+  return dropped;
+}
+
 // Save uib as CSV to path, the file target names, without a "Row #" column sheet added unless
 // keep_rownum. Rows are written to a temp file beside it that then replaces it, so a failure
-// leaves it as it was. Returns 0, or -1 with the reason, which names target, in err
+// leaves it as it was. Returns 0, with err empty or saying what undo lost, or -1 with the reason,
+// which names target, in err
 static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char *target, const char *path,
                                       char keep_rownum, char *err, size_t errsz) {
   // refuse what would not read back as it reads now, under either name (properties and
@@ -483,6 +548,7 @@ static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char
     snprintf(err, errsz, "unable to set permissions: %s", strerror(perm_err));
     goto out;
   }
+  const char undo_dropped = zsvsheet_undo_keep_source(uib, path, created_path);
   if (in_place)
     zsvsheet_ui_buffer_stop_worker(uib); // Windows cannot replace a file the index worker holds open
   int replace_err = zsv_replace_file(tmp, path);
@@ -495,18 +561,19 @@ static int zsvsheet_ui_buffer_save_to(struct zsvsheet_ui_buffer *uib, const char
   free(tmp);
   tmp = NULL;
   rc = 0;
+  snprintf(err, errsz, "%s", undo_dropped ? "; older undo steps dropped" : "");
 
   // the replace gave path a new file. A hard link to the opened file is another name for
   // it, so the opened name may still name the old file, unchanged and without the edits
   const char saved_source = saves_source && zsv_same_file(uib->filename, path) == 1;
   if (in_place && saved_source) { // reuse the index built while writing, rather than index the file again
-    zsvsheet_ui_buffer_adopt(uib, NULL, ix);
+    zsvsheet_ui_buffer_adopt(uib, NULL, ix, NULL);
     ix = NULL;
   } else if (in_place) // the stopped index worker may have left a partial index of the old file
     zsvsheet_ui_buffer_reset_index(uib);
   // a save that kept an added Row # wrote something other than what :w writes there
   if ((saved_source || !uib->filename) && !keeps_added_rownum) {
-    uib->modified = 0;
+    uib->undo.saved = uib->undo.pos;
     if (!uib->filename && zsvsheet_ui_buffer_has_file(uib)) // name the buffer after the file it was saved as
       uib->filename = strdup(target); // as typed: each :w resolves it again. On failure the next :w asks again
   }
@@ -525,7 +592,7 @@ out:
 }
 
 // Save uib as CSV to target, or to the file it links to, as zsvsheet_ui_buffer_save_to() does.
-// Returns 0, or -1 with the reason in err
+// Returns 0, or -1, with err as it sets it
 static int zsvsheet_ui_buffer_save(struct zsvsheet_ui_buffer *uib, const char *target, char keep_rownum, char *err,
                                    size_t errsz) {
   char *path = zsv_final_path(target);
@@ -622,12 +689,66 @@ static const char *zsvsheet_modified_text(int edit_mode) {
 // the key that saves changes with the mode, so leaving or entering edit mode updates what the
 // footer says
 static void zsvsheet_modified_status(const struct zsvsheet_sheet_context *state, struct zsvsheet_ui_buffer *uib) {
-  if (uib->modified)
+  if (zsvsheet_ui_buffer_modified(uib))
     zsvsheet_ui_buffer_set_status(uib, zsvsheet_modified_text(state->edit_mode));
 }
 
-// Set the cell at pos to value, recording it as an edit. Returns 0, or -1 (after setting
-// the status) if the value could not be kept
+// Fill in step for an edit that sets the cell at pos to value. Returns 0, or -1 with the reason in err
+static int zsvsheet_undo_cell_step(struct zsvsheet_undo_step *step, struct zsvsheet_ui_buffer *uib,
+                                   const struct zsvsheet_cell_pos *pos, const char *value, char *err, size_t errsz) {
+  memset(step, 0, sizeof(*step));
+  step->row = pos->raw_row;
+  step->col = zsvsheet_cell_data_col(uib, pos);
+  const struct zsvsheet_edits *e = &uib->edits;
+  const size_t i = zsvsheet_edits_lower_bound(e, step->row, step->col);
+  const char pending = i < e->count && e->items[i].row == step->row && e->items[i].col == step->col;
+  step->fresh_data_id = pending ? 0 : uib->data_id;
+
+  struct zsvsheet_data_reader reader = {0};
+  struct zsv_cell old = {0};
+  int rc = -1;
+  if (pending) {
+    old.str = e->items[i].value;
+    old.len = e->items[i].len;
+  } else if (zsvsheet_ui_buffer_has_file(uib) &&
+             zsvsheet_screen_buffer_cell_is_cut(uib->buffer, pos->buff_row, pos->screen_col)) {
+    // the screen holds only the start of the value
+    if (zsvsheet_data_reader_open(&reader, uib, uib->data_filename, &uib->zsv_opts, err, errsz))
+      goto out;
+    enum zsv_status stat = zsv_status_row;
+    for (size_t r = 0; r <= step->row && stat == zsv_status_row; r++)
+      stat = zsv_next_row(reader.parser);
+    if (stat != zsv_status_row) {
+      snprintf(err, errsz, "Unable to read the cell's value");
+      goto out;
+    }
+    old = zsv_get_cell(reader.parser, step->col);
+  } else {
+    old.str = (unsigned char *)zsvsheet_cell_value(uib, pos);
+    old.len = strlen((const char *)old.str);
+  }
+  step->old_len = old.len;
+  step->new_len = strlen(value);
+  step->old_value = malloc(old.len + 1);
+  step->new_value = (unsigned char *)strdup(value);
+  if (!step->old_value || !step->new_value || zsvsheet_undo_reserve(&uib->undo)) {
+    snprintf(err, errsz, "Out of memory");
+    goto out;
+  }
+  if (old.len)
+    memcpy(step->old_value, old.str, old.len);
+  step->old_value[old.len] = '\0';
+  rc = 0;
+
+out:
+  zsvsheet_data_reader_close(&reader);
+  if (rc)
+    zsvsheet_undo_step_clear(step);
+  return rc;
+}
+
+// Set the cell at pos to value, recording it as an edit and an undo step. Returns 0, or -1 (after
+// setting the status) if the value could not be kept
 static int zsvsheet_set_cell(struct zsvsheet_sheet_context *state, struct zsvsheet_ui_buffer *uib,
                              const struct zsvsheet_cell_pos *pos, const char *value) {
   size_t len = strlen(value);
@@ -635,21 +756,29 @@ static int zsvsheet_set_cell(struct zsvsheet_sheet_context *state, struct zsvshe
   if (!zsvsheet_screen_buffer_cell_is_cut(uib->buffer, pos->buff_row, pos->screen_col) &&
       !strcmp(value, zsvsheet_cell_value(uib, pos)))
     return 0;
+  char err[256];
+  struct zsvsheet_undo_step step;
+  if (zsvsheet_undo_cell_step(&step, uib, pos, value, err, sizeof(err))) {
+    zsvsheet_ui_buffer_set_status(uib, err);
+    return -1;
+  }
   if (zsvsheet_ui_buffer_has_file(uib) &&
       zsvsheet_edits_set(&uib->edits, pos->raw_row, zsvsheet_cell_data_col(uib, pos), (const unsigned char *)value,
                          len)) {
+    zsvsheet_undo_step_clear(&step);
     zsvsheet_ui_buffer_set_status(uib, "Out of memory");
     return -1;
   }
   enum zsvsheet_priv_status wstat = zsvsheet_screen_buffer_write_cell_w_len(uib->buffer, pos->buff_row, pos->screen_col,
                                                                             (const unsigned char *)value, len);
   if (wstat != zsvsheet_priv_status_ok && !zsvsheet_ui_buffer_has_file(uib)) { // the screen buffer is the only copy
+    zsvsheet_undo_step_clear(&step);
     zsvsheet_ui_buffer_set_status(uib, "Out of memory");
     return -1;
   }
   if (wstat != zsvsheet_priv_status_ok && pos->buff_row) // a reload shows the recorded edit (and leaves the header row)
     state->display_info.update_buffer = 1;
-  uib->modified = 1;
+  zsvsheet_undo_push(&uib->undo, &step);
   if (wstat != zsvsheet_priv_status_ok && !pos->buff_row)
     zsvsheet_ui_buffer_set_status(uib, "Out of memory: the edit is kept but not shown");
   else
@@ -692,7 +821,10 @@ static zsvsheet_status zsvsheet_edit_handler(struct zsvsheet_proc_context *ctx) 
 static zsvsheet_status zsvsheet_edit_mode_handler(struct zsvsheet_proc_context *ctx) {
   struct zsvsheet_sheet_context *state = (struct zsvsheet_sheet_context *)ctx->subcommand_context;
   state->edit_mode = 1;
-  zsvsheet_modified_status(state, *state->display_info.ui_buffers.current);
+  struct zsvsheet_ui_buffer *uib = *state->display_info.ui_buffers.current;
+  zsvsheet_modified_status(state, uib);
+  if (zsvsheet_suspend_key_set(0)) // <ctrl>z is undo
+    zsvsheet_ui_buffer_set_status(uib, "Unable to set up the terminal: <ctrl>z may suspend sheet; <ctrl>o u undoes");
   return zsvsheet_status_ok;
 }
 
@@ -766,10 +898,15 @@ static zsvsheet_status zsvsheet_edit_mode_key(int ch, struct zsvsheet_sheet_cont
   if (ch == ZSVSHEET_KEY_ESC) {
     state->edit_mode = 0;
     zsvsheet_modified_status(state, uib);
+    if (zsvsheet_suspend_key_set(1))
+      zsvsheet_ui_buffer_set_status(uib, "Unable to restore the terminal: <ctrl>z may not suspend sheet");
     return zsvsheet_status_ok;
   }
   if (ch == ZSVSHEET_CTRL('s'))
     return zsvsheet_proc_invoke_from_keypress(zsvsheet_builtin_proc_write, ch, state);
+  if (ch == ZSVSHEET_CTRL('z') || ch == ZSVSHEET_CTRL('y'))
+    return zsvsheet_proc_invoke_from_keypress(
+      ch == ZSVSHEET_CTRL('z') ? zsvsheet_builtin_proc_undo : zsvsheet_builtin_proc_redo, ch, state);
   if (ch == ZSVSHEET_KEY_COPY || ch == ZSVSHEET_KEY_PASTE)
     return zsvsheet_edit_mode_clipboard(ch, state, uib);
   zsvsheet_proc_id_t move = zsvsheet_edit_nav_proc(ch);
@@ -827,7 +964,7 @@ static zsvsheet_status zsvsheet_write_handler(struct zsvsheet_proc_context *ctx)
     return zsvsheet_status_ok;
   } else if (ctx->num_params == 1)
     target = ctx->params[0].u.string;
-  else if (uib->filename && !uib->modified && ctx->proc_id == zsvsheet_builtin_proc_save) {
+  else if (uib->filename && !zsvsheet_ui_buffer_modified(uib) && ctx->proc_id == zsvsheet_builtin_proc_save) {
     zsvsheet_ui_buffer_set_status(uib, "No changes to save");
     return zsvsheet_status_ok;
   } else if (uib->filename)
@@ -853,10 +990,12 @@ static zsvsheet_status zsvsheet_write_handler(struct zsvsheet_proc_context *ctx)
     const char *blank = zsvsheet_ui_buffer_has_file(uib) && zsvsheet_header_blank(uib, from)
                           ? "; reopening it skips its blank leading rows"
                           : "";
-    if (uib->modified && uib->filename) // saved elsewhere, e.g. :w other.csv, or to another name (hard link)
-      zsvsheet_ui_buffer_set_statusf(uib, "Saved %s%s; %s still has unsaved changes", target, blank, uib->filename);
+    if (zsvsheet_ui_buffer_modified(uib) &&
+        uib->filename) // saved elsewhere, e.g. :w other.csv, or to another name (hard link)
+      zsvsheet_ui_buffer_set_statusf(uib, "Saved %s%s; %s still has unsaved changes%s", target, blank, uib->filename,
+                                     err);
     else
-      zsvsheet_ui_buffer_set_statusf(uib, "Saved %s%s", target, blank);
+      zsvsheet_ui_buffer_set_statusf(uib, "Saved %s%s%s", target, blank, err);
   }
   return zsvsheet_status_ok;
 }

@@ -44,6 +44,7 @@ Current features:
 - View & navigate: view a tabular data file as a grid and navigate around
   - a cell value too long for the status bar is shown whole, word-wrapped in the
     middle of the screen, when the cursor rests on the cell
+- Undo and redo: cell edits, and row and column inserts and deletes
 - Copy: `Ctrl-C` puts the cell under the cursor on the system clipboard
 - vim-like key bindings
   - emacs-like key bindings are still experimental
@@ -154,6 +155,8 @@ Press `?` to see a list of commands:
 | <ctrl>o d c    | delete-column | Delete the column under the cursor               |
 | :save          | save       | As :w, but does nothing when nothing…               |
 | :save-rownum   | save-rownum | As :w, keeping a Row # column that…                |
+| u              | undo       | Undo the last cell edit, or row or column…          |
+| <ctrl>r        | redo       | Redo what was last undone                           |
 
 # Quick usage guide
 
@@ -266,7 +269,8 @@ line starts with `-- EDIT --` while it is on.
 | `Ctrl-S`            | save, as `:w` does                  |                            |
 | `Ctrl-C`            | copy the cell's value               | copy what has been typed   |
 | `Ctrl-V`            | paste into the cell                 | add the copied value       |
-| `Ctrl-O`            | insert or delete a row or column (see below) |                   |
+| `Ctrl-Z`, `Ctrl-Y`  | undo, redo (see [Undo and redo](#undo-and-redo)) |               |
+| `Ctrl-O`            | insert or delete a row or column, undo or redo (see below) |     |
 | `Esc`               | leave edit mode                     | cancel; the cell is unchanged |
 
 `Ctrl-C` in edit mode copies the cell (or, while typing, what has been typed)
@@ -331,6 +335,37 @@ A file saved while its first rows are blank, for example after inserting a row
 above the header, opens without those rows: the parser skips blank leading rows
 unless `--keep-blank-headers` is given. The status line says so after the save.
 
+## Undo and redo
+
+| Action | Outside edit mode | In edit mode         | In either         | Command |
+| ------ | ----------------- | -------------------- | ----------------- | ------- |
+| Undo   | `u`               | `Ctrl-Z`             | `Ctrl-O u`        | `:undo` |
+| Redo   | `Ctrl-R`          | `Ctrl-Y`             | `Ctrl-O Ctrl-R`   | `:redo` |
+
+Each value stored in a cell and each row or column inserted or deleted is one step.
+Undo and redo move the cursor to what changed, and the status line names the step and
+how many more there are. A change made after an undo drops the steps that were undone.
+
+Each buffer has its own steps, which last until it closes. Filters, sorts and pivots
+open a buffer of their own, so `Esc` closes them and undo does not. Hiding a column is
+not a step; use `:unhide-column`.
+
+Steps remain after a save. Undo then changes the buffer, and the file changes at the
+next save. A buffer that undo or redo returns to its last saved state has no unsaved
+changes.
+
+Undo of an insert or delete uses the temporary copy of the data from before it. A buffer
+keeps up to 1 GB of these copies. Past that, the oldest steps are dropped, though the
+latest insert or delete can always be undone. The first save over the opened file after
+an insert or delete also copies the old file, so that undo can go back to it. If that
+copy cannot be made or kept, the status line says that older undo steps were
+dropped. The copies are removed when the buffer closes; if sheet is killed, they remain
+in the system's temporary directory.
+
+While you type a value, the undo and redo keys do nothing; `Esc` cancels the value.
+`:undo` and `:redo` of a column insert or delete are refused while `:compare`
+highlights differences.
+
 ## Closing a buffer or the application
 
 Press `Esc` to close the current buffer (a filter, sort or pivot result, the help
@@ -348,8 +383,8 @@ saves the changes first, and `:q!` quits without asking.
 `Ctrl-C` does not quit. Outside edit mode it copies the cell under the cursor to
 the system clipboard; inside a prompt it cancels the prompt; in edit mode it
 copies the cell there too, keeping a copy within sheet for `Ctrl-V` (see [Edit
-mode](#edit-mode)). `Ctrl-Z` suspends
-sheet to the shell as usual, and `Ctrl-\` still quits at once, without saving.
+mode](#edit-mode)). Outside edit mode, `Ctrl-Z` suspends
+sheet to the shell as usual; in edit mode it undoes. In both, `Ctrl-\` still quits at once, without saving.
 
 ## Commands and Tab completion
 

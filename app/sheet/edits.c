@@ -56,6 +56,15 @@ int zsvsheet_edits_set(struct zsvsheet_edits *e, size_t row, size_t col, const u
   return 0;
 }
 
+void zsvsheet_edits_remove(struct zsvsheet_edits *e, size_t row, size_t col) {
+  size_t i = zsvsheet_edits_lower_bound(e, row, col);
+  if (i >= e->count || e->items[i].row != row || e->items[i].col != col)
+    return;
+  free(e->items[i].value);
+  memmove(&e->items[i], &e->items[i + 1], (e->count - i - 1) * sizeof(*e->items));
+  e->count--;
+}
+
 void zsvsheet_edits_clear(struct zsvsheet_edits *e) {
   for (size_t i = 0; i < e->count; i++)
     free(e->items[i].value);

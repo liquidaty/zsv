@@ -5,6 +5,7 @@
 #include "index.h"
 #include "edits.h"
 #include "hidden-columns.h"
+#include "undo.h"
 
 struct uib_parse_errs {
   size_t count;
@@ -80,11 +81,13 @@ struct zsvsheet_ui_buffer {
 
   struct zsv_prop_handler *custom_prop_handler; // what read_data() parses this buffer's files with
   struct zsvsheet_edits edits;                  // cell edits not yet in the data file
-  struct zsvsheet_hidden_cols hidden_cols;      // view state: screen columns the display skips
+  struct zsvsheet_undo undo;
+  size_t data_id;                          // see struct zsvsheet_data_state
+  size_t last_data_id;                     // the latest one given out
+  struct zsvsheet_hidden_cols hidden_cols; // view state: screen columns the display skips
 
   // main-thread state; not bit-fields, which would share a memory location with the
   // flags below that workers write under the mutex
-  char modified;           // edited since last saved to filename (or since creation)
   char filename_plain_csv; // filename, as parsed, is plain CSV: a save can rewrite it in place
   char rownum_added;       // its "Row #" column is one a filter, sort, :where or drill-down added: :w leaves it out
   char worker_active;      // worker_thread is running or not yet joined
@@ -247,6 +250,35 @@ static void zsvsheet_ui_buffer_reset_index(struct zsvsheet_ui_buffer *ub) {
   zsv_index_delete(ix);
 }
 
+// Exchange what ub reads with *st. An index worker finishes first, so that the index is whole
+static void zsvsheet_ui_buffer_swap_state(struct zsvsheet_ui_buffer *ub, struct zsvsheet_data_state *st) {
+  if (ub->worker_active)
+    zsvsheet_ui_buffer_join_worker(ub);
+  const struct zsvsheet_data_state old = {
+    .data_filename = ub->data_filename,
+    .index = ub->index,
+    .zsv_opts = ub->zsv_opts,
+    .edits = ub->edits,
+    .dimensions = ub->dimensions,
+    .data_id = ub->data_id,
+  };
+  pthread_mutex_lock(&ub->mutex);
+  ub->index = st->index;
+  ub->index_started = ub->index_ready = st->index != NULL;
+  pthread_mutex_unlock(&ub->mutex);
+  ub->data_filename = st->data_filename;
+  ub->zsv_opts = st->zsv_opts;
+  ub->edits = st->edits;
+  ub->dimensions = st->dimensions;
+  ub->data_id = st->data_id;
+  *st = old;
+}
+
+// Whether ub was changed since it was last saved to filename (or since its creation)
+static char zsvsheet_ui_buffer_modified(const struct zsvsheet_ui_buffer *ub) {
+  return ub->undo.pos != ub->undo.saved;
+}
+
 void zsvsheet_ui_buffer_delete(struct zsvsheet_ui_buffer *ub) {
   if (ub) {
     zsvsheet_ui_buffer_stop_worker(ub);
@@ -263,6 +295,7 @@ void zsvsheet_ui_buffer_delete(struct zsvsheet_ui_buffer *ub) {
       unlink(ub->data_filename);
     uib_parse_errs_clear(&ub->parse_errs);
     zsvsheet_edits_clear(&ub->edits);
+    zsvsheet_undo_clear(&ub->undo);
     zsvsheet_hidden_cols_clear(&ub->hidden_cols);
     free(ub->data_filename);
     free(ub->filename);
@@ -287,6 +320,7 @@ struct zsvsheet_ui_buffer *zsvsheet_ui_buffer_new(zsvsheet_screen_buffer_t buffe
   if (uib) {
     uib->buffer = buffer;
     uib->mutex_inited = 1;
+    uib->data_id = uib->last_data_id = 1;
     memcpy(&uib->mutex, &init, sizeof(init));
     if (!(uibopts && uibopts->no_rownum_col_offset))
       uib->rownum_col_offset = 1;
