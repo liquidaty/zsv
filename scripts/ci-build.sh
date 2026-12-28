@@ -34,10 +34,20 @@ fi
 WITHOUT_SIMD=${WITHOUT_SIMD:-false}
 CMP=${CMP:-cmp}
 
+CONFIGURE_ARGS=
+
 SHARED_LIB_ONLY=${SHARED_LIB_ONLY:-false}
-CONFIGURE_SHARED_LIB_ONLY_ARGS=
 if [ "$SHARED_LIB_ONLY" = true ]; then
-  CONFIGURE_SHARED_LIB_ONLY_ARGS="--enable-shared --disable-static"
+  CONFIGURE_ARGS="--enable-shared --disable-static"
+fi
+
+# Configure config directory
+# For tests, it is /usr/local/etc (hardcoded in expected output files)
+# For distribution binaries, it is /etc
+if [ "$RUN_TESTS" = true ]; then
+  CONFIGURE_ARGS="$CONFIGURE_ARGS --sysconfdir=/usr/local/etc"
+else
+  CONFIGURE_ARGS="$CONFIGURE_ARGS --sysconfdir=/etc"
 fi
 
 echo "[INF] Building and generating artifacts"
@@ -72,12 +82,12 @@ if [ "$WITHOUT_SIMD" = true ]; then
     --force-avx2=no \
     --force-avx=no \
     --force-sse2=no \
-    $CONFIGURE_SHARED_LIB_ONLY_ARGS
+    $CONFIGURE_ARGS
 else
   ./configure \
     --prefix="$PREFIX" \
     --disable-termcap \
-    $CONFIGURE_SHARED_LIB_ONLY_ARGS
+    $CONFIGURE_ARGS
 fi
 
 if [ "$RUN_TESTS" = true ]; then

@@ -22,12 +22,10 @@ COPY . .
 # So, we need to remove the prefix to make paths relative in the diff file before applying it.
 RUN sed "s|app/test/parallel/||" -i app/test/parallel/chunk_break.diff
 
-RUN mkdir /usr/local/etc
-
 RUN \
     PREFIX=amd64-linux-musl \
+    SYSCONFDIR=/etc \
     CC=gcc \
-    CFLAGS='-DPREFIX=\"\"' \
     MAKE=make \
     ARTIFACT_DIR=artifacts \
     RUN_TESTS=true \
