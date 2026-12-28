@@ -8,6 +8,9 @@
 #define ZSVSHEET_STRUCT_KEY_COL_BEFORE 'C'
 #define ZSVSHEET_STRUCT_KEY_DELETE 'd'
 #define ZSVSHEET_STRUCT_KEY_DELETE_ROW 'r' // after d, the same as a second d
+// the same sequence also undoes and redoes (undo-ops.c), as edit mode types a plain u
+#define ZSVSHEET_STRUCT_KEY_UNDO 'u'
+#define ZSVSHEET_STRUCT_KEY_REDO ZSVSHEET_CTRL('r')
 
 // defined in sheet.c, after this file
 static void zsvsheet_check_buffer_updates(struct zsvsheet_ui_buffer *ub,
@@ -40,6 +43,17 @@ static const char *zsvsheet_struct_op_refusal(const struct zsvsheet_sheet_contex
   return NULL;
 }
 
+// Put the cursor on a raw row (0: the header)
+static void zsvsheet_move_to_raw_row(struct zsvsheet_display_info *di, struct zsvsheet_ui_buffer *uib, size_t row) {
+  if (!row) // always on screen, and zsvsheet_move_ver_to_row() never targets it
+    uib->cursor_row = 0;
+  else {
+    if (!uib->cursor_row) // on the header, which zsvsheet_move_ver_to_row() takes for the row above the window
+      uib->cursor_row = di->header_span;
+    zsvsheet_move_ver_to_row(di, row);
+  }
+}
+
 // Put the cursor where op leaves the user: on an inserted row's first cell, or an inserted
 // column; after a delete, on what moved into the deleted row's or column's place
 static void zsvsheet_struct_op_place_cursor(struct zsvsheet_display_info *di, struct zsvsheet_ui_buffer *uib,
@@ -51,10 +65,7 @@ static void zsvsheet_struct_op_place_cursor(struct zsvsheet_display_info *di, st
     size_t target = zsvsheet_struct_op_pos(op);
     if (target >= uib->dimensions.row_count) // the deleted row was the last
       target = uib->dimensions.row_count - 1;
-    if (target)
-      zsvsheet_move_ver_to_row(di, target);
-    else // the header, always on screen, which zsvsheet_move_ver_to_row() never targets
-      uib->cursor_row = 0;
+    zsvsheet_move_to_raw_row(di, uib, target);
     const size_t first = zsvsheet_ui_buffer_visible_col(uib, col_offset, max_cols);
     if (insert && first < max_cols)
       zsvsheet_move_hor_to(di, first);
@@ -66,6 +77,33 @@ static void zsvsheet_struct_op_place_cursor(struct zsvsheet_display_info *di, st
   } else // after a delete, the first visible column to the right; past the end,
          // zsvsheet_move_hor_to() takes the last visible column before it
     zsvsheet_move_hor_to(di, zsvsheet_ui_buffer_visible_col(uib, col_offset + zsvsheet_struct_op_pos(op), max_cols));
+}
+
+// Show uib, whose data now has op applied: adjust the hidden columns, the screen buffer and the
+// cursor. Returns what the status should say, or NULL
+static const char *zsvsheet_struct_op_show(struct zsvsheet_sheet_context *state, struct zsvsheet_ui_buffer *uib,
+                                           const struct zsvsheet_struct_op *op) {
+  struct zsvsheet_display_info *di = &state->display_info;
+  const char *note = NULL;
+  const size_t col_offset = zsvsheet_ui_buffer_data_col_offset(uib);
+  if (op->axis == zsvsheet_struct_axis_col) {
+    const char insert = op->kind == zsvsheet_struct_op_insert;
+    const size_t col = zsvsheet_struct_op_pos(op); // the inserted or deleted column
+    zsvsheet_hidden_cols_shift(&uib->hidden_cols, col_offset + col, insert);
+    if (insert && zsvsheet_ui_buffer_fit_cols(uib, col + 1) != zsvsheet_priv_status_ok && !note) // to reach it
+      note = "Out of memory: the new column is not shown";
+  }
+  // columns a row delete took away are no longer hidden; if what is left is all hidden, show it
+  zsvsheet_hidden_cols_truncate(&uib->hidden_cols, col_offset + uib->dimensions.col_count);
+  if (!zsvsheet_visible_data_cols(uib)) {
+    zsvsheet_hidden_cols_clear(&uib->hidden_cols);
+    if (!note)
+      note = "Every column left was hidden; all are shown";
+  }
+  zsvsheet_check_buffer_updates(uib, NULL, state); // the row count, from the new file's index
+  di->update_buffer = 1;
+  zsvsheet_struct_op_place_cursor(di, uib, op);
+  return note;
 }
 
 // Insert or delete the row or column at the cursor (after: an insert goes below or right of it)
@@ -86,33 +124,28 @@ static void zsvsheet_struct_op_run(struct zsvsheet_sheet_context *state, enum zs
   }
   op.at = axis == zsvsheet_struct_axis_row ? pos.raw_row : zsvsheet_cell_data_col(uib, &pos);
 
-  char err[256];
-  enum zsvsheet_rewrite_status rc = zsvsheet_ui_buffer_rewrite(uib, &op, err, sizeof(err));
+  char err[256] = "out of memory";
+  struct zsvsheet_undo_step step = {.state = calloc(1, sizeof(*step.state))};
+  enum zsvsheet_rewrite_status rc = zsvsheet_rewrite_failed;
+  if (step.state && !zsvsheet_undo_reserve(&uib->undo))
+    rc = zsvsheet_ui_buffer_rewrite(uib, &op, step.state, err, sizeof(err));
   if (rc == zsvsheet_rewrite_failed) {
+    free(step.state);
     zsvsheet_ui_buffer_set_statusf(uib, "Not done: %s", err);
     return;
   }
-  const char *note = rc == zsvsheet_rewrite_header_unshown ? err : NULL;
-  uib->modified = 1;
-  uib->dimensions.col_count = op.widest; // the file's, now that every row has been read
-  const size_t col_offset = zsvsheet_ui_buffer_data_col_offset(uib);
-  if (axis == zsvsheet_struct_axis_col) {
-    const char insert = kind == zsvsheet_struct_op_insert;
-    const size_t col = zsvsheet_struct_op_pos(&op); // the inserted or deleted column
-    zsvsheet_hidden_cols_shift(&uib->hidden_cols, col_offset + col, insert);
-    if (insert && zsvsheet_ui_buffer_fit_cols(uib, col + 1) != zsvsheet_priv_status_ok && !note) // to reach it
-      note = "Out of memory: the new column is not shown";
-  }
-  // columns a row delete took away are no longer hidden; if what is left is all hidden, show it
-  zsvsheet_hidden_cols_truncate(&uib->hidden_cols, col_offset + uib->dimensions.col_count);
-  if (!zsvsheet_visible_data_cols(uib)) {
-    zsvsheet_hidden_cols_clear(&uib->hidden_cols);
-    if (!note)
-      note = "Every column left was hidden; all are shown";
-  }
-  zsvsheet_check_buffer_updates(uib, NULL, state); // the row count, from the new file's index
-  di->update_buffer = 1;
-  zsvsheet_struct_op_place_cursor(di, uib, &op);
+  // the files' widths, now that every row has been read
+  uib->dimensions.col_count = op.widest;
+  step.state->dimensions.col_count = op.src_widest;
+  step.op = op;
+  step.op.at = zsvsheet_struct_op_pos(&op); // so that the opposite op is the same but for its kind
+  step.op.after = 0;
+  step.data_bytes = op.src_bytes;
+  zsvsheet_undo_push(&uib->undo, &step);
+
+  const char *note = zsvsheet_struct_op_show(state, uib, &op);
+  if (rc == zsvsheet_rewrite_header_unshown)
+    note = err;
   if (note)
     zsvsheet_ui_buffer_set_status(uib, note);
   else
@@ -150,7 +183,7 @@ static zsvsheet_status zsvsheet_struct_op_handler(struct zsvsheet_proc_context *
 static const char *zsvsheet_struct_prefix_hint(enum zsvsheet_struct_prefix prefix) {
   switch (prefix) {
   case zsvsheet_struct_prefix_ctrl_o:
-    return "<ctrl>o: o/O row below/above, c/C column right/left, d delete";
+    return "<ctrl>o: o/O row, c/C column, d delete, u undo, <ctrl>r redo";
   case zsvsheet_struct_prefix_ctrl_o_d:
     return "<ctrl>o d: d (or r) row, c column";
   default:
@@ -189,6 +222,12 @@ static char zsvsheet_struct_key(int ch, struct zsvsheet_sheet_context *state, zs
     case ZSVSHEET_STRUCT_KEY_DELETE:
       state->struct_prefix = zsvsheet_struct_prefix_ctrl_o_d;
       return 1;
+    case ZSVSHEET_STRUCT_KEY_UNDO:
+      proc = zsvsheet_builtin_proc_undo;
+      break;
+    case ZSVSHEET_STRUCT_KEY_REDO:
+      proc = zsvsheet_builtin_proc_redo;
+      break;
     }
   } else if (ch == ZSVSHEET_STRUCT_KEY_DELETE || ch == ZSVSHEET_STRUCT_KEY_DELETE_ROW)
     proc = zsvsheet_builtin_proc_delete_row;
@@ -200,7 +239,7 @@ static char zsvsheet_struct_key(int ch, struct zsvsheet_sheet_context *state, zs
   else if (ch != ZSVSHEET_KEY_ESC && ch != ZSVSHEET_KEY_STRUCT)
     zsvsheet_ui_buffer_set_status(*state->display_info.ui_buffers.current,
                                   prefix == zsvsheet_struct_prefix_ctrl_o
-                                    ? "Cancelled: <ctrl>o takes o, O, c, C or d"
+                                    ? "Cancelled: <ctrl>o takes o, O, c, C, d, u or <ctrl>r"
                                     : "Cancelled: <ctrl>o d takes d or r (row), or c (column)");
   return 1;
 }

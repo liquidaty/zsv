@@ -7,4 +7,4 @@ Row #               A                   B                   C
 
 
 
--- EDIT -- <ctrl>o: o/O row below/above, c/C column right/left, d delete 2
+-- EDIT -- <ctrl>o: o/O row, c/C column, d delete, u undo, <ctrl>r redo 2

@@ -1,0 +1,10 @@
+Row #
+1               2
+2                                               c
+3               new
+4               3                                               q
+
+
+
+
+Saved test-sheet-undo-struct-1.csv; reopening it skips its blank leading rows; t

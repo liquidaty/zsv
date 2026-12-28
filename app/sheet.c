@@ -128,6 +128,7 @@ static int zsvsheet_parse_compare(const char *spec, struct zsvsheet_compare_opts
 #include "sheet/clipboard.c"
 #include "sheet/edits.c"
 #include "sheet/hidden-columns.c"
+#include "sheet/undo.c"
 #include "sheet/ui_buffer.c"
 #include "sheet/index.c"
 #include "sheet/read-data.c"
@@ -1089,6 +1090,7 @@ no_input:
 #include "sheet/filter.c"
 #include "sheet/hide.c"
 #include "sheet/struct-ops.c"
+#include "sheet/undo-ops.c"
 
 static zsvsheet_status zsvsheet_filter_handler(struct zsvsheet_proc_context *ctx) {
   char prompt_buffer[256] = {0};
@@ -1355,7 +1357,7 @@ zsvsheet_status zsvsheet_builtin_proc_handler(struct zsvsheet_proc_context *ctx)
   switch (ctx->proc_id) {
   case zsvsheet_builtin_proc_quit:
     for (const struct zsvsheet_ui_buffer *b = current_ui_buffer; b; b = b->prior) {
-      if (b->modified) {
+      if (zsvsheet_ui_buffer_modified(b)) {
         char answer[16];
         if (ctx->invocation.interactive) {
           int footer_row = (int)(state->display_info.dimensions->rows - state->display_info.dimensions->footer_span);
@@ -1413,7 +1415,7 @@ zsvsheet_status zsvsheet_builtin_proc_handler(struct zsvsheet_proc_context *ctx)
     // a transient view (help, errors) closes regardless. :q quits
     if (current_ui_buffer->prior &&
         (current_ui_buffer->prior != *state->display_info.ui_buffers.base || current_ui_buffer->transient)) {
-      if (current_ui_buffer->modified &&
+      if (zsvsheet_ui_buffer_modified(current_ui_buffer) &&
           !(state->discard_offer_keypress && state->discard_offer_keypress + 1 == state->keypress_count)) {
         state->discard_offer_keypress = state->keypress_count;
         zsvsheet_ui_buffer_set_status(current_ui_buffer, "Unsaved changes: :w to save, or <esc> again to discard");
@@ -1495,6 +1497,8 @@ struct builtin_proc_desc {
   { zsvsheet_builtin_proc_delete_col,       "delete-column",  NULL, "Delete the column under the cursor",                              zsvsheet_struct_op_handler },
   { zsvsheet_builtin_proc_save,             "save",           NULL, "As :w, but does nothing when nothing changed since the last save", zsvsheet_write_handler },
   { zsvsheet_builtin_proc_save_rownum,      "save-rownum",    NULL, "As :w, keeping a Row # column that sheet added", zsvsheet_write_handler },
+  { zsvsheet_builtin_proc_undo,             "undo",           NULL, "Undo the last cell edit, or row or column insert or delete",      zsvsheet_undo_handler },
+  { zsvsheet_builtin_proc_redo,             "redo",           NULL, "Redo what was last undone",                                       zsvsheet_undo_handler },
   { -1, NULL, NULL, NULL, NULL }
 };
 /* clang-format on */
@@ -1899,9 +1903,10 @@ static void display_buffer_subtable(struct zsvsheet_sheet_context *state, struct
     zsvsheet_priv_set_status(ddims, 1, "%s", struct_hint);
   if (edit_mode) { // '?' and ':' type into cells here
     zsvsheet_priv_set_status(ddims, 0,
-                             ui_buffer->modified ? zsvsheet_modified_text(1) : "<esc> leaves edit mode, <ctrl>s saves");
+                             zsvsheet_ui_buffer_modified(ui_buffer) ? zsvsheet_modified_text(1)
+                                                                    : "<esc> leaves edit mode, <ctrl>s saves");
     zsvsheet_status_prefix(ddims, ZSVSHEET_EDIT_MODE_STATUS);
-  } else if (ui_buffer->modified)
+  } else if (zsvsheet_ui_buffer_modified(ui_buffer))
     zsvsheet_priv_set_status(ddims, 0, "%s", zsvsheet_modified_text(0));
   else if (ui_buffer->parse_errs.count > 0)
     zsvsheet_priv_set_status(ddims, 0, "? for help, :errors for errors");

@@ -2,6 +2,7 @@
 #define ZSVSHEET_STRUCT_OPS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 // A row or column inserted at, or deleted from, the cursor's position
 enum zsvsheet_struct_op_kind {
@@ -15,9 +16,13 @@ enum zsvsheet_struct_axis {
 struct zsvsheet_struct_op {
   enum zsvsheet_struct_op_kind kind;
   enum zsvsheet_struct_axis axis;
-  size_t at;     // the cursor's raw row (0: the header) or data column
-  char after;    // insert only: after `at` (o, c) rather than before it (O, C)
-  size_t widest; // set by the export: cells in the widest row it wrote
+  size_t at;  // the cursor's raw row (0: the header) or data column
+  char after; // insert only: after `at` (o, c) rather than before it (O, C)
+  // set by the export: cells in the widest row it wrote, and in the widest it read (pending
+  // edits included), and the bytes it read
+  size_t widest;
+  size_t src_widest;
+  uint64_t src_bytes;
 };
 
 // The row or column op inserts (at, or after it) or deletes (at)

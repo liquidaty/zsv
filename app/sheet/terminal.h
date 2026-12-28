@@ -44,6 +44,10 @@ static inline void zsvsheet_mvaddnstr_utf8(int row, int col, const char *text, s
 #endif
 }
 
+// zsvsheet_suspend_key_set(): whether the terminal's suspend key (<ctrl>z) suspends, as it does to
+// begin with, or is a key the app reads. Call after zsvsheet_keys_reach_app(). Returns 0, or -1 if
+// the terminal could not be set
+//
 // zsvsheet_keys_reach_app(): make <ctrl>c, <ctrl>s, <ctrl>q, <ctrl>v and <ctrl>o keys the app
 // reads, rather than an interrupt, flow control, the terminal's literal-next or (macOS/BSD) its
 // discard-output key. Other keys keep their meaning, so <ctrl>z still suspends and
@@ -55,6 +59,11 @@ static inline void zsvsheet_mvaddnstr_utf8(int row, int col, const char *text, s
 static inline int zsvsheet_keys_reach_app(void) {
   return 0; // no terminal driver stands between the keys and the app
 }
+
+static inline int zsvsheet_suspend_key_set(char suspends) {
+  (void)suspends;
+  return 0;
+}
 #elif defined(WIN32) || defined(_WIN32)
 
 static inline int zsvsheet_keys_reach_app(void) {
@@ -65,6 +74,11 @@ static inline int zsvsheet_keys_reach_app(void) {
   // <ctrl>c; the console has no flow control. PDCurses' raw() would also stop Enter arriving as '\n'
   return SetConsoleMode(in, mode & ~(DWORD)ENABLE_PROCESSED_INPUT) ? 0 : -1;
 }
+
+static inline int zsvsheet_suspend_key_set(char suspends) {
+  (void)suspends; // the console has no suspend key
+  return 0;
+}
 #else
 
 static void zsvsheet_on_quit_signal(int sig) {
@@ -73,10 +87,24 @@ static void zsvsheet_on_quit_signal(int sig) {
   raise(sig);
 }
 
+static cc_t zsvsheet_suspend_cc = _POSIX_VDISABLE; // the user's own suspend key
+
+static inline int zsvsheet_suspend_key_set(char suspends) {
+  struct termios t;
+  if (tcgetattr(STDIN_FILENO, &t))
+    return -1;
+  t.c_cc[VSUSP] = suspends ? zsvsheet_suspend_cc : _POSIX_VDISABLE;
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &t))
+    return -1;
+  def_prog_mode(); // see zsvsheet_keys_reach_app()
+  return 0;
+}
+
 static inline int zsvsheet_keys_reach_app(void) {
   struct termios t;
   if (tcgetattr(STDIN_FILENO, &t))
     return -1;
+  zsvsheet_suspend_cc = t.c_cc[VSUSP];
   t.c_iflag &= ~(tcflag_t)IXON;    // <ctrl>s, <ctrl>q
   t.c_lflag &= ~(tcflag_t)IEXTEN;  // <ctrl>v; <ctrl>o (VDISCARD on macOS/BSD)
   t.c_cc[VINTR] = _POSIX_VDISABLE; // <ctrl>c

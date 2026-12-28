@@ -21,6 +21,9 @@ struct zsvsheet_edits {
 // Insert or replace the value at (row, col). Returns 0, or ENOMEM with `e` unchanged
 int zsvsheet_edits_set(struct zsvsheet_edits *e, size_t row, size_t col, const unsigned char *value, size_t len);
 
+// Remove the value at (row, col), if any
+void zsvsheet_edits_remove(struct zsvsheet_edits *e, size_t row, size_t col);
+
 // Index of the first entry at or after (row, col); e->count if there is none
 size_t zsvsheet_edits_lower_bound(const struct zsvsheet_edits *e, size_t row, size_t col);
 
