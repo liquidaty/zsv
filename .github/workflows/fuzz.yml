@@ -1,9 +1,10 @@
 name: fuzz
 
-# Short libFuzzer smoke run against the fast CSV scan engine. Compiles the
-# parser unity TU together with the libFuzzer harness from app/test/sec/
-# under ASan+UBSan and runs for a fixed wall-clock budget on each PR /
-# push to main. Linux only — libFuzzer's runtime ships with clang on Linux
+# Short libFuzzer smoke run against the CSV scan engines. It also fails on
+# work that grows faster than the input (see app/test/sec/work_count.h).
+# Compiles the parser unity TU together with the libFuzzer harness from
+# app/test/sec/ under ASan+UBSan and runs for a fixed wall-clock budget on
+# each PR / push to main. Linux only — libFuzzer's runtime ships with clang on Linux
 # but is not part of Apple Clang. Skipped when cross-compiling.
 on:
   push:
@@ -67,6 +68,7 @@ jobs:
             -DZSV_VERSION=\"ci-fuzz\" \
             -DHAVE_MEMMEM -DHAVE___BUILTIN_EXPECT \
             -I include -I src -I app/external/sqlite3 \
+            -include app/test/sec/work_count.h \
             src/zsv.c app/test/sec/libfuzzer.c \
             -o build/fuzz/zsv_parse_bytes_fuzzer
 
