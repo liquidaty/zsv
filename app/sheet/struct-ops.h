@@ -16,8 +16,8 @@ enum zsvsheet_struct_axis {
 struct zsvsheet_struct_op {
   enum zsvsheet_struct_op_kind kind;
   enum zsvsheet_struct_axis axis;
-  size_t at;     // the cursor's raw row (0: the header) or data column
-  char after;    // insert only: after `at` (o, c) rather than before it (O, C)
+  size_t at;  // the cursor's raw row (0: the header) or data column
+  char after; // insert only: after `at` (o, c) rather than before it (O, C)
   // set by the export: cells in the widest row it wrote, and in the widest it read (pending
   // edits included), and the bytes it read
   size_t widest;
