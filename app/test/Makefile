@@ -170,6 +170,9 @@ endif
 TESTS+=test-sample-select
 endif
 
+TRACE_PC=-fsanitize-coverage=trace-pc
+TRACE_PC_OK:=$(if $(filter emcc,${CCBN}),,$(shell printf 'int f(int x){return x;}\n' | ${CC} ${TRACE_PC} -x c -c - -o /dev/null 2>/dev/null && echo yes))
+
 # Host-compiled, library API and security regression tests: every build except one
 # cross-compiled for Windows
 ifneq ($(WIN)-$(CROSS_COMPILING),1-yes)
@@ -213,6 +216,10 @@ ifneq ($(WIN)-$(CROSS_COMPILING),1-yes)
     TESTS+=test-vuln-finish-cell-dl-oob
     TESTS+=test-vuln-fast-nonstandard-oob
     TESTS+=test-vuln-parser-state
+  endif
+  # counts control-flow edges, so it needs a compiler with -fsanitize-coverage=trace-pc
+  ifeq ($(TRACE_PC_OK),yes)
+    TESTS+=test-parser-scaling
   endif
   # SQL-command security regressions, native-only: the 2db case reads its result
   # with the host sqlite3 CLI, the authorizer unit test is a host-compiled pure-C
@@ -459,6 +466,19 @@ test-eof-quote-chunk: ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}
 ${TMP_DIR}/test_eof_quote_chunk${HOST_EXE}: test_eof_quote_chunk.c ${LIBZSV_BUILD}
 	@mkdir -p ${TMP_DIR}
 	@${CC} ${CFLAGS} -I../../include test_eof_quote_chunk.c ${LIBZSV_LINK} ${LIBZSV_RUNTIME_FLAGS} -o $@
+
+# Parsing any repeated byte costs work linear in the input size, for each engine and main option
+test-parser-scaling: ${TMP_DIR}/test_parser_scaling${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+# only zsv.c is instrumented: the test itself defines the function called at each edge
+${TMP_DIR}/test_parser_scaling${HOST_EXE}: test_parser_scaling.c sec/work_count.h ../../include/zsv.h \
+    $(wildcard ${THIS_LIB_BASE}/src/*.[ch] ${THIS_LIB_BASE}/include/zsv/*.h ${THIS_LIB_BASE}/include/zsv/utils/*.h)
+	@mkdir -p ${TMP_DIR}
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} ${TRACE_PC} -include sec/work_count.h -DZSV_VERSION=\"test\" -I../../include \
+	  -I../external/sqlite3 -c ${THIS_LIB_BASE}/src/zsv.c -o $@.o
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include test_parser_scaling.c $@.o -o $@
 
 # The fast engine, fed through zsv_parse_bytes() in chunks of every size up to 300 bytes, gives the
 # rows and cells compat gives (stray quotes, CRLF, unclosed quotes at the end of input)

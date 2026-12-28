@@ -23,6 +23,7 @@ $CC $CFLAGS \
     -DZSV_HAVE_NEON=0 \
     -fsigned-char \
     -I include -I src -I app/external/sqlite3 \
+    -include app/test/sec/work_count.h \
     -c src/zsv.c -o "$WORK/zsv.o"
 
 $CC $CFLAGS $LIB_FUZZING_ENGINE \
