@@ -386,22 +386,22 @@ __attribute__((always_inline)) static inline void zsv_cell_store(struct zsv_scan
 }
 
 /*
- * Collapse each "" pair in the n bytes at s; returns the new length. The vacated bytes at the end get a quote: they
- * would otherwise hold a copy of the value's end, which a scan of the row's bytes (check's utf8 span) could read
- * as completing a split character
+ * Collapse each "" pair in the n bytes at s, in one pass; returns the new length. The vacated bytes at the end get
+ * quotes: a scan of the row's bytes (check's utf8 span) could otherwise read what they held as completing a split
+ * character, or as a malformed one
  */
-ZSV_NOINLINE ZSV_COLD static size_t zsv_collapse_quote_pairs(unsigned char *s, size_t n) {
-  size_t n0 = n;
-  for (size_t i = 0; i + 1 < n; i++) {
-    if (s[i] == '"' && s[i + 1] == '"') {
-      if (n > i + 2)
-        memmove(s + i + 1, s + i + 2, n - i - 2);
-      n--;
-    }
+ZSV_NOINLINE static size_t zsv_collapse_quote_pairs(unsigned char *s, size_t n) {
+  size_t out = 0;
+  for (size_t i = 0; i < n; i++) {
+    s[out++] = s[i];
+    if (s[i] == '"' && i + 1 < n && s[i + 1] == '"')
+      i++;
   }
-  if (n < n0)
-    s[n] = '"';
-  return n;
+  if (n - out == 1) // avoid a library call for a cell with one pair
+    s[out] = '"';
+  else
+    memset(s + out, '"', n - out);
+  return out;
 }
 
 // always_inline has a noticeable impact. do not remove without benchmarking!
@@ -421,15 +421,7 @@ __attribute__((always_inline)) static inline void cell_dl(struct zsv_scanner *sc
           s++;
           n--;
           // remove dbl-quotes. TO DO: consider adding option to skip this
-          // Inline (a common case), and unlike zsv_collapse_quote_pairs() no quote after the value: the bytes it
-          // vacates end at the closing quote, so each holds a '"'
-          for (size_t i = 0; i + 1 < n; i++) {
-            if (s[i] == '"' && s[i + 1] == '"') {
-              if (n > i + 2)
-                memmove(s + i + 1, s + i + 2, n - i - 2);
-              n--;
-            }
-          }
+          n = zsv_collapse_quote_pairs(s, n);
           n--;
         }
       } else {

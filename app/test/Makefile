@@ -719,7 +719,7 @@ worldcitiespop_mil.csv:
 worldcitiespop_mil.tsv: worldcitiespop_mil.csv ${BUILD_DIR}/bin/zsv_2tsv${EXE}
 	@${BUILD_DIR}/bin/zsv_2tsv${EXE} $< > $@
 
-test-count test-count-pull: test-% : test-1-% test-2-% test-longcell-%
+test-count test-count-pull: test-% : test-1-% test-2-% test-longcell-% test-longcell-quotes-%
 
 ifeq ($(ZSV_NO_PARALLEL),1)
   ifeq ($(HAVE_PCRE2_8),1)
@@ -1605,18 +1605,19 @@ LONGCELL_LEN=16000000
 LONGCELL_TIMEOUT=10
 LONGCELL_FIXED=--fixed 2,10
 LONGCELL_CSV=${TMP_DIR}/longcell-${LONGCELL_LEN}.csv
+# $(call make_long_cell,byte): write LONGCELL_LEN copies of the byte to $@.cell
+make_long_cell=mkdir -p ${TMP_DIR} && dd if=/dev/zero bs=${LONGCELL_LEN} count=1 2>/dev/null | tr '\0' '$(1)' > $@.cell && \
+	  [ `wc -c < $@.cell` -eq ${LONGCELL_LEN} ]
 ${LONGCELL_CSV}:
-	@mkdir -p ${TMP_DIR}
-	@dd if=/dev/zero bs=${LONGCELL_LEN} count=1 2>/dev/null | tr '\0' x > $@.cell && \
-	  [ `wc -c < $@.cell` -eq ${LONGCELL_LEN} ] && \
+	@$(call make_long_cell,x) && \
 	  (echo id,big; i=0; while [ $$i -lt ${LONGCELL_ROWS} ]; do i=$$((i + 1)); printf '%s,' $$i && cat $@.cell && echo || exit 1; done) > $@.tmp && \
 	  mv $@.tmp $@; rc=$$?; rm -f $@.cell $@.tmp; exit $$rc
 
-# $(call run_long_cells,command-without-output-redirect,output-file)
+# $(call run_long_cells,command-without-output-redirect,input-file,output-file)
 # The buffer holds one row plus a little, so every row is scanned whole once it is shifted to the
 # buffer start. A buffer holding two rows would leave all rows but the first split across reads.
 # The watchdog polls once a second and kills the command after LONGCELL_TIMEOUT seconds.
-run_long_cells=${PREFIX} $(1) -B $$((${LONGCELL_LEN} + 4096)) ${LONGCELL_CSV} ${REDIRECT} $(2) & pid=$$!; \
+run_long_cells=${PREFIX} $(1) -B $$((${LONGCELL_LEN} + 4096)) $(2) ${REDIRECT} $(3) & pid=$$!; \
   n=0; while kill -0 $$pid 2>/dev/null && [ $$n -lt ${LONGCELL_TIMEOUT} ]; do sleep 1; n=$$((n + 1)); done; \
   if [ $$n -ge ${LONGCELL_TIMEOUT} ] && kill -0 $$pid 2>/dev/null; then echo "$@: timed out after ${LONGCELL_TIMEOUT} s"; kill $$pid; fi; \
   wait $$pid || ${TEST_FAIL}
@@ -1624,12 +1625,27 @@ run_long_cells=${PREFIX} $(1) -B $$((${LONGCELL_LEN} + 4096)) ${LONGCELL_CSV} ${
 # --parser compat: the fast engine does not use the scanner under test
 test-longcell-count test-longcell-count-pull: test-longcell-% : ${BUILD_DIR}/bin/zsv_%${EXE} ${LONGCELL_CSV}
 	@${TEST_INIT}
-	@$(call run_long_cells,$< --parser compat,${TMP_DIR}/$@.out)
+	@$(call run_long_cells,$< --parser compat,${LONGCELL_CSV},${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out expected/test-longcell-count.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# Cells whose content is all escaped quotes. Moving the rest of the cell once per pair costs about
+# LEN^2/4 bytes moved per cell (minutes), so the watchdog kills it. The text after the closing quote
+# of the last row's cell sends that cell through the parser's other unquoting path.
+LONGCELL_QUOTES_CSV=${TMP_DIR}/longcell-quotes-${LONGCELL_LEN}.csv
+${LONGCELL_QUOTES_CSV}:
+	@$(call make_long_cell,") && \
+	  (printf 'id,big\n1,"' && cat $@.cell && printf '"\n2,"' && cat $@.cell && printf '"x\n') > $@.tmp && \
+	  mv $@.tmp $@; rc=$$?; rm -f $@.cell $@.tmp; exit $$rc
+
+# --parser compat: with the fast engine, zsv_count does not unquote cells
+test-longcell-quotes-count test-longcell-quotes-count-pull: test-longcell-quotes-% : ${BUILD_DIR}/bin/zsv_%${EXE} ${LONGCELL_QUOTES_CSV}
+	@${TEST_INIT}
+	@$(call run_long_cells,$< --parser compat,${LONGCELL_QUOTES_CSV},${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out expected/test-longcell-count.out && ${TEST_PASS} || ${TEST_FAIL}
 
 test-longcell-fixed-select: ${BUILD_DIR}/bin/zsv_select${EXE} ${LONGCELL_CSV}
 	@${TEST_INIT}
-	@$(call run_long_cells,$< ${LONGCELL_FIXED},${TMP_DIR}/$@.out)
+	@$(call run_long_cells,$< ${LONGCELL_FIXED},${LONGCELL_CSV},${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
 
 test-fixed-1-select: ${BUILD_DIR}/bin/zsv_select${EXE}
