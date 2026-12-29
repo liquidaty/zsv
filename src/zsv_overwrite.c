@@ -71,6 +71,23 @@ static inline void zsv_overwrite_copy(unsigned char *dst, const unsigned char *s
     memcpy(dst, src, n);
 }
 
+static int zsv_overwrite_entry_cmp(const void *a, const void *b) {
+  const struct zsv_overwrite_entry *x = a, *y = b;
+  return x->col_ix != y->col_ix ? (x->col_ix > y->col_ix ? 1 : -1) : (x->offset > y->offset) - (x->offset < y->offset);
+}
+
+// zsv_overwrite_load()'s path for entries that did not arrive in column order: sort them, and keep the first to arrive
+// for each column
+ZSV_NOINLINE ZSV_COLD static void zsv_overwrite_sort(struct zsv_overwrite *ow) {
+  struct zsv_overwrite_entry *e = ow->row_buf.entries;
+  size_t count = 1;
+  qsort(e, ow->row_buf.count, sizeof(*e), zsv_overwrite_entry_cmp);
+  for (size_t i = 1; i < ow->row_buf.count; i++)
+    if (e[i].col_ix != e[count - 1].col_ix)
+      e[count++] = e[i];
+  ow->row_buf.count = count;
+}
+
 // zsv_overwrite_load()'s path for a source that failed, and printed the cause: abort the parse (see
 // zsv_cancelled_status())
 ZSV_NOINLINE static void zsv_overwrite_source_failed(zsv_parser parser) {
@@ -82,10 +99,10 @@ ZSV_NOINLINE static void zsv_overwrite_source_failed(zsv_parser parser) {
 
 /*
  * Load row row_ix's overwrites: skip the source's entries for earlier rows, then copy each of this row's values into
- * row_buf.values. Columns 0-63 go to their slot and set their mask bit; higher columns are inserted into the sorted
- * entries. A later entry for a loaded column is dropped. Out of memory prints a message once and aborts the parse
- * (see zsv_cancelled_status()), as does a source that cannot supply an entry; the entries loaded so far stay. Sets
- * next_row, and installs zsv_get_cell_1() when no overwrites are left.
+ * row_buf.values. Columns 0-63 go to their slot and set their mask bit; higher columns go to the entries, which are
+ * sorted at the end if they did not arrive in order. A later entry for a loaded column is dropped. Out of memory prints
+ * a message once and aborts the parse (see zsv_cancelled_status()), as does a source that cannot supply an entry; the
+ * entries loaded so far stay. Sets next_row, and installs zsv_get_cell_1() when no overwrites are left.
  *
  * A source that fails clears have as well as returning an error (see struct zsv_opt_overwrite), so the status is
  * examined only where have is 0, on the branch that ends the loop either way: no instruction per entry
@@ -105,6 +122,7 @@ ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
   }
   size_t used = 0;
   uint64_t mask = 0;
+  char unsorted = 0; // an entry's column is below that of the entry before it
   ow->row_buf.count = 0;
   unsigned char *values = ow->row_buf.values;
   size_t vroom = values ? ow->row_buf.values_allocated : 0;
@@ -132,19 +150,17 @@ ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
       goto next_entry;
     } else {
       size_t i = ow->row_buf.count;
-      for (; i > 0 && ow->row_buf.entries[i - 1].col_ix > col; i--)
-        ;
-      if (i > 0 && ow->row_buf.entries[i - 1].col_ix == col)
-        goto next_entry;
+      if (i > 0 && ow->row_buf.entries[i - 1].col_ix >= col) {
+        if (ow->row_buf.entries[i - 1].col_ix == col)
+          goto next_entry;
+        unsorted = 1;
+      }
       if (UNLIKELY(ow->row_buf.count == ow->row_buf.allocated || len >= vroom - used)) {
         ow->row_buf.values_len = used;
         if (!zsv_overwrite_grow(ow, len, 1, mask))
           goto out_of_memory;
         values = ow->row_buf.values, vroom = ow->row_buf.values_allocated;
       }
-      if (i < ow->row_buf.count) // a column below one already loaded
-        memmove(ow->row_buf.entries + i + 1, ow->row_buf.entries + i,
-                (ow->row_buf.count - i) * sizeof(*ow->row_buf.entries));
       ow->row_buf.count++;
       e = &ow->row_buf.entries[i];
     }
@@ -153,7 +169,7 @@ ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
     e->len = len;
     e->quoted = (char)(od->val.quoted | ZSV_PARSER_QUOTE_NEEDED);
     zsv_overwrite_copy(values + used, od->val.str, len);
-    used += len;
+    used += len + 1; // + 1: each entry has its own offset, by which zsv_overwrite_sort() knows their order of arrival
     goto next_entry;
   out_of_memory:
     if (!ow->out_of_memory) {
@@ -169,6 +185,8 @@ ZSV_NOINLINE static void zsv_overwrite_load(zsv_parser parser, size_t row_ix) {
       break;
     }
   }
+  if (UNLIKELY(unsorted))
+    zsv_overwrite_sort(ow);
   ow->row_buf.values_len = used;
   ow->row_buf.mask = mask;
   ow->next_row = mask || ow->row_buf.count ? row_ix : od->have ? od->row_ix : ZSV_OVERWRITE_NO_ROW;

@@ -71,17 +71,17 @@ inline static enum zsv_status scanner_pre_parse(struct zsv_scanner *scanner, siz
   if (VERY_LIKELY(scanner->old_bytes_read)) {
     scanner->last = scanner->buff.buff[scanner->old_bytes_read - 1];
     if (scanner->row_start < scanner->old_bytes_read) {
-      size_t len = scanner->old_bytes_read - scanner->row_start;
-      memmove(scanner->buff.buff, scanner->buff.buff + scanner->row_start, len);
-      scanner->partial_row_length = len;
+      scanner->partial_row_length = scanner->old_bytes_read - scanner->row_start;
+      if (scanner->row_start) { // else already in place: a row that spans many chunks moves only once
+        memmove(scanner->buff.buff, scanner->buff.buff + scanner->row_start, scanner->partial_row_length);
+        scanner->cell_start -= scanner->row_start;
+        for (size_t i2 = 0; i2 < scanner->row.used; i2++)
+          scanner->row.cells[i2].str -= scanner->row_start;
+      }
     } else {
       scanner->cell_start = 0;
-      scanner->row_start = 0;
       zsv_clear_cell(scanner);
     }
-    scanner->cell_start -= scanner->row_start;
-    for (size_t i2 = 0; i2 < scanner->row.used; i2++)
-      scanner->row.cells[i2].str -= scanner->row_start;
     scanner->row_start = 0;
     scanner->old_bytes_read = 0;
   }

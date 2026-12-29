@@ -3,9 +3,7 @@
 // zsv.c (built with -fsanitize-coverage=trace-pc) plus the bytes it passes to memory functions (sec/work_count.h).
 // Doubling n twice doubles the added work if the cost is linear, and quadruples it if quadratic.
 // Exit status is 1 if any input is superlinear.
-//
-// Not covered, as their cost is known to grow faster: zsv_parse_bytes() chunks much smaller than a row, and a
-// header span with no limit.
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +68,8 @@ static const struct config configs[] = {
   {"fast, cell handler", FAST, .opts.cell_handler = on_cell},
   {"compat, chunks", COMPAT, .chunk = 4096},
   {"fast, chunks", FAST, .chunk = 4096},
+  {"compat, 17-byte chunks", COMPAT, .chunk = 17},
+  {"fast, 17-byte chunks", FAST, .chunk = 17},
   {"compat, small buffer", COMPAT, SMALL_BUFF},
   {"fast, small buffer", FAST, SMALL_BUFF},
   {"compat, pull, small buffer", COMPAT, SMALL_BUFF, .pull = 1},
@@ -80,7 +80,10 @@ static const struct config configs[] = {
   {"fast, semicolon", FAST, .opts.delimiter = ';'},
   {"compat, header span", COMPAT, .opts.header_span = 3},
   {"fast, header span", FAST, .opts.header_span = 3},
+  {"compat, unlimited header span", COMPAT, .opts.header_span = UINT_MAX},
+  {"fast, unlimited header span", FAST, .opts.header_span = UINT_MAX},
   {"fixed", COMPAT, .fixed = 1},
+  {"fixed, 17-byte chunks", COMPAT, .fixed = 1, .chunk = 17},
 };
 
 struct input {

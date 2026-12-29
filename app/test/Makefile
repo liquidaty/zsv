@@ -641,7 +641,7 @@ test-echo-rows: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${PREFIX} $< ${TEST_DATA_DIR}/test/6x3.csv --between-row 2 4 ${REDIRECT} ${TMP_DIR}/$@.out3
 	@${CMP} ${TMP_DIR}/$@.out3 expected/$@.out3 && ${TEST_PASS} || ${TEST_FAIL}
 
-test-echo-overwrite-all: test-echo-overwrite test-echo-overwrite-csv test-echo-overwrite-auto
+test-echo-overwrite-all: test-echo-overwrite test-echo-overwrite-csv test-echo-overwrite-auto test-echo-overwrite-order
 
 test-echo1: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
@@ -1674,6 +1674,18 @@ test-longcell-quotes-count test-longcell-quotes-count-pull: test-longcell-quotes
 	@${TEST_INIT}
 	@$(call run_long_cells,$< --parser compat,${LONGCELL_QUOTES_CSV},${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out expected/test-longcell-count.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# A row whose columns are all overwritten, by a source that gives them in descending order, then again in ascending
+# order (the first value for a column is used). Inserting each entry in its place costs COLS^2/2 steps
+OVERWRITE_COLS=300000
+test-echo-overwrite-order: ${BUILD_DIR}/bin/zsv_echo${EXE}
+	@${TEST_INIT}
+	@awk 'BEGIN { for (i = 1; i <= ${OVERWRITE_COLS}; i++) printf "%s", (i > 1 ? ",x" : "x"); print "" }' > ${TMP_DIR}/$@.csv
+	@awk 'BEGIN { print "row,col,val"; for (i = ${OVERWRITE_COLS} - 1; i >= 0; i--) print "0," i "," i % 7; for (i = 0; i < ${OVERWRITE_COLS}; i++) print "0," i ",dup" }' \
+	  > ${TMP_DIR}/$@-source.csv
+	@awk 'BEGIN { for (i = 0; i < ${OVERWRITE_COLS}; i++) printf "%s%s", (i ? "," : ""), i % 7; print "" }' > ${TMP_DIR}/$@.exp
+	@$(call run_long_cells,$< -c ${OVERWRITE_COLS} -r 4000000 --overwrite ${TMP_DIR}/$@-source.csv,${TMP_DIR}/$@.csv,${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.exp && ${TEST_PASS} || ${TEST_FAIL}
 
 test-longcell-fixed-select: ${BUILD_DIR}/bin/zsv_select${EXE} ${LONGCELL_CSV}
 	@${TEST_INIT}
