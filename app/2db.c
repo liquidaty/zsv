@@ -160,22 +160,37 @@ static int zsv_2db_append_column(struct zsv_2db_data *data, struct zsv_2db_colum
   return 1;
 }
 
+// zsv_2db_colname_key(): copy a column name, with A-Z in lower case. SQLite ignores the case of only these letters when
+// it compares column names: two names that differ in the case of an accented letter are not duplicates
+static char *zsv_2db_colname_key(const char *name) {
+  char *key = strdup(name);
+  for (char *c = key; c && *c; c++)
+    if (*c >= 'A' && *c <= 'Z')
+      *c += 'a' - 'A';
+  return key;
+}
+
 // zsv_2db_unique_colname(): if a column already has the name, append _N to it, with the lowest N >= 2 that makes it
-// unique (SQLite rejects duplicate column names). names has each column name so far, with the next N to try for it.
-// Returns 1 on success, 0 on allocation failure
+// unique (SQLite rejects duplicate column names). names has the key of each column name so far, with the next N to try
+// for it. Returns 1 on success, 0 on allocation failure
 static int zsv_2db_unique_colname(struct zsv_strmap **names, char **name) {
-  size_t *suffix = zsv_strmap_find(*names, *name);
+  char *key = zsv_2db_colname_key(*name);
+  size_t *suffix = key ? zsv_strmap_find(*names, key) : NULL;
   if (suffix) {
     char *unique = NULL;
     do {
       free(unique);
+      free(key);
       if (asprintf(&unique, "%s_%zu", *name, (*suffix)++) < 0)
         return 0;
-    } while (zsv_strmap_find(*names, unique));
+      key = zsv_2db_colname_key(unique);
+    } while (key && zsv_strmap_find(*names, key));
     free(*name);
     *name = unique;
   }
-  return !zsv_strmap_add(names, *name, 2);
+  int ok = key && !zsv_strmap_add(names, key, 2);
+  free(key);
+  return ok;
 }
 
 static void zsv_2db_delete(zsv_2db_handle data) {
@@ -814,7 +829,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *zs
     "",
     "CSV input: the first row is used as column names; every column is created",
     "as TEXT. Standard zsv parsing options (-t/--tab, --delimiter, -q, etc.) apply.",
-    "Empty header cells are named column_<n>; duplicate names are de-duped (_2, _3).",
+    "Empty header cells are named column_<n>; duplicate names (in any case) are de-duped (_2, _3).",
     "",
     "JSON input: must conform to the schema at",
     "  https://github.com/liquidaty/zsv/blob/main/app/schema/database-table.json",
