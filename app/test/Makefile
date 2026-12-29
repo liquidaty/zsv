@@ -2880,6 +2880,12 @@ test-2db-csv: ${BUILD_DIR}/bin/zsv_2db${EXE} ${BUILD_DIR}/bin/zsv_2json${EXE}
 	@printf 'a,a,a_2,a\n1,2,3,4\n' > ${TMP_DIR}/$@-suffix.csv
 	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-suffix.csv -o ${TMP_DIR}/$@-suffix.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@[ "`sqlite3 ${TMP_DIR}/$@-suffix.db "select group_concat(name) from pragma_table_info('mytable')"`" = a,a_2,a_2_2,a_3 ] && ${TEST_PASS} || ${TEST_FAIL}
+	@# names that differ only in the case of A-Z are duplicates, as they are to SQLite; \303\211 and \303\251 are not
+	@printf 'a,A,b_2,b,B,\303\211,\303\251,COLUMN_9,\n1,2,3,4,5,6,7,8,9\n' > ${TMP_DIR}/$@-case.csv
+	@printf 'a,A_2,b_2,b,B_3,\303\211,\303\251,COLUMN_9,column_9_2\n' > ${TMP_DIR}/$@-case.exp
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-case.csv -o ${TMP_DIR}/$@-case.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
+	@sqlite3 ${TMP_DIR}/$@-case.db "select group_concat(name) from pragma_table_info('mytable')" > ${TMP_DIR}/$@-case.out
+	@${CMP} ${TMP_DIR}/$@-case.out ${TMP_DIR}/$@-case.exp && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4c. ragged rows (short pads with empty, long truncates to header width)
 	@printf 'a,b,c\n1,2\n3,4,5,6\n' > ${TMP_DIR}/$@-rag.csv
 	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-rag.csv -o ${TMP_DIR}/$@-rag.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
