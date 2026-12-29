@@ -2043,21 +2043,29 @@ test-sql-join-file: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 	$(if ${LEAKS},@${PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 >${TMP_DIR}/$@.leakchk.out 2>/dev/null && ${TEST_PASS} || ${TEST_FAIL})
 
-# --join-indexes accepts whitespace, such as a text editor's final newline, after "from data",
-# and still rejects any other text that directly follows it
+# --join-indexes accepts any whitespace and letter case in "from data", ignores it in quoted text and comments,
+# prefers the match that has plain spaces around it, and rejects any other text that directly follows it
 test-sql-join-file-newline: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@printf 'id,a\n1,x\n2,y\n' > ${TMP_DIR}/$@-1.csv
 	@printf 'id,b\n1,p\n2,q\n' > ${TMP_DIR}/$@-2.csv
 	@printf 'id,a,b\n1,x,p\n2,y,q\n' > ${TMP_DIR}/$@.expected
-	@(for end in '\n' '\r\n' '\n\n'; do \
-	  printf "select * from data$$end" > ${TMP_DIR}/$@.sql; \
+	@(for sql in '* from data\n' '* from data\r\n' '* from data\n\n' '* from data\nwhere id>0' '*\nfrom data' \
+	  '* FROM\tData;' '* from data/* */' '*/* from data */from data' "* -- don't use from data \nfrom data" \
+	  "* from data where a <> ' from data '" "*\nfrom data where a <> 'it''s from data '" \
+	  'id,a,b from (select *, 1 " from data ", 2 [ from data ], 3 ` from data `from data)' \
+	  '*\nfrom data where 2=(select count(*)\nfrom data)' \
+	  '(select 0\nfrom data)+id id, a, b from data where 1' '(select 0\nfrom data)+id id, a, b from data\n'; do \
+	  printf "select $$sql" > ${TMP_DIR}/$@.sql; \
 	  ${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out && \
 	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
-	@printf 'select * from data2\n' > ${TMP_DIR}/$@.sql
-	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
-	  grep -q "must contain 'from data'" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
+	@(for sql in '* from data2' '* from database' '* from data_x' '* from data$$1' '1 xfrom data' '* fromdata' \
+	  "' from data '" '* /* from data '; do \
+	  printf '%s\n' "select $$sql" > ${TMP_DIR}/$@.sql; \
+	  ${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q "must contain 'from data'" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || exit 1; \
+	done) && ${TEST_PASS} || ${TEST_FAIL}
 
 test-sql4: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}

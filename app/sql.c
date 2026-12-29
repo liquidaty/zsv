@@ -67,7 +67,8 @@ const char *zsv_sql_usage_msg[] = {
   "                          each n is treated as an index in the first input file that determines a column",
   "                          of the join. For example, if joining two files that, respectively, have columns",
   "                          A,B,C,D and X,B,C,A,Y then `--join-indexes 1,3` will join on columns A and C.",
-  "                          When using this option, do not include an sql statement",
+  "                          An sql statement is optional with this option. If given, it must contain",
+  "                          `from data`, where `data` is replaced with the join",
   "  -b                    : output with BOM",
   "  -C,--max-cols <n>     : change the maximum allowable columns. must be > 0 and < 2000",
   "  -o <filename>         : filename to save output to",
@@ -95,7 +96,7 @@ struct zsv_sql_data {
   FILE *in;
   const char *input_filename;
   struct string_list *more_input_filenames;
-  char *sql_dynamic;  // will hold contents of sql file, if any
+  char *sql_dynamic;  // will hold contents of sql file, or the join query built for --join-indexes, if any
   char *join_indexes; // will hold contents of join_indexes arg, prefixed and suffixed with a comma
   struct string_list *join_column_names;
   unsigned char in_memory : 1;
@@ -135,6 +136,39 @@ static void zsv_sql_cleanup(struct zsv_sql_data *data) {
 static char is_select_sql(const char *s) {
   return strlen(s) > strlen("select ") && !zsv_strincmp((const unsigned char *)"select ", strlen("select "),
                                                         (const unsigned char *)s, strlen("select "));
+}
+
+static int is_sql_identifier_char(unsigned char c) {
+  return isalnum(c) || c == '_' || c == '$' || c >= 0x80;
+}
+
+/*
+ * Find the `data` of a `from data` in `sql`, ignoring case, quoted text and comments. Of several, choose the first
+ * that reads " from data" and is followed by a space or by only whitespace up to the end, or else the first.
+ * Returns NULL if there is none
+ */
+static const char *find_from_data(const char *sql) {
+  static const char ws[] = " \t\r\n\f\v";
+  const char *found = NULL;
+  for (const char *s = sql + strlen("select "); *s; s++) {
+    const char *end = *s == '\'' ? "'" : *s == '"' ? "\"" : *s == '`' ? "`" : *s == '[' ? "]" : NULL;
+    if (!strncmp(s, "--", 2) || !strncmp(s, "/*", 2))
+      end = *s == '-' ? "\n" : "*/";
+    if (end) { // skip to the last character of the quoted text or comment
+      if (!(s = strstr(s + strlen(end), end)))
+        break;
+      s += strlen(end) - 1;
+    } else if (!sqlite3_strnicmp(s, "from", 4) && !is_sql_identifier_char(s[-1])) {
+      const char *name = s + 4 + strspn(s + 4, ws);
+      if (name > s + 4 && !sqlite3_strnicmp(name, "data", 4) && !is_sql_identifier_char(name[4])) {
+        if (!strncmp(s - 1, " from data", 10) && (name[4] == ' ' || !name[4 + strspn(name + 4, ws)]))
+          return name;
+        if (!found)
+          found = name;
+      }
+    }
+  }
+  return found;
 }
 
 /*
@@ -453,25 +487,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           // select t1.*, t2.*, t3.* from t1 left join (select * from t2 group by a) t2 left join (select * from t3
           // group by a) t3 using(a);
           sqlite3_stmt *stmt = NULL;
-          const char *prefix_search = NULL;
-          const char *prefix_end = NULL;
-          if (my_sql) {
-            prefix_search = " from data ";
-            prefix_end = strstr(my_sql, prefix_search);
-            if (!prefix_end) {
-              prefix_search = " from data";
-              prefix_end = strstr(my_sql, prefix_search);
-              if (prefix_end) { // only whitespace may follow
-                const char *rest = prefix_end + strlen(prefix_search);
-                if (rest[strspn(rest, " \t\r\n\f\v")])
-                  prefix_end = NULL;
-              }
-            }
-            if (!prefix_end || !prefix_search) {
-              err = 1;
-              fprintf(stderr, "Invalid sql: must contain 'from data'\n");
-            }
-          }
+          const char *from_data = my_sql ? find_from_data(my_sql) : NULL;
+          if (my_sql && !from_data)
+            fprintf(stderr, "Invalid sql: must contain 'from data'\n"), err = 1;
 
           if (!err) {
             zdb->rc = sqlite3_prepare_v2(zdb->db, "select * from data", -1, &stmt, NULL);
@@ -534,14 +552,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
               // my_sql may point into this buffer, so free it only after the new statement is built
               char *old_sql_dynamic = data.sql_dynamic;
               data.sql_dynamic = NULL;
-              if (!prefix_end || !prefix_search)
+              if (from_data)
+                asprintf(&data.sql_dynamic, "%.*s%s%s", (int)(from_data - my_sql), my_sql,
+                         sqlite3_str_value(from_clause), from_data + strlen("data"));
+              else
                 asprintf(&data.sql_dynamic, "select %s from %s", sqlite3_str_value(select_clause),
                          sqlite3_str_value(from_clause));
-              else {
-                asprintf(&data.sql_dynamic, "%.*s from %s%s%s", (int)(prefix_end - my_sql), my_sql,
-                         sqlite3_str_value(from_clause), strlen(prefix_end + strlen(prefix_search)) ? " " : "",
-                         strlen(prefix_end + strlen(prefix_search)) ? prefix_end + strlen(prefix_search) : "");
-              }
 
               free(old_sql_dynamic);
               my_sql = data.sql_dynamic;
