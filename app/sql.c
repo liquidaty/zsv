@@ -292,8 +292,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
                     arg),
               err = 1;
           else {
-            asprintf(&data.join_indexes, ",%s,", arg);
-            if (data.join_indexes && strstr(data.join_indexes, ",0,"))
+            if (asprintf(&data.join_indexes, ",%s,", arg) < 0)
+              data.join_indexes = NULL, fprintf(stderr, "Out of memory!\n"), err = 1;
+            else if (strstr(data.join_indexes, ",0,"))
               fprintf(stderr, "--join-indexes index values must be greater than zero\n"), err = 1;
           }
         }
@@ -306,8 +307,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             FILE *f = fopen(arg + 1, "rb");
             if (f) {
               data.sql_dynamic = malloc(st.st_size + 1);
-              if (data.sql_dynamic) {
-                fread(data.sql_dynamic, 1, st.st_size, f);
+              if (!data.sql_dynamic)
+                fprintf(stderr, "Out of memory!\n"), err = 1;
+              else if (fread(data.sql_dynamic, 1, st.st_size, f) == (size_t)st.st_size) {
                 data.sql_dynamic[st.st_size] = '\0';
                 if (is_select_sql(data.sql_dynamic))
                   my_sql = (const char *)data.sql_dynamic;
@@ -319,7 +321,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
               fclose(f);
             }
           }
-          if (!data.sql_dynamic && !err) {
+          if (!my_sql && !err) {
             fprintf(stderr, "File %s empty or not readable\n", arg + 1);
             err = 1;
           }
@@ -360,7 +362,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             fclose(tmp_f);
             struct string_list *tmp = calloc(1, sizeof(**next_input_filename));
             if (!tmp)
-              fprintf(stderr, "Out of memory!\n");
+              fprintf(stderr, "Out of memory!\n"), err = 1;
             else {
               tmp->value = (char *)arg;
               *next_input_filename = tmp;
@@ -513,10 +515,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
                   fprintf(stderr, "Column %u unexpectedly missing name\n", next_ix), err = 1;
                 else {
                   struct string_list *tmp = calloc(1, sizeof(**next_joined_column_name));
-                  if (!tmp)
-                    fprintf(stderr, "Out of memory!\n"), err = 1;
+                  if (!tmp || !(tmp->value = strdup(sqlite3_column_name(stmt, next_ix - 1))))
+                    free(tmp), fprintf(stderr, "Out of memory!\n"), err = 1;
                   else {
-                    tmp->value = strdup(sqlite3_column_name(stmt, next_ix - 1));
                     *next_joined_column_name = tmp;
                     next_joined_column_name = &tmp->next;
                   }
@@ -552,12 +553,13 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
               // my_sql may point into this buffer, so free it only after the new statement is built
               char *old_sql_dynamic = data.sql_dynamic;
               data.sql_dynamic = NULL;
-              if (from_data)
-                asprintf(&data.sql_dynamic, "%.*s%s%s", (int)(from_data - my_sql), my_sql,
-                         sqlite3_str_value(from_clause), from_data + strlen("data"));
-              else
-                asprintf(&data.sql_dynamic, "select %s from %s", sqlite3_str_value(select_clause),
-                         sqlite3_str_value(from_clause));
+              if (sqlite3_str_errcode(select_clause) || sqlite3_str_errcode(from_clause) ||
+                  sqlite3_str_errcode(group_by_clause) ||
+                  (from_data ? asprintf(&data.sql_dynamic, "%.*s%s%s", (int)(from_data - my_sql), my_sql,
+                                        sqlite3_str_value(from_clause), from_data + strlen("data"))
+                             : asprintf(&data.sql_dynamic, "select %s from %s", sqlite3_str_value(select_clause),
+                                        sqlite3_str_value(from_clause))) < 0)
+                data.sql_dynamic = NULL;
 
               free(old_sql_dynamic);
               my_sql = data.sql_dynamic;
