@@ -13,7 +13,7 @@ Important notes!
 - zsv-fast means, zsv when run with `--parser fast` (available as of v1.4.0)
 - `--parallel` flag:
   - available as of version 1.2.0.
-  - benchmarks are run on bare-metal machines/instances
+  - benchmarks are run on bare-metal machines/instances, except the linux-x86_64 results below
     - If run on a VM or physical machine with limited IO, then depending on output data size,
       --parallel performance can be IO-bound since, in order to preserve output order, it may
       write to temp files prior to final output
@@ -22,11 +22,12 @@ Important notes!
 
 <!-- benchmark-results-start -->
 - [darwin-arm64: benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md](results/benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md)
-- [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-03-26-1713.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-03-26-1713.md)
+- [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0230.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0230.md)
 <!-- benchmark-results-end -->
 
-The linux-x86_64 results mark the fast parser "incorrect" on non-standard quoting. Since #721 (December 2026) it gives
-the same output as the compat parser on that data.
+The linux-x86_64 results come from a virtual machine with 2 cores (EC2 r7a.large), so `--parallel` can at most halve the
+time there. Its temporary files were kept in memory (`TMPDIR=/dev/shm`): on that machine's network disk, writing them took
+longer than parsing.
 
 ### Graphs
 
