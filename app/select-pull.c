@@ -68,7 +68,7 @@ struct zsv_select_data {
     } merge;
   } *out2in; // array of .output_cols_count length; out2in[x] = y where x = output ix, y = input info
 
-  unsigned int output_cols_count; // total count of output columns
+  unsigned int output_cols_count;  // total count of output columns
   struct zsv_strmap *output_names; // with distinct: out2in index by name; used only while the output columns are set
 
 #define MAX_EXCLUSIONS 1024
