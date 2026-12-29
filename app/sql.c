@@ -461,8 +461,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             if (!prefix_end) {
               prefix_search = " from data";
               prefix_end = strstr(my_sql, prefix_search);
-              if (prefix_end && (prefix_end + strlen(prefix_search) != my_sql + strlen(my_sql)))
-                prefix_end = NULL;
+              if (prefix_end) { // only whitespace may follow
+                const char *rest = prefix_end + strlen(prefix_search);
+                if (rest[strspn(rest, " \t\r\n\f\v")])
+                  prefix_end = NULL;
+              }
             }
             if (!prefix_end || !prefix_search) {
               err = 1;
