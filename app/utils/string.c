@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+#include <sglib.h>
+
 #include <zsv/utils/compiler.h>
 #include <zsv/utils/utf8.h>
 #include <zsv/utils/string.h>
@@ -372,6 +374,59 @@ size_t zsv_strnext_is_sign(const unsigned char *s, size_t len) {
       return (size_t)bytes_read;
   }
   return 0;
+}
+
+typedef struct zsv_strmap {
+  struct zsv_strmap *left;
+  struct zsv_strmap *right;
+  const char *key; // in a map: a copy, stored after this struct
+  size_t value;
+  unsigned char color;
+} zsv_strmap;
+
+#define ZSV_STRMAP_CMP(x, y) strcmp((x)->key, (y)->key)
+SGLIB_DEFINE_RBTREE_PROTOTYPES(zsv_strmap, left, right, color, ZSV_STRMAP_CMP);
+SGLIB_DEFINE_RBTREE_FUNCTIONS(zsv_strmap, left, right, color, ZSV_STRMAP_CMP);
+
+size_t *zsv_strmap_find(struct zsv_strmap *map, const char *key) {
+  struct zsv_strmap node = {.key = key};
+  struct zsv_strmap *found = sglib_zsv_strmap_find_member(map, &node);
+  return found ? &found->value : NULL;
+}
+
+int zsv_strmap_add(struct zsv_strmap **map, const char *key, size_t value) {
+  size_t size = strlen(key) + 1;
+  struct zsv_strmap *node = calloc(1, sizeof(*node) + size);
+  if (!node)
+    return 1;
+  node->key = memcpy(node + 1, key, size);
+  node->value = value;
+  sglib_zsv_strmap_add(map, node);
+  return 0;
+}
+
+void zsv_strmap_delete(struct zsv_strmap **map) {
+  struct sglib_zsv_strmap_iterator it;
+  for (struct zsv_strmap *node = sglib_zsv_strmap_it_init(&it, *map); node; node = sglib_zsv_strmap_it_next(&it))
+    free(node);
+  *map = NULL;
+}
+
+size_t zsv_strreplace_lineend(unsigned char *s, size_t len, char replacement) {
+  size_t i = 0;
+  while (i < len && s[i] != '\r' && s[i] != '\n')
+    i++;
+  size_t new_len = i;
+  for (; i < len; i++) {
+    unsigned char c = s[i];
+    if (c == '\r' || c == '\n') {
+      if (c == '\r' && i + 1 < len && s[i + 1] == '\n')
+        i++;
+      c = (unsigned char)replacement;
+    }
+    s[new_len++] = c;
+  }
+  return new_len;
 }
 
 /**

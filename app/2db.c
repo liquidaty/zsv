@@ -160,13 +160,22 @@ static int zsv_2db_append_column(struct zsv_2db_data *data, struct zsv_2db_colum
   return 1;
 }
 
-// zsv_2db_colname_exists: return 1 if a column named `name` is already
-// registered (used by the CSV path to de-dup duplicate header names)
-static int zsv_2db_colname_exists(const struct zsv_2db_data *data, const char *name) {
-  for (const struct zsv_2db_column *e = data->json_parser.columns; e; e = e->next)
-    if (e->name && !strcmp(e->name, name))
-      return 1;
-  return 0;
+// zsv_2db_unique_colname(): if a column already has the name, append _N to it, with the lowest N >= 2 that makes it
+// unique (SQLite rejects duplicate column names). names has each column name so far, with the next N to try for it.
+// Returns 1 on success, 0 on allocation failure
+static int zsv_2db_unique_colname(struct zsv_strmap **names, char **name) {
+  size_t *suffix = zsv_strmap_find(*names, *name);
+  if (suffix) {
+    char *unique = NULL;
+    do {
+      free(unique);
+      if (asprintf(&unique, "%s_%zu", *name, (*suffix)++) < 0)
+        return 0;
+    } while (zsv_strmap_find(*names, unique));
+    free(*name);
+    *name = unique;
+  }
+  return !zsv_strmap_add(names, *name, 2);
 }
 
 static void zsv_2db_delete(zsv_2db_handle data) {
@@ -605,6 +614,30 @@ static int json_process_value(yajl_helper_t yh, struct json_value *value) {
 
 /* csv parser functions */
 
+// zsv_2db_csv_columns(): register a column for each cell of the header row. Returns 1 on success, 0 on failure
+static int zsv_2db_csv_columns(struct zsv_2db_data *data, zsv_parser parser, size_t cell_count) {
+  int ok = 1;
+  struct zsv_strmap *names = NULL;
+  for (size_t i = 0; ok && i < cell_count; i++) {
+    struct zsv_cell cell = zsv_get_cell(parser, i);
+    struct zsv_2db_column col = {0}; // datatype/collate NULL -> TEXT, no collate
+
+    // Column name is the (non-NUL-terminated) header cell text. An empty
+    // header cell is synthesized as "column_<1-based-index>" so CREATE TABLE
+    // never emits a "" identifier.
+    if (cell.str && cell.len)
+      col.name = zsv_memdup(cell.str, cell.len);
+    else if (asprintf(&col.name, "column_%zu", i + 1) < 0)
+      col.name = NULL;
+
+    ok = col.name && zsv_2db_unique_colname(&names, &col.name) && zsv_2db_append_column(data, &col);
+    if (!ok)
+      zsv_2db_column_free(&col);
+  }
+  zsv_strmap_delete(&names);
+  return ok;
+}
+
 /*
  * zsv_2db_csv_row(): row handler for the CSV input path. Dispatches on parser
  * state: the first row registers columns (header), subsequent rows are inserted
@@ -622,51 +655,9 @@ static void zsv_2db_csv_row(void *ctx) {
   size_t cell_count = zsv_cell_count(parser);
 
   if (data->json_parser.state == zsv_2db_state_header) {
-    for (size_t i = 0; i < cell_count; i++) {
-      struct zsv_cell cell = zsv_get_cell(parser, i);
-      struct zsv_2db_column col = {0}; // datatype/collate NULL -> TEXT, no collate
-
-      // Column name is the (non-NUL-terminated) header cell text. An empty
-      // header cell is synthesized as "column_<1-based-index>" so CREATE TABLE
-      // never emits a "" identifier.
-      if (cell.str && cell.len)
-        col.name = zsv_memdup(cell.str, cell.len);
-      else
-        asprintf(&col.name, "column_%zu", i + 1);
-      if (!col.name) {
-        data->err = 1;
-        return;
-      }
-
-      // De-dup duplicate header names (SQLite rejects duplicate column
-      // identifiers) by suffixing _2, _3, ... until unique.
-      if (zsv_2db_colname_exists(data, col.name)) {
-        char *unique = NULL;
-        for (unsigned int suffix = 2; suffix; suffix++) {
-          free(unique);
-          unique = NULL;
-          asprintf(&unique, "%s_%u", col.name, suffix);
-          if (!unique || !zsv_2db_colname_exists(data, unique))
-            break;
-        }
-        free(col.name);
-        col.name = unique;
-        if (!col.name) {
-          data->err = 1;
-          return;
-        }
-      }
-
-      if (!zsv_2db_append_column(data, &col)) {
-        zsv_2db_column_free(&col);
-        data->err = 1;
-        return;
-      }
-    }
-
     // Allocate row_values[] and create the table+insert statement eagerly so a
     // header-only input still produces an empty table (exit 0).
-    if (!zsv_2db_finish_header(data) || zsv_2db_set_insert_stmt(data))
+    if (!zsv_2db_csv_columns(data, parser, cell_count) || !zsv_2db_finish_header(data) || zsv_2db_set_insert_stmt(data))
       data->err = 1;
   } else {
     // Data row: copy each cell into row_values[]. Cells beyond col_count are

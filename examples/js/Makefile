@@ -25,7 +25,7 @@ ZSVSRC=$(addprefix ${ZSVSRCDIR}/,${ZSVSRC1})
 
 INCLUDE_DIR=${THIS_MAKEFILE_DIR}/../../include
 
-CFLAGS += -I../../app/external/utf8proc-2.11.3 # for app/utils/string.c
+CFLAGS += -I../../app/external/utf8proc-2.11.3 -I../../app/external/sglib # for app/utils/string.c
 CFLAGS += -I../../app/external/sqlite3
 
 ifeq ($(DEBUG),1)

@@ -1279,26 +1279,51 @@ static int zsvCursor_init(struct zsvCursor *cur, struct zsvTable *pTab) {
 #define BLANK_COLUMN_NAME_PREFIX "Blank_Column"
 unsigned blank_column_name_count = 0;
 
-/* Return the 0-based index of the first of the `n` already-chosen column names
-** that equals `name` under SQLite's identifier comparison (ASCII
-** case-insensitive), or -1 if none. Using SQLite's own comparison means
-** disambiguation is guaranteed to be accepted and detection matches exactly
-** what SQLite would otherwise reject. */
-static long zsv_csv_colname_find(char *const *seen, size_t n, const char *name) {
+/* A distinct column name of the input. Names are compared with SQLite's own identifier comparison (ASCII
+** case-insensitive), so that duplicates are exactly the names that SQLite would reject. */
+struct zsv_csv_colname {
+  const char *name;
+  size_t ix;       /* 0-based index of the first column with this name */
+  unsigned suffix; /* the next suffix to try for a later column with this name */
+};
+
+static int zsv_csv_colname_cmp(const void *a, const void *b) {
+  return sqlite3_stricmp(((const struct zsv_csv_colname *)a)->name, ((const struct zsv_csv_colname *)b)->name);
+}
+
+static int zsv_csv_colname_ix_cmp(const void *a, const void *b) {
+  size_t ix1 = ((const struct zsv_csv_colname *)a)->ix, ix2 = ((const struct zsv_csv_colname *)b)->ix;
+  int c = zsv_csv_colname_cmp(a, b);
+  return c ? c : (ix1 > ix2) - (ix1 < ix2);
+}
+
+/* Set names[] to the distinct names among base[0..n), sorted for zsv_csv_colname_find(), and return their count */
+static size_t zsv_csv_colnames_init(struct zsv_csv_colname *names, char *const *base, size_t n) {
+  size_t count = 0;
   for(size_t i = 0; i < n; i++)
-    if(seen[i] && sqlite3_stricmp(seen[i], name) == 0)
-      return (long)i;
-  return -1;
+    names[i] = (struct zsv_csv_colname){base[i], i, 2};
+  qsort(names, n, sizeof(*names), zsv_csv_colname_ix_cmp);
+  for(size_t i = 0; i < n; i++)
+    if(!count || zsv_csv_colname_cmp(&names[count - 1], &names[i]))
+      names[count++] = names[i];
+  return count;
+}
+
+static struct zsv_csv_colname *zsv_csv_colname_find(struct zsv_csv_colname *names, size_t count, const char *name) {
+  struct zsv_csv_colname key = {name, 0, 0};
+  return bsearch(&key, names, count, sizeof(*names), zsv_csv_colname_cmp);
 }
 
 /* Append the `"col" TEXT, ...` specifications for each header cell to pStr.
 ** When `dedupe` is nonzero, duplicate column names are made unique by appending
 ** _2, _3, ... so input with repeated headers is loadable: the first occurrence of
 ** a name keeps it and later occurrences are renamed. A synthesized name is probed
-** against every user-supplied name and every name already assigned, so it never
-** displaces an explicit column (a,a,a_2 -> a,a_3,a_2). If `warn` is nonzero, one
-** summary line naming up to 5 renames is printed to stderr (never silent, but
-** collapsed to a single line); callers driving a curses UI (sheet) pass warn=0.
+** against every user-supplied name, so it never displaces an explicit column
+** (a,a,a_2 -> a,a_3,a_2). It cannot equal another synthesized name: those of one
+** name have different suffixes, and those of two names differ before the suffix.
+** If `warn` is nonzero, one summary line naming up to 5 renames is printed to stderr
+** (never silent, but collapsed to a single line); callers driving a curses UI
+** (sheet) pass warn=0.
 ** When `dedupe` is zero, the first duplicate name is reported via *dup_errmsg
 ** (allocated with asprintf, naming the column and its 1-based positions) so the
 ** caller can fail with an actionable message instead of SQLite's generic one.
@@ -1307,13 +1332,16 @@ static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int 
   size_t ncols = zsv_cell_count(parser);
   char **base = NULL;  // user-supplied name (trimmed, or blank placeholder) per column
   char **final = NULL; // unique name assigned to each column (may alias base[i])
+  struct zsv_csv_colname *names = NULL; // the distinct names in base
+  size_t nnames = 0;
   sqlite3_str *summary = NULL;
   unsigned nrenamed = 0;
   int rc = 0;
   if(ncols) {
     base = sqlite3_malloc64((sqlite3_int64)(sizeof(*base) * ncols));
     final = sqlite3_malloc64((sqlite3_int64)(sizeof(*final) * ncols));
-    if(!base || !final) {
+    names = sqlite3_malloc64((sqlite3_int64)(sizeof(*names) * ncols));
+    if(!base || !final || !names) {
       rc = -1;
       goto done;
     }
@@ -1339,34 +1367,32 @@ static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int 
     }
   }
 
+  if(ncols)
+    nnames = zsv_csv_colnames_init(names, base, ncols);
+
   // phase 2: assign a unique name to each column and emit its column def
   for(size_t i = 0; i < ncols; i++) {
-    if(!dedupe) {
-      long prior = zsv_csv_colname_find(base, i, base[i]);
-      if(prior >= 0) {
-        if(asprintf(dup_errmsg, "duplicate column name \"%s\" at columns %d and %d", base[i], (int)(prior + 1),
-                    (int)(i + 1)) < 0)
-          *dup_errmsg = NULL;
-        rc = *dup_errmsg ? 1 : -1;
-        goto done;
-      }
-      final[i] = base[i]; // no dedupe: name is already unique (borrows base[i])
-    } else if(zsv_csv_colname_find(base, i, base[i]) < 0) {
+    struct zsv_csv_colname *first = zsv_csv_colname_find(names, nnames, base[i]);
+    if(first->ix == i)
       final[i] = base[i]; // first occurrence keeps its name (borrows base[i])
+    else if(!dedupe) {
+      if(asprintf(dup_errmsg, "duplicate column name \"%s\" at columns %d and %d", base[i], (int)(first->ix + 1),
+                  (int)(i + 1)) < 0)
+        *dup_errmsg = NULL;
+      rc = *dup_errmsg ? 1 : -1;
+      goto done;
     } else {
-      // duplicate: bump _k past every user-supplied name and every name already assigned,
-      // so disambiguation never collides with, or displaces, an explicit column
+      // duplicate: bump the suffix past every user-supplied name, so disambiguation never collides with, or
+      // displaces, an explicit column
       char *cand = NULL;
-      for(unsigned k = 2;; k++) {
+      do {
         sqlite3_free(cand);
-        cand = sqlite3_mprintf("%s_%u", base[i], k);
+        cand = sqlite3_mprintf("%s_%u", base[i], first->suffix++);
         if(!cand) {
           rc = -1;
           goto done;
         }
-        if(zsv_csv_colname_find(base, ncols, cand) < 0 && zsv_csv_colname_find(final, i, cand) < 0)
-          break;
-      }
+      } while(zsv_csv_colname_find(names, nnames, cand));
       final[i] = cand;
       if(warn) {
         if(!summary && !(summary = sqlite3_str_new(0))) {
@@ -1391,6 +1417,7 @@ static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int 
   }
 
 done:
+  sqlite3_free(names);
   if(final) {
     for(size_t i = 0; i < ncols; i++)
       if(final[i] && final[i] != base[i]) // only synthesized names are owned separately

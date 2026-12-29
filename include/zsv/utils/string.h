@@ -73,6 +73,41 @@ int32_t *zsv_strfold(const unsigned char *s, size_t len, size_t *outlen, unsigne
  */
 int zsv_strcasestr_folded(const unsigned char *hay, size_t len, const int32_t *fold, size_t fold_len, char ascii);
 
+/**
+ * zsv_strreplace_lineend(): replace each line end (CRLF, or a CR or LF on its own) with one byte, in place
+ *
+ * @param s           string to convert
+ * @param len         length of input string
+ * @param replacement byte to write for each line end; may itself be CR or LF
+ * @returns           new length
+ */
+size_t zsv_strreplace_lineend(unsigned char *s, size_t len, char replacement);
+
+/**
+ * Map from string to size_t. An empty map is a NULL pointer. A lookup or an insertion takes time logarithmic in the
+ * number of keys, whatever the keys are
+ */
+struct zsv_strmap;
+
+/**
+ * zsv_strmap_find(): look up a key (compared byte for byte)
+ *
+ * @returns pointer to the value, which the caller may change, or NULL if the map does not have the key
+ */
+size_t *zsv_strmap_find(struct zsv_strmap *map, const char *key);
+
+/**
+ * zsv_strmap_add(): add a copy of a key that the map does not have
+ *
+ * @returns 0 on success, non-zero if out of memory
+ */
+int zsv_strmap_add(struct zsv_strmap **map, const char *key, size_t value);
+
+/**
+ * zsv_strmap_delete(): free all entries and set *map to NULL
+ */
+void zsv_strmap_delete(struct zsv_strmap **map);
+
 #define ZSV_STRWHITE_FLAG_NO_EMBEDDED_NEWLINE 1
 /**
  * zsv_strwhite(): convert consecutive white to single space
