@@ -1676,14 +1676,14 @@ test-longcell-quotes-count test-longcell-quotes-count-pull: test-longcell-quotes
 	@${CMP} ${TMP_DIR}/$@.out expected/test-longcell-count.out && ${TEST_PASS} || ${TEST_FAIL}
 
 # A row whose columns are all overwritten, by a source that gives them in descending order, then again in ascending
-# order (the first value for a column is used). Inserting each entry in its place costs COLS^2/2 steps
+# order (the first value for a column is used, also when it is empty). Inserting each entry in its place costs COLS^2/2 steps
 OVERWRITE_COLS=300000
 test-echo-overwrite-order: ${BUILD_DIR}/bin/zsv_echo${EXE}
 	@${TEST_INIT}
 	@awk 'BEGIN { for (i = 1; i <= ${OVERWRITE_COLS}; i++) printf "%s", (i > 1 ? ",x" : "x"); print "" }' > ${TMP_DIR}/$@.csv
-	@awk 'BEGIN { print "row,col,val"; for (i = ${OVERWRITE_COLS} - 1; i >= 0; i--) print "0," i "," i % 7; for (i = 0; i < ${OVERWRITE_COLS}; i++) print "0," i ",dup" }' \
+	@awk 'BEGIN { print "row,col,val"; for (i = ${OVERWRITE_COLS} - 1; i >= 0; i--) print "0," i "," (i > 64 ? i % 7 : ""); for (i = 0; i < ${OVERWRITE_COLS}; i++) print "0," i ",dup" }' \
 	  > ${TMP_DIR}/$@-source.csv
-	@awk 'BEGIN { for (i = 0; i < ${OVERWRITE_COLS}; i++) printf "%s%s", (i ? "," : ""), i % 7; print "" }' > ${TMP_DIR}/$@.exp
+	@awk 'BEGIN { for (i = 0; i < ${OVERWRITE_COLS}; i++) printf "%s%s", (i ? "," : ""), (i > 64 ? i % 7 : ""); print "" }' > ${TMP_DIR}/$@.exp
 	@$(call run_long_cells,$< -c ${OVERWRITE_COLS} -r 4000000 --overwrite ${TMP_DIR}/$@-source.csv,${TMP_DIR}/$@.csv,${TMP_DIR}/$@.out)
 	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.exp && ${TEST_PASS} || ${TEST_FAIL}
 
