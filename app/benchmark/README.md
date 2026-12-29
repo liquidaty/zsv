@@ -22,12 +22,11 @@ Important notes!
 
 <!-- benchmark-results-start -->
 - [darwin-arm64: benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md](results/benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md)
-- [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0230.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0230.md)
+- [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0244.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0244.md)
 <!-- benchmark-results-end -->
 
-The linux-x86_64 results come from a virtual machine with 2 cores (EC2 r7a.large), so `--parallel` can at most halve the
-time there. Its temporary files were kept in memory (`TMPDIR=/dev/shm`): on that machine's network disk, writing them took
-longer than parsing.
+The linux-x86_64 results come from a virtual machine with 16 cores (EC2 m7a.4xlarge). Its temporary files were kept in
+memory (`TMPDIR=/dev/shm`), as its network disk would otherwise limit `select --parallel`.
 
 ### Graphs
 
