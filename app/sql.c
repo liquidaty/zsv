@@ -461,8 +461,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
             if (!prefix_end) {
               prefix_search = " from data";
               prefix_end = strstr(my_sql, prefix_search);
-              if (prefix_end && (prefix_end + strlen(prefix_search) != my_sql + strlen(my_sql)))
-                prefix_end = NULL;
+              if (prefix_end) { // only whitespace may follow
+                const char *rest = prefix_end + strlen(prefix_search);
+                if (rest[strspn(rest, " \t\r\n\f\v")])
+                  prefix_end = NULL;
+              }
             }
             if (!prefix_end || !prefix_search) {
               err = 1;
@@ -528,6 +531,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
                 sqlite3_str_appendf(from_clause, " using (%s)", sqlite3_str_value(group_by_clause));
               }
 
+              // my_sql may point into this buffer, so free it only after the new statement is built
+              char *old_sql_dynamic = data.sql_dynamic;
+              data.sql_dynamic = NULL;
               if (!prefix_end || !prefix_search)
                 asprintf(&data.sql_dynamic, "select %s from %s", sqlite3_str_value(select_clause),
                          sqlite3_str_value(from_clause));
@@ -537,8 +543,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
                          strlen(prefix_end + strlen(prefix_search)) ? prefix_end + strlen(prefix_search) : "");
               }
 
+              free(old_sql_dynamic);
               my_sql = data.sql_dynamic;
-              if (opts->verbose)
+              if (!my_sql)
+                fprintf(stderr, "Out of memory!\n"), err = 1;
+              else if (opts->verbose)
                 fprintf(stderr, "Join sql:\n%s\n", my_sql);
               sqlite3_free(sqlite3_str_finish(select_clause));
               sqlite3_free(sqlite3_str_finish(from_clause));
