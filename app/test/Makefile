@@ -1997,7 +1997,8 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} ${STDIN_ERROR_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
           test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-order test-scaling-sql test-sql-dupcol-caseins \
           test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
-          test-sql-join-err test-sql-err-output test-sql-cut-row test-sql-cache test-sql-join-memory
+          test-sql-join-err test-sql-err-output test-sql-cut-row test-sql-cache test-sql-join-memory \
+          test-sql-join-file
 
 # min()/max() keep their best value across rows, so a cell must outlive the
 # parser buffer that held it. -r 2048 lets -B 4096 stand (the buffer must hold
@@ -2030,6 +2031,17 @@ test-sql3: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@(${PREFIX} $< --join-indexes 8 ${TEST_DATA_DIR}/test/sql.csv ${TEST_DATA_DIR}/test/sql.csv ${REDIRECT1} ${TMP_DIR}/$@.out) && \
 	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# --join-indexes rebuilds a query read from a file; LEAKS=1 also checks that the file's buffer is freed
+test-sql-join-file: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'id,a\n1,x\n2,y\n' > ${TMP_DIR}/$@-1.csv
+	@printf 'id,b\n1,p\n2,q\n' > ${TMP_DIR}/$@-2.csv
+	@printf "select * from data where a <> 'x'" > ${TMP_DIR}/$@.sql
+	@printf 'id,a,b\n2,y,q\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	$(if ${LEAKS},@${PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 >${TMP_DIR}/$@.leakchk.out 2>/dev/null && ${TEST_PASS} || ${TEST_FAIL})
 
 test-sql4: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}

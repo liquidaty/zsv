@@ -528,17 +528,24 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
                 sqlite3_str_appendf(from_clause, " using (%s)", sqlite3_str_value(group_by_clause));
               }
 
+              char *join_sql = NULL;
+              int join_sql_len;
               if (!prefix_end || !prefix_search)
-                asprintf(&data.sql_dynamic, "select %s from %s", sqlite3_str_value(select_clause),
-                         sqlite3_str_value(from_clause));
+                join_sql_len = asprintf(&join_sql, "select %s from %s", sqlite3_str_value(select_clause),
+                                        sqlite3_str_value(from_clause));
               else {
-                asprintf(&data.sql_dynamic, "%.*s from %s%s%s", (int)(prefix_end - my_sql), my_sql,
-                         sqlite3_str_value(from_clause), strlen(prefix_end + strlen(prefix_search)) ? " " : "",
-                         strlen(prefix_end + strlen(prefix_search)) ? prefix_end + strlen(prefix_search) : "");
+                join_sql_len =
+                  asprintf(&join_sql, "%.*s from %s%s%s", (int)(prefix_end - my_sql), my_sql,
+                           sqlite3_str_value(from_clause), strlen(prefix_end + strlen(prefix_search)) ? " " : "",
+                           strlen(prefix_end + strlen(prefix_search)) ? prefix_end + strlen(prefix_search) : "");
               }
 
-              my_sql = data.sql_dynamic;
-              if (opts->verbose)
+              // my_sql and prefix_end may point into sql_dynamic, so free it only after building join_sql
+              free(data.sql_dynamic);
+              my_sql = data.sql_dynamic = join_sql_len < 0 ? NULL : join_sql;
+              if (!my_sql)
+                fprintf(stderr, "Out of memory!\n"), err = 1;
+              else if (opts->verbose)
                 fprintf(stderr, "Join sql:\n%s\n", my_sql);
               sqlite3_free(sqlite3_str_finish(select_clause));
               sqlite3_free(sqlite3_str_finish(from_clause));
