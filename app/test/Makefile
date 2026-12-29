@@ -2051,7 +2051,7 @@ test-sql-join-file-newline: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@printf 'id,b\n1,p\n2,q\n' > ${TMP_DIR}/$@-2.csv
 	@printf 'id,a,b\n1,x,p\n2,y,q\n' > ${TMP_DIR}/$@.expected
 	@(for sql in '* from data\n' '* from data\r\n' '* from data\n\n' '* from data\nwhere id>0' '*\nfrom data' \
-	  '* FROM\tData;' '* from data/* */' '*/* from data */from data' "* -- don't use from data \nfrom data" \
+	  '* FROM\tData;' '* from/* */data/* */' '*/* from data */from data' "* -- don't use from data \nfrom data" \
 	  "* from data where a <> ' from data '" "*\nfrom data where a <> 'it''s from data '" \
 	  'id,a,b from (select *, 1 " from data ", 2 [ from data ], 3 ` from data `from data)' \
 	  '*\nfrom data where 2=(select count(*)\nfrom data)' \

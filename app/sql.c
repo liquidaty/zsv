@@ -138,39 +138,6 @@ static char is_select_sql(const char *s) {
                                                         (const unsigned char *)s, strlen("select "));
 }
 
-static int is_sql_identifier_char(unsigned char c) {
-  return isalnum(c) || c == '_' || c == '$' || c >= 0x80;
-}
-
-/*
- * Find the `data` of a `from data` in `sql`, ignoring case, quoted text and comments. Of several, choose the first
- * that reads " from data" and is followed by a space or by only whitespace up to the end, or else the first.
- * Returns NULL if there is none
- */
-static const char *find_from_data(const char *sql) {
-  static const char ws[] = " \t\r\n\f\v";
-  const char *found = NULL;
-  for (const char *s = sql + strlen("select "); *s; s++) {
-    const char *end = *s == '\'' ? "'" : *s == '"' ? "\"" : *s == '`' ? "`" : *s == '[' ? "]" : NULL;
-    if (!strncmp(s, "--", 2) || !strncmp(s, "/*", 2))
-      end = *s == '-' ? "\n" : "*/";
-    if (end) { // skip to the last character of the quoted text or comment
-      if (!(s = strstr(s + strlen(end), end)))
-        break;
-      s += strlen(end) - 1;
-    } else if (!sqlite3_strnicmp(s, "from", 4) && !is_sql_identifier_char(s[-1])) {
-      const char *name = s + 4 + strspn(s + 4, ws);
-      if (name > s + 4 && !sqlite3_strnicmp(name, "data", 4) && !is_sql_identifier_char(name[4])) {
-        if (!strncmp(s - 1, " from data", 10) && (name[4] == ' ' || !name[4 + strspn(name + 4, ws)]))
-          return name;
-        if (!found)
-          found = name;
-      }
-    }
-  }
-  return found;
-}
-
 /*
  * The plan of the statement that `eqp` explains, as text: the detail of each row of EXPLAIN QUERY PLAN up to
  * " VIRTUAL TABLE INDEX" (what follows is the csv table's own choice of lookup), then the order in which the
@@ -489,7 +456,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           // select t1.*, t2.*, t3.* from t1 left join (select * from t2 group by a) t2 left join (select * from t3
           // group by a) t3 using(a);
           sqlite3_stmt *stmt = NULL;
-          const char *from_data = my_sql ? find_from_data(my_sql) : NULL;
+          const char *from_data = my_sql ? zsv_sql_find_from_data(my_sql) : NULL;
           if (my_sql && !from_data)
             fprintf(stderr, "Invalid sql: must contain 'from data'\n"), err = 1;
 

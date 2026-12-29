@@ -70,6 +70,13 @@ void zsv_csv_cache_lookups(sqlite3 *db, int allow);
 void zsv_csv_cache_scan_order(sqlite3_stmt *stmt, sqlite3_str *out);
 
 /**
+ * Find the `data` of a `from data` in `sql`, which starts with "select ". Of several, choose the first that reads
+ * " from data" and is followed by a space or by only whitespace up to the end, or else the first.
+ * Returns NULL if there is none
+ */
+const char *zsv_sql_find_from_data(const char *sql);
+
+/**
  * Set the memory, in bytes, that the lookups of all such tables of the process may use together: the rows of
  * earlier lookups, kept for later scans with the same values, and the copies themselves for a table created
  * with in_memory. It is 0 until set. Not safe to call while another thread runs a statement
