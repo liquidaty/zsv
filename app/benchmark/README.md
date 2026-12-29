@@ -21,9 +21,12 @@ Important notes!
 ## Benchmark result summaries
 
 <!-- benchmark-results-start -->
-- [darwin-arm64: benchmark-fast-parser-quoting-darwin-arm64-2026-03-26-1124.md](results/benchmark-fast-parser-quoting-darwin-arm64-2026-03-26-1124.md)
+- [darwin-arm64: benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md](results/benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md)
 - [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-03-26-1713.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-03-26-1713.md)
 <!-- benchmark-results-end -->
+
+The linux-x86_64 results mark the fast parser "incorrect" on non-standard quoting. Since #721 (December 2026) it gives
+the same output as the compat parser on that data.
 
 ### Graphs
 
@@ -50,7 +53,8 @@ Overall, `zsv` and `xan` were the top performers in both speed and memory:
 
 ## Handicaps
 
-In each of these tests, `zsv` (other than `zsv-fast`), `xsv` and `qsv` retain full compatibility of "real-world" CSV.
+In each of these tests, `zsv`, `xsv` and `qsv` retain full compatibility of "real-world" CSV. With `--parser fast`, `zsv`
+reads input with non-standard quoting at the speed of its compat parser from the first such quote on.
 Polars and DuckDB were given the benefit of some "handicaps", relaxing these compatibility requirements,
 so that they could run faster (for DuckDB) and produce correct output (for Polars).
 
