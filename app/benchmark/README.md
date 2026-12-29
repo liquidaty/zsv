@@ -13,7 +13,7 @@ Important notes!
 - zsv-fast means, zsv when run with `--parser fast` (available as of v1.4.0)
 - `--parallel` flag:
   - available as of version 1.2.0.
-  - benchmarks are run on bare-metal machines/instances
+  - benchmarks are run on bare-metal machines/instances, except the linux-x86_64 results below
     - If run on a VM or physical machine with limited IO, then depending on output data size,
       --parallel performance can be IO-bound since, in order to preserve output order, it may
       write to temp files prior to final output
@@ -21,9 +21,12 @@ Important notes!
 ## Benchmark result summaries
 
 <!-- benchmark-results-start -->
-- [darwin-arm64: benchmark-fast-parser-quoting-darwin-arm64-2026-03-26-1124.md](results/benchmark-fast-parser-quoting-darwin-arm64-2026-03-26-1124.md)
-- [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-03-26-1713.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-03-26-1713.md)
+- [darwin-arm64: benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md](results/benchmark-fast-parser-quoting-darwin-arm64-2026-12-28-1858.md)
+- [linux-x86_64: benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0244.md](results/benchmark-fast-parser-quoting-linux-x86_64-2026-12-29-0244.md)
 <!-- benchmark-results-end -->
+
+The linux-x86_64 results come from a virtual machine with 16 cores (EC2 m7a.4xlarge). Its temporary files were kept in
+memory (`TMPDIR=/dev/shm`), as its network disk would otherwise limit `select --parallel`.
 
 ### Graphs
 
@@ -50,7 +53,8 @@ Overall, `zsv` and `xan` were the top performers in both speed and memory:
 
 ## Handicaps
 
-In each of these tests, `zsv` (other than `zsv-fast`), `xsv` and `qsv` retain full compatibility of "real-world" CSV.
+In each of these tests, `zsv`, `xsv` and `qsv` retain full compatibility of "real-world" CSV. With `--parser fast`, `zsv`
+reads input with non-standard quoting at the speed of its compat parser from the first such quote on.
 Polars and DuckDB were given the benefit of some "handicaps", relaxing these compatibility requirements,
 so that they could run faster (for DuckDB) and produce correct output (for Polars).
 

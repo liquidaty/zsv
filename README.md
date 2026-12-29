@@ -126,11 +126,11 @@ Either the fast or compat parser can be combined with `--parallel` for multi-thr
 ```bash
 # Single-threaded
 zsv count data.csv               # any CSV input
-zsv count --parser fast data.csv # only for CSV input using standard quoting
+zsv count --parser fast data.csv # any CSV input; faster if it uses standard quoting
 
 # Multi-threaded parser (uses all available cores)
 zsv select --parallel data.csv -- 1 2 3               # any CSV input
-zsv select --parser fast --parallel data.csv -- 1 2 3 # only for CSV input using standard quoting
+zsv select --parser fast --parallel data.csv -- 1 2 3 # any CSV input; faster if it uses standard quoting
 ```
 
 ## Which "CSV"
