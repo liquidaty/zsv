@@ -829,7 +829,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *zs
     "",
     "CSV input: the first row is used as column names; every column is created",
     "as TEXT. Standard zsv parsing options (-t/--tab, --delimiter, -q, etc.) apply.",
-    "Empty header cells are named column_<n>; duplicate names (in any case) are de-duped (_2, _3).",
+    "Empty header cells are named column_<n>; duplicate names (ignoring the case of A-Z) are de-duped (_2, _3).",
     "",
     "JSON input: must conform to the schema at",
     "  https://github.com/liquidaty/zsv/blob/main/app/schema/database-table.json",
