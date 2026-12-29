@@ -47,57 +47,43 @@ static inline char zsv_select_excluded_current_header_name(struct zsv_select_dat
   return 0;
 }
 
-// zsv_select_find_header(): return 1-based index, or 0 if not found
-static int zsv_select_find_header(struct zsv_select_data *data, const unsigned char *header_name) {
-  if (header_name) {
-    for (unsigned int i = 0; i < data->output_cols_count; i++) {
-      unsigned char *prior_header_name = zsv_select_get_header_name(data, data->out2in[i].ix);
-      if (prior_header_name && !zsv_stricmp(header_name, prior_header_name))
-        return i + 1;
-    }
-  }
-  return 0;
-}
-
 static int zsv_select_add_output_col(struct zsv_select_data *data, unsigned in_ix) {
   int err = 0;
   if (data->output_cols_count < data->opts->max_columns) {
-    int found = zsv_select_find_header(data, zsv_select_get_header_name(data, in_ix));
-    if (data->distinct && found) {
-      if (data->distinct == ZSV_SELECT_DISTINCT_MERGE) {
-        // add this index
-        struct zsv_select_uint_list *ix = calloc(1, sizeof(*ix));
-        if (!ix)
-          err = zsv_printerr(1, "Out of memory!\n");
-        else {
-          ix->value = in_ix;
-          if (!data->out2in[found - 1].merge.indexes)
-            data->out2in[found - 1].merge.indexes = ix;
-          else
-            *data->out2in[found - 1].merge.last_index = ix;
-          data->out2in[found - 1].merge.last_index = &ix->next;
+    char *key = NULL;
+    const unsigned char *name = data->distinct ? zsv_select_get_header_name(data, in_ix) : NULL;
+    if (name) {
+      if (!(key = zsv_select_name_key(name)))
+        return zsv_printerr(1, "Out of memory!\n");
+      size_t *found = zsv_strmap_find(data->output_names, key);
+      if (found) {
+        free(key);
+        if (data->distinct == ZSV_SELECT_DISTINCT_MERGE) {
+          // add this index
+          struct zsv_select_uint_list *ix = calloc(1, sizeof(*ix));
+          if (!ix)
+            err = zsv_printerr(1, "Out of memory!\n");
+          else {
+            ix->value = in_ix;
+            if (!data->out2in[*found].merge.indexes)
+              data->out2in[*found].merge.indexes = ix;
+            else
+              *data->out2in[*found].merge.last_index = ix;
+            data->out2in[*found].merge.last_index = &ix->next;
+          }
         }
+        return err;
       }
-      return err;
     }
-    if (zsv_select_excluded_current_header_name(data, in_ix))
-      return err;
-    data->out2in[data->output_cols_count++].ix = in_ix;
+    if (!zsv_select_excluded_current_header_name(data, in_ix)) {
+      if (key && zsv_strmap_add(&data->output_names, key, data->output_cols_count))
+        err = zsv_printerr(1, "Out of memory!\n");
+      else
+        data->out2in[data->output_cols_count++].ix = in_ix;
+    }
+    free(key);
   }
   return err;
-}
-
-// not very fast, but we don't need it to be
-static inline unsigned int str_array_ifind(const unsigned char *needle, unsigned char *haystack[], unsigned hay_count) {
-  for (unsigned int i = 0; i < hay_count; i++) {
-    if (!(needle && *needle) && !(haystack[i] && *haystack[i]))
-      return i + 1;
-    if (!(needle && *needle && haystack[i] && *haystack[i]))
-      continue;
-    if (!zsv_stricmp(needle, haystack[i]))
-      return i + 1;
-  }
-  return 0;
 }
 
 static int zsv_select_set_output_columns(struct zsv_select_data *data) {
@@ -133,17 +119,22 @@ static int zsv_select_set_output_columns(struct zsv_select_data *data) {
       }
     }
   } else { // using header names
+    struct zsv_select_input_names input_names = {0};
     for (int arg_i = 0; !err && arg_i < data->col_argc; arg_i++) {
       // find the location of the matching header name, if any
-      unsigned int in_pos =
-        str_array_ifind((const unsigned char *)data->col_argv[arg_i], data->header_names, header_name_count);
-      if (!in_pos) {
+      unsigned int in_pos;
+      if (zsv_select_find_input(&input_names, data->header_names, header_name_count,
+                                (const unsigned char *)data->col_argv[arg_i], &in_pos))
+        err = zsv_printerr(1, "Out of memory!\n");
+      else if (!in_pos) {
         fprintf(stderr, "Column %s not found\n", data->col_argv[arg_i]);
         err = -1;
       } else
         err = zsv_select_add_output_col(data, in_pos - 1);
     }
+    zsv_strmap_delete(&input_names.map);
   }
+  zsv_strmap_delete(&data->output_names);
   return err;
 }
 

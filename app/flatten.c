@@ -353,31 +353,12 @@ static void flatten_cell2(void *hook, unsigned char *utf8_value, size_t len) {
 // (matching both SQLite and flatten's own value matching). Only the displayed
 // header is affected; data rows are positional, so the stored column structures
 // are left untouched.
-struct flatten_seen_name {
-  unsigned char *lc; // lowercased name, for case-insensitive comparison
-  struct flatten_seen_name *next;
-};
-
-static void flatten_seen_names_free(struct flatten_seen_name *head) {
-  while (head) {
-    struct flatten_seen_name *next = head->next;
-    free(head->lc);
-    free(head);
-    head = next;
-  }
-}
-
-static int flatten_seen_names_has(struct flatten_seen_name *head, const unsigned char *lc) {
-  for (; head; head = head->next)
-    if (!strcmp((const char *)head->lc, (const char *)lc))
-      return 1;
-  return 0;
-}
 
 // Write one header cell, disambiguating against names already in *seen when
-// data->rename_dup_cols is set. Each rename (a -> a_2) is noted on stderr so it
+// data->rename_dup_cols is set. *seen maps each name, lowercased, to the next
+// suffix to try for it. Each rename (a -> a_2) is noted on stderr so it
 // is never silent. Returns 0 on success, 1 on out-of-memory.
-static int flatten_write_header_cell(struct flatten_data *data, struct flatten_seen_name **seen, char new_row,
+static int flatten_write_header_cell(struct flatten_data *data, struct zsv_strmap **seen, char new_row,
                                      const unsigned char *name, size_t name_len) {
   if (!name) { // nothing to disambiguate; preserve prior behavior
     zsv_writer_cell(data->csv_writer, new_row, name, name_len, 1);
@@ -389,36 +370,40 @@ static int flatten_write_header_cell(struct flatten_data *data, struct flatten_s
     return 1;
   int renamed = 0;
   if (data->rename_dup_cols) {
-    for (unsigned n = 2;; n++) {
+    size_t *next_suffix = NULL; // of name
+    // seen's keys end at a NUL, so the suffix goes before the first one in name
+    const unsigned char *nul = memchr(name, 0, name_len);
+    size_t base_len = nul ? (size_t)(nul - name) : name_len;
+    while (1) {
       size_t lc_len = cand_len;
       unsigned char *lc = zsv_strtolowercase(candidate, &lc_len);
       if (!lc) {
         free(candidate);
         return 1;
       }
-      if (!flatten_seen_names_has(*seen, lc)) {
-        struct flatten_seen_name *e = calloc(1, sizeof(*e));
-        if (!e) {
-          free(lc);
-          free(candidate);
-          return 1;
-        }
-        e->lc = lc; // takes ownership
-        e->next = *seen;
-        *seen = e;
-        break; // candidate is unique
-      }
+      size_t *found = zsv_strmap_find(*seen, (char *)lc);
+      int err = !found && zsv_strmap_add(seen, (char *)lc, 2);
       free(lc);
-      // collision: try name + "_" + n
+      if (err) {
+        free(candidate);
+        return 1;
+      }
+      if (!found)
+        break; // candidate is unique
+      if (!next_suffix)
+        next_suffix = found;
+      // collision: try name with "_" + the next suffix
       char suffix[24];
-      int sl = snprintf(suffix, sizeof(suffix), "_%u", n);
+      int sl = snprintf(suffix, sizeof(suffix), "_%zu", (*next_suffix)++);
       unsigned char *next = malloc(name_len + (size_t)sl + 1);
       if (!next) {
         free(candidate);
         return 1;
       }
-      memcpy(next, name, name_len);
-      memcpy(next + name_len, suffix, (size_t)sl + 1); // includes NUL terminator
+      memcpy(next, name, base_len);
+      memcpy(next + base_len, suffix, (size_t)sl);
+      memcpy(next + base_len + sl, name + base_len, name_len - base_len);
+      next[name_len + (size_t)sl] = '\0';
       free(candidate);
       candidate = next;
       cand_len = name_len + (size_t)sl;
@@ -434,13 +419,13 @@ static int flatten_write_header_cell(struct flatten_data *data, struct flatten_s
 }
 
 static int flatten_output_header(struct flatten_data *data) {
-  struct flatten_seen_name *seen = NULL;
+  struct zsv_strmap *seen = NULL;
   int oom = flatten_write_header_cell(data, &seen, 1, data->row_id_column.name, data->row_id_column.name_len);
   for (struct flatten_output_column *col = data->output_columns_by_value_head; !oom && col; col = col->next)
     oom = flatten_write_header_cell(data, &seen, 0, col->name, col->name_len);
   for (struct flatten_agg_col *c = data->agg_output_cols; !oom && c; c = c->next)
     oom = flatten_write_header_cell(data, &seen, 0, c->column.name, c->column.name_len);
-  flatten_seen_names_free(seen);
+  zsv_strmap_delete(&seen);
   data->output_row = 1;
   return oom ? zsv_printerr(1, "ERROR: out of memory writing header") : 0;
 }

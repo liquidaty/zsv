@@ -106,7 +106,7 @@ ifneq ($(ZSV_NO_TOON),1)
 endif
 TARGETS=$(addprefix ${BUILD_DIR}/bin/zsv_,$(addsuffix ${EXE},${SOURCES}))
 
-TESTS=$(addprefix test-,${SOURCES}) test-blank-leading-rows test-rm test-mv test-mv-utf8 test-2json-help test-paste test-flatten-2 test-flatten-dupcol
+TESTS=$(addprefix test-,${SOURCES}) test-blank-leading-rows test-rm test-mv test-mv-utf8 test-2json-help test-paste test-flatten-2 test-flatten-dupcol test-flatten-dupcol-nul test-scaling-flatten
 ifneq ($(ZSV_NO_TOON),1)
   TESTS+=test-2toon-help
 endif
@@ -150,7 +150,7 @@ TESTS+=test-compare-redline-v2
 # binaries; like the redline tests, this multi-binary orchestration is not set
 # up in the emcc/wasm sandbox (binaries are *.em.js run via node, not directly
 # executable). The CSV->DB path is plain C and is covered on every native build.
-TESTS+=test-2db-csv
+TESTS+=test-2db-csv test-scaling-2db
 # Uniform unrecognized-option rejection across commands; execs the standalone
 # binaries directly, so native-only (like the redline/2db-csv orchestration above).
 TESTS+=test-unrecognized-option
@@ -1150,7 +1150,7 @@ test-select-help-options: ${BUILD_DIR}/bin/zsv_select${EXE} ${BUILD_DIR}/bin/zsv
 	  ! grep -q -e '-L,--max-row-size' -e '-C <' ${TMP_DIR}/$@.out || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
 
-test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-fixed-5-% test-longcell-fixed-% test-merge-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
+test-select test-select-pull: test-% : test-onlycrlf-% test-trim-% test-n-% test-6-% test-7-% test-8-% test-9-% test-10-% test-11-% test-12-% test-13-% test-search-% test-regex-% test-quotebuff-% test-fixed-1-% test-fixed-2-% test-fixed-3-% test-fixed-4-% test-fixed-5-% test-longcell-fixed-% test-merge-% test-lineend-% test-distinct-names-% test-scaling-% ${STDIN_FILENAME_SELECT_TESTS} test-corrupt-props-%
 
 # --stdin-filename: apply file properties saved under the given path to stdin input;
 # the path need not exist (only its .zsv/data cache does), an explicit
@@ -1204,6 +1204,92 @@ test-merge-select test-merge-select-pull: test-merge-% : ${BUILD_DIR}/bin/zsv_%$
 	@${TEST_INIT}
 	@${PREFIX} $< --merge ${TEST_DATA_DIR}/test/select-merge.csv ${REDIRECT} ${TMP_DIR}/test-merge-%.out
 	@${CMP} ${TMP_DIR}/test-merge-%.out expected/test-merge-select.out && ${TEST_PASS} || ${TEST_FAIL}
+
+# -e: CRLF, a lone CR and a lone LF each become one replacement byte, also at either end of a cell (-W keeps those)
+# and when the replacement is itself a line end. The watchdog stops a replacement that finds the byte it has just written
+test-lineend-select test-lineend-select-pull: test-lineend-% : ${BUILD_DIR}/bin/zsv_%${EXE}
+	@${TEST_INIT}
+	@printf 'h\n"a\rb\nc\r\nd\r\r\ne\n\rf"\n"\r\nx\r"\n"\n"\n' > ${TMP_DIR}/$@.csv
+	@printf 'h\naXbXcXdXXeXXf\nXxX\nX\n' > ${TMP_DIR}/$@-X.exp
+	@$(call run_watched,$< -W -e X ${TMP_DIR}/$@.csv,${TMP_DIR}/$@-X.out)
+	@${CMP} ${TMP_DIR}/$@-X.out ${TMP_DIR}/$@-X.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'h\n"a\nb\nc\nd\n\ne\n\nf"\nx\n\n' > ${TMP_DIR}/$@-lf.exp
+	@lf=`printf '\n.'`; $(call run_watched,$< -e "$${lf%.}" ${TMP_DIR}/$@.csv,${TMP_DIR}/$@-lf.out)
+	@${CMP} ${TMP_DIR}/$@-lf.out ${TMP_DIR}/$@-lf.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'h\n"a\rb\rc\rd\r\re\r\rf"\nx\n\n' > ${TMP_DIR}/$@-cr.exp
+	@cr=`printf '\r'`; $(call run_watched,$< -e "$$cr" ${TMP_DIR}/$@.csv,${TMP_DIR}/$@-cr.out)
+	@${CMP} ${TMP_DIR}/$@-cr.out ${TMP_DIR}/$@-cr.exp && ${TEST_PASS} || ${TEST_FAIL}
+
+# --distinct and --merge: names that differ only in case, ASCII or not, are the same; the first one is kept.
+# Columns given by name: the first match is used, and a blank name matches only a blank name
+test-distinct-names-select test-distinct-names-select-pull: test-distinct-names-% : ${BUILD_DIR}/bin/zsv_%${EXE}
+	@${TEST_INIT}
+	@printf 'id,\303\211t\303\251,ID,b,,\303\251T\303\211,B\n,1,2,3,4,5,6\n' > ${TMP_DIR}/$@.csv
+	@printf 'id,\303\211t\303\251,b,\n,1,3,4\n' > ${TMP_DIR}/$@.exp
+	@${PREFIX} $< --distinct ${TMP_DIR}/$@.csv ${REDIRECT} ${TMP_DIR}/$@.out
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'id,\303\211t\303\251,b,\n2,1,3,4\n' > ${TMP_DIR}/$@-merge.exp
+	@${PREFIX} $< --merge ${TMP_DIR}/$@.csv ${REDIRECT} ${TMP_DIR}/$@-merge.out
+	@${CMP} ${TMP_DIR}/$@-merge.out ${TMP_DIR}/$@-merge.exp && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'b,,id,b\n3,4,,3\n' > ${TMP_DIR}/$@-args.exp
+	@${PREFIX} $< ${TMP_DIR}/$@.csv -- B '' ID b ${REDIRECT} ${TMP_DIR}/$@-args.out
+	@${CMP} ${TMP_DIR}/$@-args.out ${TMP_DIR}/$@-args.exp && ${TEST_PASS} || ${TEST_FAIL}
+
+# Commands on input with many line ends in a cell, or many columns. Each run takes well under a second if its cost is
+# linear, and longer than LONGCELL_TIMEOUT if it is quadratic (cubic for the duplicate names of sql and 2db)
+LINEENDS=400000
+WIDE_COLS=20000
+NAMED_COLS=4000
+DUP_COLS=1950
+WIDE_CSV=${TMP_DIR}/wide-${WIDE_COLS}.csv
+${WIDE_CSV}:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN { for (i = 1; i <= ${WIDE_COLS}; i++) printf "%sc%d", (i > 1 ? "," : ""), i; print "" }' > $@.tmp && mv $@.tmp $@
+
+test-scaling-select test-scaling-select-pull: test-scaling-% : ${BUILD_DIR}/bin/zsv_%${EXE} ${WIDE_CSV}
+	@${TEST_INIT}
+	@awk 'BEGIN { printf "h\n\""; for (i = 0; i < ${LINEENDS}; i++) printf "a\r\n"; print "\"" }' > ${TMP_DIR}/$@.csv
+	@$(call run_watched,$< -r 2000000 -B 4000000 -e X ${TMP_DIR}/$@.csv,${TMP_DIR}/$@.out)
+	@[ `wc -c < ${TMP_DIR}/$@.out` -gt $$((2 * ${LINEENDS} - 1)) ] && ${TEST_PASS} || ${TEST_FAIL}
+	@$(call run_watched,$< -r 200000 -B 400000 -c ${WIDE_COLS} ${WIDE_CSV},${TMP_DIR}/$@-wide.out)
+	@${CMP} ${TMP_DIR}/$@-wide.out ${WIDE_CSV} && ${TEST_PASS} || ${TEST_FAIL}
+	@$(call run_watched,$< --distinct -r 200000 -B 400000 -c ${WIDE_COLS} ${WIDE_CSV},${TMP_DIR}/$@-distinct.out)
+	@${CMP} ${TMP_DIR}/$@-distinct.out ${WIDE_CSV} && ${TEST_PASS} || ${TEST_FAIL}
+	@args=`awk 'BEGIN { for (i = 0; i < ${NAMED_COLS}; i++) printf "c${WIDE_COLS} " }'`; \
+	  $(call run_watched,$< -r 200000 -B 400000 -c ${WIDE_COLS} ${WIDE_CSV} -- $$args,${TMP_DIR}/$@-args.out)
+	@[ `tr , '\n' < ${TMP_DIR}/$@-args.out | grep -c c${WIDE_COLS}` -eq ${NAMED_COLS} ] && ${TEST_PASS} || ${TEST_FAIL}
+
+# all names equal, and long, so that each comparison reads the whole name
+DUP_CSV=${TMP_DIR}/dup-${DUP_COLS}.csv
+${DUP_CSV}:
+	@mkdir -p ${TMP_DIR}
+	@awk 'BEGIN { name = sprintf("%500s", ""); gsub(/ /, "x", name); for (i = 1; i <= ${DUP_COLS}; i++) printf "%s%s", (i > 1 ? "," : ""), name; print "" }' > $@.tmp && \
+	  mv $@.tmp $@
+
+test-scaling-sql: ${BUILD_DIR}/bin/zsv_sql${EXE} ${DUP_CSV}
+	@${TEST_INIT}
+	@$(call run_watched,$< -r 2000000 -B 4000000 -c ${DUP_COLS} ${DUP_CSV} 'select 1' 2>${TMP_DIR}/$@.err,${TMP_DIR}/$@.out)
+	@grep -q "auto-renamed $$((${DUP_COLS} - 1)) " ${TMP_DIR}/$@.err && ${TEST_PASS} || ${TEST_FAIL}
+
+test-scaling-2db: ${BUILD_DIR}/bin/zsv_2db${EXE} ${DUP_CSV}
+	@${TEST_INIT}
+	@$(call run_watched,$< -r 2000000 -B 4000000 -c ${DUP_COLS} --overwrite -o ${TMP_DIR}/$@.db ${DUP_CSV} 2>/dev/null,${TMP_DIR}/$@.out)
+	@[ "`sqlite3 ${TMP_DIR}/$@.db "select max(cid) + 1 from pragma_table_info('mytable')"`" = ${DUP_COLS} ] && ${TEST_PASS} || ${TEST_FAIL}
+
+# a name that is the same as the row id up to a NUL
+test-flatten-dupcol-nul: ${BUILD_DIR}/bin/zsv_flatten${EXE}
+	@${TEST_INIT}
+	@printf 'a,n,v\n1,a\0b,1\n' > ${TMP_DIR}/$@.csv
+	@printf 'a,a_2\0b\n1,1\n' > ${TMP_DIR}/$@.exp
+	@$(call run_watched,$< --row-id a --col-name n -V v ${TMP_DIR}/$@.csv,${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.exp && ${TEST_PASS} || ${TEST_FAIL}
+
+FLATTEN_COLS=150000
+test-scaling-flatten: ${BUILD_DIR}/bin/zsv_flatten${EXE}
+	@${TEST_INIT}
+	@awk 'BEGIN { print "id,name,v"; for (i = 1; i <= ${FLATTEN_COLS}; i++) print "1,n" i ",x" }' > ${TMP_DIR}/$@.csv
+	@$(call run_watched,$< -C ${FLATTEN_COLS} -m ${FLATTEN_COLS} --row-id id --col-name name -V v ${TMP_DIR}/$@.csv,${TMP_DIR}/$@.out)
+	@[ `head -1 ${TMP_DIR}/$@.out | tr , '\n' | grep -c n` -eq ${FLATTEN_COLS} ] && ${TEST_PASS} || ${TEST_FAIL}
 
 # --rename: targeted column rename by name (renames every match) or #N (1-based input index; the only
 # way to target a blank-named or one of several duplicate-named columns). Header-only and streaming:
@@ -1446,7 +1532,7 @@ ${UTF8PROC_SRC}/utf8proc.c:
 
 ${TMP_DIR}/test_strcasestr${HOST_EXE}: test_strcasestr.c ../utils/string.c ${UTF8PROC_SRC}/utf8proc.c
 	@mkdir -p ${TMP_DIR}
-	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include -I${UTF8PROC_SRC} -DUTF8PROC_STATIC \
+	@${CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include -I${UTF8PROC_SRC} -I../external/sglib -DUTF8PROC_STATIC \
 	  -DZSV_UTILS_STRING_STANDALONE -DZSV_STRING_LIB_ONLY \
 	  test_strcasestr.c ../utils/string.c ${UTF8PROC_SRC}/utf8proc.c -o $@
 
@@ -1648,8 +1734,11 @@ ${LONGCELL_CSV}:
 # $(call run_long_cells,command-without-output-redirect,input-file,output-file)
 # The buffer holds one row plus a little, so every row is scanned whole once it is shifted to the
 # buffer start. A buffer holding two rows would leave all rows but the first split across reads.
+run_long_cells=$(call run_watched,$(1) -B $$((${LONGCELL_LEN} + 4096)) $(2),$(3))
+
+# $(call run_watched,command-without-output-redirect,output-file)
 # The watchdog polls once a second and kills the command after LONGCELL_TIMEOUT seconds.
-run_long_cells=${PREFIX} $(1) -B $$((${LONGCELL_LEN} + 4096)) $(2) ${REDIRECT} $(3) & pid=$$!; \
+run_watched=${PREFIX} $(1) ${REDIRECT} $(2) & pid=$$!; \
   n=0; while kill -0 $$pid 2>/dev/null && [ $$n -lt ${LONGCELL_TIMEOUT} ]; do sleep 1; n=$$((n + 1)); done; \
   if [ $$n -ge ${LONGCELL_TIMEOUT} ] && kill -0 $$pid 2>/dev/null; then echo "$@: timed out after ${LONGCELL_TIMEOUT} s"; kill $$pid; fi; \
   wait $$pid || ${TEST_FAIL}
@@ -1894,7 +1983,7 @@ test-serialize : test-%: ${BUILD_DIR}/bin/zsv_%${EXE} test-serialize-quoted test
 	${CMP} ${TMP_DIR}/$@-2.out expected/$@-2.out && ${TEST_PASS} || ${TEST_FAIL})
 
 test-sql: test-sql2 test-sql3 test-sql4 test-sql5 ${STDIN_FILENAME_SQL_TESTS} ${STDIN_ERROR_SQL_TESTS} test-sql-dupcol test-sql-dupcol-rename test-sql-dupcol-msg \
-          test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-caseins \
+          test-sql-dupcol-default test-sql-dupcol-3x test-sql-dupcol-collide test-sql-dupcol-order test-scaling-sql test-sql-dupcol-caseins \
           test-sql-dupcol-nodup test-sql-minmax-buffer test-sql-err-prepare test-sql-err-step test-sql-multi \
           test-sql-join-err test-sql-err-output test-sql-cut-row test-sql-cache test-sql-join-memory
 
@@ -2025,6 +2114,13 @@ test-sql-dupcol-collide: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  rc=$$?; h=$$(sed -n '1p' ${TMP_DIR}/$@.out | ${STRIP_CR}); \
 	  uq=$$(printf '%s' "$$h" | tr ',' '\n' | sort -u | grep -c .); \
 	  [ "$$rc" = "0" ] && [ "$$h" = "a,a_3,a_2" ] && [ "$$uq" = "3" ] && ${TEST_PASS} || ${TEST_FAIL}
+
+# A name in the file is kept wherever it comes, and suffixes skip it
+test-sql-dupcol-order: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'a,a,a_2,a,A,a_2\n1,2,3,4,5,6\n' > ${TMP_DIR}/$@.csv
+	@h=$$(${PREFIX} $< ${TMP_DIR}/$@.csv 'select * from data' 2>/dev/null | sed -n '1p' | ${STRIP_CR}); \
+	  [ "$$h" = "a,a_3,a_2,a_4,A_5,a_2_2" ] && ${TEST_PASS} || ${TEST_FAIL}
 
 # F7 G9: case-insensitive duplicate (BV_NUM/bv_num) is auto-fixed -> exit 0, 2 columns.
 test-sql-dupcol-caseins: ${BUILD_DIR}/bin/zsv_sql${EXE}
@@ -2768,6 +2864,10 @@ test-2db-csv: ${BUILD_DIR}/bin/zsv_2db${EXE} ${BUILD_DIR}/bin/zsv_2json${EXE}
 	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-edge.csv -o ${TMP_DIR}/$@-edge.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
 	@sqlite3 ${TMP_DIR}/$@-edge.db .schema | sed 's/ IF NOT EXISTS//' > ${TMP_DIR}/$@.edge.out
 	@${CMP} ${TMP_DIR}/$@.edge.out expected/$@.edge.out && ${TEST_PASS} || ${TEST_FAIL}
+	@# a suffixed name takes the name of a later column, which then gets a suffix itself
+	@printf 'a,a,a_2,a\n1,2,3,4\n' > ${TMP_DIR}/$@-suffix.csv
+	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-suffix.csv -o ${TMP_DIR}/$@-suffix.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)
+	@[ "`sqlite3 ${TMP_DIR}/$@-suffix.db "select group_concat(name) from pragma_table_info('mytable')"`" = a,a_2,a_2_2,a_3 ] && ${TEST_PASS} || ${TEST_FAIL}
 	@# 4c. ragged rows (short pads with empty, long truncates to header width)
 	@printf 'a,b,c\n1,2\n3,4,5,6\n' > ${TMP_DIR}/$@-rag.csv
 	@(${PREFIX} ${DB2} ${TMP_DIR}/$@-rag.csv -o ${TMP_DIR}/$@-rag.db --overwrite 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.run.out)

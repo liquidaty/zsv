@@ -23,20 +23,7 @@ __attribute__((always_inline)) static inline
     len = zsv_strwhite(utf8_value, len, data->whitespace_clean_flags); // to do: zsv_clean
 
   if (UNLIKELY(data->embedded_lineend && *quoted)) {
-    unsigned char *tmp;
-    const char *to_replace[] = {"\r\n", "\r", "\n"};
-    for (int i = 0; i < 3; i++) {
-      while ((tmp = memmem(utf8_value, len, to_replace[i], strlen(to_replace[i])))) {
-        if (strlen(to_replace[i]) == 1)
-          *tmp = data->embedded_lineend;
-        else {
-          size_t right_len = utf8_value + len - tmp;
-          memmove(tmp + 1, tmp + 2, right_len - 2);
-          *tmp = data->embedded_lineend;
-          len--;
-        }
-      }
-    }
+    len = zsv_strreplace_lineend(utf8_value, len, data->embedded_lineend);
     if (!data->no_trim_whitespace)
       utf8_value = (unsigned char *)zsv_strtrim(utf8_value, &len);
   }
