@@ -106,7 +106,7 @@ ifneq ($(ZSV_NO_TOON),1)
 endif
 TARGETS=$(addprefix ${BUILD_DIR}/bin/zsv_,$(addsuffix ${EXE},${SOURCES}))
 
-TESTS=$(addprefix test-,${SOURCES}) test-blank-leading-rows test-rm test-mv test-mv-utf8 test-2json-help test-paste test-flatten-2 test-flatten-dupcol test-scaling-flatten
+TESTS=$(addprefix test-,${SOURCES}) test-blank-leading-rows test-rm test-mv test-mv-utf8 test-2json-help test-paste test-flatten-2 test-flatten-dupcol test-flatten-dupcol-nul test-scaling-flatten
 ifneq ($(ZSV_NO_TOON),1)
   TESTS+=test-2toon-help
 endif
@@ -1275,6 +1275,14 @@ test-scaling-2db: ${BUILD_DIR}/bin/zsv_2db${EXE} ${DUP_CSV}
 	@${TEST_INIT}
 	@$(call run_watched,$< -r 2000000 -B 4000000 -c ${DUP_COLS} --overwrite -o ${TMP_DIR}/$@.db ${DUP_CSV} 2>/dev/null,${TMP_DIR}/$@.out)
 	@[ "`sqlite3 ${TMP_DIR}/$@.db "select max(cid) + 1 from pragma_table_info('mytable')"`" = ${DUP_COLS} ] && ${TEST_PASS} || ${TEST_FAIL}
+
+# a name that is the same as the row id up to a NUL
+test-flatten-dupcol-nul: ${BUILD_DIR}/bin/zsv_flatten${EXE}
+	@${TEST_INIT}
+	@printf 'a,n,v\n1,a\0b,1\n' > ${TMP_DIR}/$@.csv
+	@printf 'a,a_2\0b\n1,1\n' > ${TMP_DIR}/$@.exp
+	@$(call run_watched,$< --row-id a --col-name n -V v ${TMP_DIR}/$@.csv,${TMP_DIR}/$@.out)
+	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.exp && ${TEST_PASS} || ${TEST_FAIL}
 
 FLATTEN_COLS=150000
 test-scaling-flatten: ${BUILD_DIR}/bin/zsv_flatten${EXE}

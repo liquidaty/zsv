@@ -371,6 +371,9 @@ static int flatten_write_header_cell(struct flatten_data *data, struct zsv_strma
   int renamed = 0;
   if (data->rename_dup_cols) {
     size_t *next_suffix = NULL; // of name
+    // seen's keys end at a NUL, so the suffix goes before the first one in name
+    const unsigned char *nul = memchr(name, 0, name_len);
+    size_t base_len = nul ? (size_t)(nul - name) : name_len;
     while (1) {
       size_t lc_len = cand_len;
       unsigned char *lc = zsv_strtolowercase(candidate, &lc_len);
@@ -389,7 +392,7 @@ static int flatten_write_header_cell(struct flatten_data *data, struct zsv_strma
         break; // candidate is unique
       if (!next_suffix)
         next_suffix = found;
-      // collision: try name + "_" + the next suffix
+      // collision: try name with "_" + the next suffix
       char suffix[24];
       int sl = snprintf(suffix, sizeof(suffix), "_%zu", (*next_suffix)++);
       unsigned char *next = malloc(name_len + (size_t)sl + 1);
@@ -397,8 +400,10 @@ static int flatten_write_header_cell(struct flatten_data *data, struct zsv_strma
         free(candidate);
         return 1;
       }
-      memcpy(next, name, name_len);
-      memcpy(next + name_len, suffix, (size_t)sl + 1); // includes NUL terminator
+      memcpy(next, name, base_len);
+      memcpy(next + base_len, suffix, (size_t)sl);
+      memcpy(next + base_len + sl, name + base_len, name_len - base_len);
+      next[name_len + (size_t)sl] = '\0';
       free(candidate);
       candidate = next;
       cand_len = name_len + (size_t)sl;
