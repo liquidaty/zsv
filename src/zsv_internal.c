@@ -63,12 +63,20 @@ struct zsv_row {
   struct zsv_cell *cells;
 };
 
+// The cells of the header rows read so far. collate_header_merge() makes one row of them
 struct collate_header {
   struct {
-    unsigned char *buff;
-    size_t used;
+    unsigned char *buff; // each non-empty value, followed by a space; in input order, and by column once merged
+    size_t used, allocated;
   } buff;
-  size_t *lengths; // length PLUS 1 of each cell
+  struct {
+    struct collate_header_value {
+      size_t column;
+      size_t size; // length PLUS 1
+    } *values;     // one for each value in buff, in input order
+    size_t used, allocated;
+  } index;
+  size_t *lengths; // length PLUS 1 of each merged cell, or 0 if empty
   size_t column_count;
 };
 
@@ -243,13 +251,35 @@ void collate_header_destroy(struct collate_header **chp) {
   if (*chp) {
     struct collate_header *ch = *chp;
     free(ch->buff.buff);
+    free(ch->index.values);
     free(ch->lengths);
     free(ch);
     *chp = NULL;
   }
 }
 
-/* collate_header_append(): return err */
+static int collate_header_out_of_memory(struct zsv_scanner *scanner) {
+  scanner->errprintf(scanner->errf, "Out of memory!\n");
+  return -1;
+}
+
+/*
+ * collate_header_reserve(): make room for `more` further elements in an array, at least doubling it when it grows, so
+ * that the cost of copying it is linear in its final size. Returns the array, or NULL (out of memory: unchanged)
+ */
+static void *collate_header_reserve(void *array, size_t used, size_t more, size_t *allocated, size_t element_size) {
+  if (array && more <= *allocated - used)
+    return array;
+  size_t n = used + more > 2 * *allocated ? used + more : 2 * *allocated;
+  if (n > SIZE_MAX / element_size)
+    return NULL;
+  void *new_array = realloc(array, n * element_size);
+  if (new_array)
+    *allocated = n;
+  return new_array;
+}
+
+/* collate_header_append(): save the cells of the current row. return err */
 static int collate_header_append(struct zsv_scanner *scanner, struct collate_header **chp) {
   if (!*chp) {
     if ((*chp = calloc(1, sizeof(struct collate_header))))
@@ -257,69 +287,69 @@ static int collate_header_append(struct zsv_scanner *scanner, struct collate_hea
     if (!(*chp) || !(*chp)->lengths) {
       free(*chp);
       *chp = NULL;
-      scanner->errprintf(scanner->errf, "Out of memory!\n");
-      return -1;
+      return collate_header_out_of_memory(scanner);
     }
   }
   struct collate_header *ch = *chp;
-  size_t this_row_size = 0;
   size_t column_count = zsv_cell_count(scanner);
-  for (size_t i = 0; i < column_count; i++) // the merged header holds values: unquote raw fast-engine cells
-    if (zsv_cell_is_raw_quoted(&scanner->row.cells[i]))
+  for (size_t i = 0; i < column_count; i++) {
+    if (zsv_cell_is_raw_quoted(&scanner->row.cells[i])) // the merged header holds values: unquote raw fast-engine cells
       zsv_cell_unquote_raw(&scanner->row.cells[i]);
-  for (size_t i = 0, j = column_count; i < j; i++) {
     struct zsv_cell c = zsv_get_cell_1(scanner, i);
-    if (c.len)
-      this_row_size += c.len + 1; // +1: terminating null or delim
-  }
-  size_t new_row_size = ch->buff.used + this_row_size;
-  if (new_row_size > 0) {
-    unsigned char *new_row = realloc(ch->buff.buff, new_row_size);
-    if (!new_row) {
-      scanner->errprintf(scanner->errf, "Out of memory!\n");
-      return -1;
-    }
+    if (!c.len)
+      continue;
+    size_t size = c.len + 1; // +1: terminating delim
+    unsigned char *buff = collate_header_reserve(ch->buff.buff, ch->buff.used, size, &ch->buff.allocated, 1);
+    if (!buff)
+      return collate_header_out_of_memory(scanner);
+    ch->buff.buff = buff;
+    struct collate_header_value *values =
+      collate_header_reserve(ch->index.values, ch->index.used, 1, &ch->index.allocated, sizeof(*values));
+    if (!values)
+      return collate_header_out_of_memory(scanner);
+    ch->index.values = values;
 
-    // now: splice the new row into the old row, starting with the last cell
-    // e.g. prior row = A1.B1.C1.
-    //      this row =  A2.B2.C2.
-    //      new_row =   A1.B1.C1..........
-    // starting with last cell in this row, move the old data, then splice new:
-    //      new_row =   A1.B1.C1.......C2.
-    //      new_row =   A1.B1.C1....C1 C2.
-    //      new_row =   A1.B1.C1.B2.C1 C2.
-    //      new_row =   A1.B1.B1 B2.C1 C2.
-    //      new_row =   A1.A2.B1 B2.C1 C2.
-    //      new_row =   A1 A2.B1 B2.C1 C2.
-
-    size_t new_row_end = ch->buff.used + this_row_size;
-    size_t old_row_end = ch->buff.used;
-    ch->buff.used += this_row_size;
-    ch->buff.buff = new_row;
-
-    for (size_t i = column_count; i > 0; i--) {
-      struct zsv_cell c = zsv_get_cell_1(scanner, i - 1);
-      // copy new row's cell value to end
-      if (c.len) {
-        memcpy(new_row + new_row_end - c.len - 1, c.str, c.len);
-        new_row[new_row_end - 1] = ' ';
-        new_row_end = new_row_end - c.len - 1;
-      }
-
-      // move prior cell value
-      size_t old_cell_len = ch->lengths[i - 1]; // old_cell_len includes delim
-      if (old_cell_len) {
-        // need memmove, not memcpy
-        memmove(new_row + new_row_end - old_cell_len, new_row + old_row_end - old_cell_len, old_cell_len);
-        old_row_end -= old_cell_len;
-        new_row_end -= old_cell_len;
-      }
-      if (c.len)
-        ch->lengths[i - 1] += c.len + 1;
-    }
+    memcpy(buff + ch->buff.used, c.str, c.len);
+    buff[ch->buff.used + c.len] = ' ';
+    ch->buff.used += size;
+    values[ch->index.used].column = i;
+    values[ch->index.used++].size = size;
+    ch->lengths[i] += size;
   }
   if (column_count > ch->column_count)
     ch->column_count = column_count;
+  return 0;
+}
+
+/*
+ * collate_header_merge(): reorder buff by column, so that each column's values form one cell: A1.B1.A2.B2. becomes
+ * A1 A2.B1 B2. (. and space are both a space). return err
+ */
+static int collate_header_merge(struct zsv_scanner *scanner, struct collate_header *ch) {
+  if (!ch->buff.used)
+    return 0;
+  unsigned char *merged = malloc(ch->buff.used);
+  size_t *next = malloc(ch->column_count * sizeof(*next)); // where each column's next value goes
+  if (!merged || !next) {
+    free(merged);
+    free(next);
+    return collate_header_out_of_memory(scanner);
+  }
+  for (size_t i = 0, offset = 0; i < ch->column_count; offset += ch->lengths[i++])
+    next[i] = offset;
+  const unsigned char *value = ch->buff.buff;
+  for (size_t i = 0; i < ch->index.used; i++) {
+    struct collate_header_value v = ch->index.values[i];
+    memcpy(merged + next[v.column], value, v.size);
+    next[v.column] += v.size;
+    value += v.size;
+  }
+  free(next);
+  free(ch->buff.buff);
+  ch->buff.buff = merged;
+  ch->buff.allocated = ch->buff.used;
+  free(ch->index.values);
+  memset(&ch->index, 0, sizeof(ch->index));
   return 0;
 }
 
@@ -708,6 +738,10 @@ static inline zsv_mask_t movemask_pseudo(zsv_uc_vector v) {
 static enum zsv_status zsv_scan(struct zsv_scanner *scanner, unsigned char *buff, size_t bytes_read) {
   switch (scanner->mode) {
   case ZSV_MODE_FIXED:
+    // tested here because in zsv_scan_fixed() the test costs its loop an instruction per row
+    if (VERY_UNLIKELY(bytes_read < scanner->partial_row_length) &&
+        zsv_fixed_extend_partial_row(scanner, buff, bytes_read))
+      return zsv_status_ok;
     return zsv_scan_fixed(scanner, buff, bytes_read);
   case ZSV_MODE_DELIM_PULL:
     // return zsv_status_row or zsv_status_ok (next call to parse_more)
@@ -828,16 +862,6 @@ static void collate_header_row(void *ctx) {
   if (scanner->opts.header_span) {
     --scanner->opts.header_span;
 
-    // save this row
-
-    // first, make sure this row has at least as many cells as the largest prior row
-    if (scanner->collate_header && zsv_cell_count(scanner) < scanner->collate_header->column_count) {
-      for (size_t i = zsv_cell_count(scanner); i < scanner->row.allocated && i < scanner->collate_header->column_count;
-           i++)
-        memset(&scanner->row.cells[i], 0, sizeof(scanner->row.cells[i]));
-      scanner->row.used = scanner->collate_header->column_count;
-    }
-
     if (collate_header_append(scanner, &scanner->collate_header))
       scanner->abort = 1;
   }
@@ -846,6 +870,14 @@ static void collate_header_row(void *ctx) {
     // finished with header; combine all rows into a single row
     set_callbacks(scanner, 1);
     if (scanner->collate_header) {
+      if (collate_header_merge(scanner, scanner->collate_header)) {
+        scanner->abort = 1;
+        return;
+      }
+      // this row, with at least as many cells as the largest prior row, becomes the merged header
+      for (size_t i = zsv_cell_count(scanner); i < scanner->collate_header->column_count; i++)
+        memset(&scanner->row.cells[i], 0, sizeof(scanner->row.cells[i]));
+      scanner->row.used = scanner->collate_header->column_count;
       static unsigned char empty[1]; // the cells of a header with no values (collate_header->buff.buff is NULL)
       unsigned char *values = scanner->collate_header->buff.buff ? scanner->collate_header->buff.buff : empty;
       size_t offset = 0;

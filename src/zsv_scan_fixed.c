@@ -143,6 +143,20 @@ ZSV_NOINLINE static enum zsv_status zsv_scan_fixed_counted(struct zsv_scanner *s
 }
 #endif
 
+/*
+ * A chunk that is shorter than the partial row before it: if it holds no row end, only extend the partial row, and
+ * return 1. Scanning the partial row again for each such chunk would cost its length times the number of chunks
+ */
+ZSV_NOINLINE ZSV_COLD static char zsv_fixed_extend_partial_row(struct zsv_scanner *scanner, const unsigned char *buff,
+                                                               size_t bytes_read) {
+  const unsigned char *chunk = buff + scanner->partial_row_length;
+  if (memchr(chunk, '\n', bytes_read) || memchr(chunk, '\r', bytes_read))
+    return 0;
+  scanner->old_bytes_read = scanner->scanned_length = scanner->buffer_end = scanner->partial_row_length + bytes_read;
+  scanner->partial_row_length = 0;
+  return 1;
+}
+
 // Not inlined: inside zsv_scan() its code changed the register allocation of the fast engine there, costing
 // --parser fast about 0.8% more instructions
 ZSV_NOINLINE static enum zsv_status zsv_scan_fixed(struct zsv_scanner *scanner, unsigned char *buff,
