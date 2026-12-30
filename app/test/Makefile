@@ -160,7 +160,7 @@ TESTS+=test-env-limits
 # stdin (< data.csv); emscripten's node sandbox has no usable stdin, so wire these
 # into the select/sql aggregates on native builds only. Left empty under emcc.
 STDIN_FILENAME_SELECT_TESTS=test-stdin-filename-%
-STDIN_FILENAME_SQL_TESTS=test-stdin-filename-sql
+STDIN_FILENAME_SQL_TESTS=test-stdin-filename-sql test-stdin-filename-sql-second-input test-sql-stdin-first
 # a stdin read error (stdin redirected from a directory); same native-only wiring, and
 # POSIX-only: a Windows program reading a directory handle behaves differently
 ifneq ($(WIN),1)
@@ -1190,6 +1190,17 @@ test-stdin-filename-sql: ${BUILD_DIR}/bin/zsv_sql${EXE} ${BUILD_DIR}/bin/zsv_pro
 	@${PREFIX} ${BUILD_DIR}/bin/zsv_prop${EXE} ${TMP_DIR}/$@/file.csv -d 2 >/dev/null
 	@h=`${PREFIX} $< --stdin-filename ${TMP_DIR}/$@/file.csv - 'select * from data' < ${TMP_DIR}/$@/data.csv | head -1 | ${STRIP_CR}`; [ "$$h" = "Col A,Type B" ] && ${TEST_PASS} || ${TEST_FAIL}
 
+# the saved props of --stdin-filename apply to stdin and not to another input
+test-stdin-filename-sql-second-input: ${BUILD_DIR}/bin/zsv_sql${EXE} ${BUILD_DIR}/bin/zsv_prop${EXE}
+	@${TEST_INIT}
+	@mkdir -p ${TMP_DIR}/$@
+	@printf 'Col,Type\nA,B\n1,x\n2,y\n' > ${TMP_DIR}/$@/data.csv
+	@printf 'id,b\n1,p\n2,q\n' > ${TMP_DIR}/$@/second.csv
+	@printf 'Col A,Type B,id,b\n1,x,1,p\n2,y,2,q\n' > ${TMP_DIR}/$@/expected
+	@${PREFIX} ${BUILD_DIR}/bin/zsv_prop${EXE} ${TMP_DIR}/$@/file.csv -d 2 >/dev/null
+	@${RC_PREFIX} $< --stdin-filename ${TMP_DIR}/$@/file.csv - ${TMP_DIR}/$@/second.csv \
+	  'select * from data join data2 on data2.id = data."Col A"' < ${TMP_DIR}/$@/data.csv > ${TMP_DIR}/$@/out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@/out ${TMP_DIR}/$@/expected && ${TEST_PASS} || ${TEST_FAIL}
 
 # default trim strips every Unicode White_Space char at cell edges (incl. TAB..CR and NEL);
 # -w then has nothing left to turn into a leading space; -W keeps edges; -e re-trims only when trimming
@@ -2042,6 +2053,19 @@ test-sql-join-file: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out && \
 	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 	$(if ${LEAKS},@${PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 >${TMP_DIR}/$@.leakchk.out 2>/dev/null && ${TEST_PASS} || ${TEST_FAIL})
+
+# `-` before another file name is the first input: `data` is stdin and the files are data2, data3...
+# A second `-` is an error
+test-sql-stdin-first: ${BUILD_DIR}/bin/zsv_sql${EXE}
+	@${TEST_INIT}
+	@printf 'id,a\n1,x\n2,y\n' > ${TMP_DIR}/$@-1.csv
+	@printf 'id,b\n1,p\n2,q\n' > ${TMP_DIR}/$@-2.csv
+	@printf 'id,a\n1,x\n2,y\nid,a,id,b,id,b\n1,x,1,p,1,p\n2,y,2,q,2,q\nid,a,id,b\n1,x,1,p\n2,y,2,q\nid,a,b\n1,x,p\n2,y,q\n' \
+	  > ${TMP_DIR}/$@.expected
+	@(sql() { ${RC_PREFIX} $< - ${TMP_DIR}/$@-2.csv "$$@" < ${TMP_DIR}/$@-1.csv; }; \
+	  sql 'select * from data' && sql ${TMP_DIR}/$@-2.csv --join-indexes 1 && sql --join-indexes 1 && \
+	  sql 'select * from data join data2 using(id)' && ! sql - 'select * from data' 2>/dev/null) > ${TMP_DIR}/$@.out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 
 # with --join-indexes, `data` anywhere in the sql is the joined files, and the sql is otherwise unchanged. The sql stays read-only
 test-sql-join-file-newline: ${BUILD_DIR}/bin/zsv_sql${EXE}

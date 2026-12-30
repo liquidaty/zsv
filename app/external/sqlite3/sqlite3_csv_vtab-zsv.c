@@ -1350,15 +1350,13 @@ static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int 
   unsigned nrenamed = 0;
   int rc = 0;
   if(ncols) {
-    base = sqlite3_malloc64((sqlite3_int64)(sizeof(*base) * ncols));
-    final = sqlite3_malloc64((sqlite3_int64)(sizeof(*final) * ncols));
+    base = sqlite3MallocZero(sizeof(*base) * ncols);
+    final = sqlite3MallocZero(sizeof(*final) * ncols);
     names = sqlite3_malloc64((sqlite3_int64)(sizeof(*names) * ncols));
     if(!base || !final || !names) {
       rc = -1;
       goto done;
     }
-    memset(base, 0, sizeof(*base) * ncols);
-    memset(final, 0, sizeof(*final) * ncols);
   }
 
   // phase 1: capture every column's user-supplied name; blanks keep their placeholder
@@ -1422,6 +1420,10 @@ static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int 
   if(warn && nrenamed) {
     if(nrenamed > 5)
       sqlite3_str_appendf(summary, ", +%u more", nrenamed - 5);
+    if(sqlite3_str_errcode(summary)) {
+      rc = -1;
+      goto done;
+    }
     fprintf(stderr,
             "note: auto-renamed %u duplicate input column(s): %s"
             "  (pass --error-on-duplicate-columns to treat as an error)\n",
@@ -1430,12 +1432,12 @@ static int zsv_csv_append_column_defs(sqlite3_str *pStr, zsv_parser parser, int 
 
 done:
   sqlite3_free(names);
-  if(final) {
+  if(base && final) {
     for(size_t i = 0; i < ncols; i++)
       if(final[i] && final[i] != base[i]) // only synthesized names are owned separately
         sqlite3_free(final[i]);
-    sqlite3_free(final);
   }
+  sqlite3_free(final);
   if(base) {
     for(size_t i = 0; i < ncols; i++)
       sqlite3_free(base[i]);

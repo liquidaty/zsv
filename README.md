@@ -225,6 +225,7 @@ that implements the expected
   - easily [convert between CSV/JSON/sqlite3](docs/csv_json_sqlite.md)
   - [compare multiple files](docs/compare.md)
   - [overwrite cells in files](docs/overwrite.md)
+  - [query files with SQL](docs/sql.md)
   - [and more](#batteries-included)
 - CLI is easy to extend/customize with a few lines of code via modular plug-in
   framework. Just write a few custom functions and compile into a distributable
