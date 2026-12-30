@@ -70,6 +70,12 @@ void zsv_csv_cache_lookups(sqlite3 *db, int allow);
 void zsv_csv_cache_scan_order(sqlite3_stmt *stmt, sqlite3_str *out);
 
 /**
+ * Leave the columns of the temporary view `data` from index `first` on out of what `*` stands for. A statement can
+ * still name them. A later change to the temporary schema undoes this. Returns an sqlite3 result code
+ */
+int zsv_sql_hide_view_columns(sqlite3 *db, int first);
+
+/**
  * Set the memory, in bytes, that the lookups of all such tables of the process may use together: the rows of
  * earlier lookups, kept for later scans with the same values, and the copies themselves for a table created
  * with in_memory. It is 0 until set. Not safe to call while another thread runs a statement

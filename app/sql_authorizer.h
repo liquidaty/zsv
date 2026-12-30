@@ -16,7 +16,7 @@
 // bounds what an untrusted/uncontrolled SQL string can do: it cannot mutate data,
 // ATTACH other database files, load extensions, or create/drop schema objects.
 // Install (via sqlite3_set_authorizer) only after the input tables are
-// registered, so table setup is unaffected. Resolves CodeQL cpp/sql-injection
+// registered and any view of them is created, so that setup is unaffected. Resolves CodeQL cpp/sql-injection
 // for the prepare of user SQL. Defined here (rather than in sql.c) so the policy
 // can be unit-tested directly against the sqlite3 action codes.
 static inline int zsv_sql_authorizer(void *ctx, int action, const char *a3, const char *a4, const char *a5,

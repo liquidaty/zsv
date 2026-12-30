@@ -459,6 +459,18 @@ void zsv_csv_cache_scan_order(sqlite3_stmt *stmt, sqlite3_str *out) {
       sqlite3_str_appendf(out, " %d", v->aOp[i].p1);
 }
 
+int zsv_sql_hide_view_columns(sqlite3 *db, int first) {
+  int rc = sqlite3_exec(db, "explain select * from temp.data", NULL, NULL, NULL); /* sets the view's aCol */
+  if (rc == SQLITE_OK) {
+    sqlite3_mutex_enter(db->mutex);
+    Table *pTable = sqlite3FindTable(db, "data", "temp");
+    for (int i = first; pTable && i < pTable->nCol; i++)
+      pTable->aCol[i].colFlags |= COLFLAG_HIDDEN;
+    sqlite3_mutex_leave(db->mutex);
+  }
+  return rc;
+}
+
 /* Walker callback: stop at a function call that can raise an error or return a different
 ** value for the same arguments. The functions named here do neither. LIKE and GLOB raise an
 ** error for an ESCAPE that is not one character, and for a pattern over the length limit,
