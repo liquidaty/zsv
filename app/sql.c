@@ -359,9 +359,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       else if (!strcmp(arg, "-b"))
         writer_opts.with_bom = 1;
       else if (!zsv_arg_is_option(arg)) {
-        if (!data.input_filename && !strcmp(arg, "-")) {
+        if (!data.in && !strcmp(arg, "-")) {
           data.in = stdin; /* bare '-' is the stdin sentinel (see usage) */
-        } else if (!data.input_filename) {
+        } else if (!data.in) {
           data.input_filename = arg;
           if (!(data.in = fopen(arg, "rb"))) {
             fprintf(stderr, "Unable to open for reading: %s\n", arg);
@@ -424,8 +424,9 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     // stdin input is buffered to a temp file whose path has no property cache,
     // so honor --stdin-filename here rather than in the vtab's property lookup;
     // a corrupt cache is fatal, matching the vtab's own property-load failure
+    struct zsv_opts first_opts = *opts; // the first input's: these properties do not apply to the others
     if (!err && !data.input_filename && opts->stdin_filename &&
-        zsv_cache_load_props(opts->stdin_filename, opts, custom_prop_handler).stat != zsv_status_ok) {
+        zsv_cache_load_props(opts->stdin_filename, &first_opts, custom_prop_handler).stat != zsv_status_ok) {
       fprintf(stderr, "Error: unable to load properties for %s\n", opts->stdin_filename);
       err = 1;
     }
@@ -484,9 +485,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       else {
         const char *csv_filename = tmpfn ? (const char *)tmpfn : data.input_filename;
 
-        // for simplicity, we assume the same opts and custom_prop_handler for every input
+        // for simplicity, we assume the same command-line opts and custom_prop_handler for every input
         // it may be desirable later to make this customizable for each input
-        if (zdb->rc == SQLITE_OK && zsv_sqlite3_add_csv(zdb, csv_filename, opts, custom_prop_handler) == SQLITE_OK) {
+        if (zdb->rc == SQLITE_OK &&
+            zsv_sqlite3_add_csv(zdb, csv_filename, &first_opts, custom_prop_handler) == SQLITE_OK) {
           for (struct string_list *sl = data.more_input_filenames; sl; sl = sl->next)
             if (zsv_sqlite3_add_csv(zdb, sl->value, opts, custom_prop_handler) != SQLITE_OK)
               break;
