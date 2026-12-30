@@ -2043,29 +2043,31 @@ test-sql-join-file: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 	$(if ${LEAKS},@${PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 >${TMP_DIR}/$@.leakchk.out 2>/dev/null && ${TEST_PASS} || ${TEST_FAIL})
 
-# --join-indexes accepts any whitespace and letter case in "from data", ignores it in quoted text and comments,
-# prefers the match that has plain spaces around it, and rejects any other text that directly follows it
+# with --join-indexes, `data` anywhere in the sql is the joined files, and the sql is otherwise unchanged. The sql stays read-only
 test-sql-join-file-newline: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@printf 'id,a\n1,x\n2,y\n' > ${TMP_DIR}/$@-1.csv
 	@printf 'id,b\n1,p\n2,q\n' > ${TMP_DIR}/$@-2.csv
 	@printf 'id,a,b\n1,x,p\n2,y,q\n' > ${TMP_DIR}/$@.expected
-	@(for sql in '* from data\n' '* from data\r\n' '* from data\n\n' '* from data\nwhere id>0' '*\nfrom data' \
-	  '* FROM\tData;' '* from/* */data/* */' '*/* from data */from data' "* -- don't use from data \nfrom data" \
-	  "* from data where a <> ' from data '" "*\nfrom data where a <> 'it''s from data '" \
-	  'id,a,b from (select *, 1 " from data ", 2 [ from data ], 3 ` from data `from data)' \
-	  '*\nfrom data where 2=(select count(*)\nfrom data)' \
-	  '(select 0\nfrom data)+id id, a, b from data where 1' '(select 0\nfrom data)+id id, a, b from data\n'; do \
+	@(for sql in '* from data\n' '* from data\r\n' '* from data\nwhere id>0' '*\nfrom data' '* FROM\tData;' \
+	  "* from data where a <> ' from data '" 'd.id, d.a, d.b from data d' 'id, a, data.b from data2 join data using (id)' \
+	  '* from data where id=1 union all select * from data where id=2' \
+	  "id, a, b from data where 'q'=(select max(b) from data)"; do \
 	  printf "select $$sql" > ${TMP_DIR}/$@.sql; \
 	  ${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out && \
 	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected || exit 1; \
 	done) && ${TEST_PASS} || ${TEST_FAIL}
-	@(for sql in '* from data2' '* from database' '* from data_x' '* from data$$1' '1 xfrom data' '* fromdata' \
-	  "' from data '" '* /* from data '; do \
-	  printf '%s\n' "select $$sql" > ${TMP_DIR}/$@.sql; \
-	  ${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv @${TMP_DIR}/$@.sql --join-indexes 1 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
-	  grep -q "must contain 'from data'" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || exit 1; \
-	done) && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'id,b,b:1,b:2,b:3,b:4,b:5,b:6\n2,q,q,q,q,q,q,q\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< $(foreach i,1 2 3 4 5 6 7,${TMP_DIR}/$@-2.csv) 'select * from data where "b:6"='"'q'" --join-indexes 1 > ${TMP_DIR}/$@.out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'id,b:1\n1,r\n' > ${TMP_DIR}/$@-3.csv
+	@printf 'id,b,b:2,b:1\n1,p,p,r\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< $(foreach i,2 2 3,${TMP_DIR}/$@-$i.csv) 'select * from data where id=1' --join-indexes 1 > ${TMP_DIR}/$@.out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv "select name from pragma_table_info('data2')" --join-indexes 1 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q "no such table: pragma_table_info" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
+	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv 'select * from data' --join-indexes 2 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
+	  grep -q "column not present in both tables" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
 
 test-sql4: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
@@ -2788,17 +2790,14 @@ test-sql-multi: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} $< ${TMP_DIR}/$@.csv 'select a from data; select 2 from data' 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
-# --join-indexes errors: index out of range, a single input, and sql without 'from data'
+# --join-indexes errors: index out of range, and a single input
 test-sql-join-err: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@${TEST_INIT}
 	@printf 'a,b\n1,2\n' > ${TMP_DIR}/$@.csv
 	@${RC_PREFIX} $< --join-indexes 9 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
 	  grep -q 'Column 9 out of range' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
 	@${RC_PREFIX} $< --join-indexes 1 ${TMP_DIR}/$@.csv > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
-	  grep -q 'requires more than one input' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} || ${TEST_FAIL}
-	@${RC_PREFIX} $< --join-indexes 1 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv 'select 1' > /dev/null 2> ${TMP_DIR}/$@.err; rc=$$?; \
-	  grep -q "must contain 'from data'" ${TMP_DIR}/$@.err && [ -z "$$(tail -c 1 ${TMP_DIR}/$@.err)" ] \
-	  && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
+	  grep -q 'requires more than one input' ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
 	@(${PREFIX} $< --join-indexes 9 ${TMP_DIR}/$@.csv ${TMP_DIR}/$@.csv 2>/dev/null ${REDIRECT1} ${TMP_DIR}/$@.leakchk.out) || true
 
 # an output path that cannot be opened is an error

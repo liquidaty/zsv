@@ -459,24 +459,6 @@ void zsv_csv_cache_scan_order(sqlite3_stmt *stmt, sqlite3_str *out) {
       sqlite3_str_appendf(out, " %d", v->aOp[i].p1);
 }
 
-const char *zsv_sql_find_from_data(const char *sql) {
-  const char *found = NULL;
-  int len, type, prev_type = 0;
-  for (const char *s = sql; *s; s += len) {
-    len = sqlite3GetToken((const unsigned char *)s, &type);
-    if (type == TK_SPACE) // whitespace or a comment
-      continue;
-    if (prev_type == TK_FROM && type == TK_ID && len == 4 && !sqlite3_strnicmp(s, "data", 4)) {
-      if (!strncmp(s - 6, " from data", 10) && (s[4] == ' ' || !s[4 + strspn(s + 4, " \t\r\n\f\v")]))
-        return s;
-      if (!found)
-        found = s;
-    }
-    prev_type = type;
-  }
-  return found;
-}
-
 /* Walker callback: stop at a function call that can raise an error or return a different
 ** value for the same arguments. The functions named here do neither. LIKE and GLOB raise an
 ** error for an ESCAPE that is not one character, and for a pattern over the length limit,

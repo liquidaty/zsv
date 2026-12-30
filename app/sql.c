@@ -67,8 +67,10 @@ const char *zsv_sql_usage_msg[] = {
   "                          each n is treated as an index in the first input file that determines a column",
   "                          of the join. For example, if joining two files that, respectively, have columns",
   "                          A,B,C,D and X,B,C,A,Y then `--join-indexes 1,3` will join on columns A and C.",
-  "                          An sql statement is optional with this option. If given, it must contain",
-  "                          `from data`, where `data` is replaced with the join",
+  "                          An sql statement is optional with this option. If given, the table `data` in it is",
+  "                          the joined files. If several files have a column `x` that they are not joined on,",
+  "                          its names in `data` are \"x\", \"x:1\", \"x:2\", ... Numbering starts",
+  "                          after any `x:<n>` that a file already has",
   "  -b                    : output with BOM",
   "  -C,--max-cols <n>     : change the maximum allowable columns. must be > 0 and < 2000",
   "  -o <filename>         : filename to save output to",
@@ -210,6 +212,45 @@ static int zsv_sql_parse_size(const char *name, const char *s, sqlite3_int64 *ou
   }
   *out = n;
   return 0;
+}
+
+/*
+ * Create the view `data`, which hides the table of that name, as the select statement `join_sql`. Repeats of a column
+ * name x are named x:1, x:2 and so on, starting after any x:n that an input already has: the names that SQLite chooses
+ * for repeats differ from run to run after the fourth.
+ * Returns non-zero, after printing an error, on failure
+ */
+static int zsv_sql_create_join_view(sqlite3 *db, const char *join_sql) {
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_prepare_v2(db, join_sql, -1, &stmt, NULL);
+  if (rc == SQLITE_OK) {
+    sqlite3_str *str = sqlite3_str_new(db);
+    sqlite3_str_appendall(str, "create temp view data");
+    for (int i = 0; i < sqlite3_column_count(stmt); i++) {
+      const char *name = sqlite3_column_name(stmt, i);
+      size_t len = strlen(name);
+      unsigned long repeat = 0, used = 0; // used: the greatest n for which an input has its own column x:n
+      for (int j = 0; j < sqlite3_column_count(stmt); j++) {
+        const char *other = sqlite3_column_name(stmt, j);
+        if (!sqlite3_strnicmp(name, other, (int)len)) {
+          if (!other[len])
+            repeat += j < i;
+          else if (other[len] == ':' && strtoul(other + len + 1, NULL, 10) > used)
+            used = strtoul(other + len + 1, NULL, 10);
+        }
+      }
+      sqlite3_str_appendf(str, repeat ? "%c\"%w:%lu\"" : "%c\"%w\"", i ? ',' : '(', name, used + repeat);
+    }
+    sqlite3_str_appendf(str, ") as %s", join_sql);
+    char *view_sql = sqlite3_str_finish(str);
+    rc = view_sql ? sqlite3_exec(db, view_sql, NULL, NULL, NULL) : SQLITE_NOMEM;
+    sqlite3_free(view_sql);
+  }
+  if (rc != SQLITE_OK)
+    fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n",
+            rc == SQLITE_NOMEM ? sqlite3_errstr(rc) : sqlite3_errmsg(db), join_sql);
+  sqlite3_finalize(stmt);
+  return rc != SQLITE_OK;
 }
 
 int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *opts,
@@ -445,27 +486,15 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
               break;
         }
 
-        // Input tables are now registered; constrain every statement prepared
-        // hereafter (the internally-built join query and the user's query) to
-        // read-only operations so uncontrolled SQL cannot escape read semantics.
-        if (zdb->rc == SQLITE_OK)
-          sqlite3_set_authorizer(zdb->db, zsv_sql_authorizer, NULL);
-
         if (zdb->rc == SQLITE_OK && data.join_indexes) { // get column names, and construct the sql
-          // sql template:
+          // sql template, which runs as is or, if the user gave sql, defines the view `data` that it reads:
           // select t1.*, t2.*, t3.* from t1 left join (select * from t2 group by a) t2 left join (select * from t3
           // group by a) t3 using(a);
           sqlite3_stmt *stmt = NULL;
-          const char *from_data = my_sql ? zsv_sql_find_from_data(my_sql) : NULL;
-          if (my_sql && !from_data)
-            fprintf(stderr, "Invalid sql: must contain 'from data'\n"), err = 1;
-
-          if (!err) {
-            zdb->rc = sqlite3_prepare_v2(zdb->db, "select * from data", -1, &stmt, NULL);
-            if (zdb->rc != SQLITE_OK) {
-              fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n", sqlite3_errstr(zdb->rc), "select * from data");
-              err = 1;
-            }
+          zdb->rc = sqlite3_prepare_v2(zdb->db, "select * from data", -1, &stmt, NULL);
+          if (zdb->rc != SQLITE_OK) {
+            fprintf(stderr, "%s:\n  %s\n (or bad CSV/utf8 input)\n\n", sqlite3_errstr(zdb->rc), "select * from data");
+            err = 1;
           }
           if (!err && stmt) {
             struct string_list **next_joined_column_name = &data.join_column_names;
@@ -499,8 +528,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
               sqlite3_str *from_clause = sqlite3_str_new(zdb->db);
               sqlite3_str *group_by_clause = sqlite3_str_new(zdb->db);
 
-              sqlite3_str_appendf(select_clause, "data.*");
-              sqlite3_str_appendf(from_clause, "data");
+              sqlite3_str_appendf(select_clause, my_sql ? "*" : "data.*");
+              sqlite3_str_appendf(from_clause, my_sql ? "main.data" : "data"); // main: the table, not the view
 
               for (struct string_list *sl = data.join_column_names; sl; sl = sl->next) {
                 if (sl != data.join_column_names)
@@ -510,30 +539,29 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
 
               int i = 2;
               for (struct string_list *sl = data.more_input_filenames; sl; sl = sl->next, i++) {
-                sqlite3_str_appendf(select_clause, ", data%i.*", i);
+                if (!my_sql)
+                  sqlite3_str_appendf(select_clause, ", data%i.*", i);
                 // left join (select * from t2 group by a) t2 using(x,...)
                 sqlite3_str_appendf(from_clause, " left join (select * from data%i group by %s) data%i", i,
                                     sqlite3_str_value(group_by_clause), i);
                 sqlite3_str_appendf(from_clause, " using (%s)", sqlite3_str_value(group_by_clause));
               }
 
-              // my_sql may point into this buffer, so free it only after the new statement is built
-              char *old_sql_dynamic = data.sql_dynamic;
-              data.sql_dynamic = NULL;
+              char *join_sql = NULL;
               if (sqlite3_str_errcode(select_clause) || sqlite3_str_errcode(from_clause) ||
                   sqlite3_str_errcode(group_by_clause) ||
-                  (from_data ? asprintf(&data.sql_dynamic, "%.*s%s%s", (int)(from_data - my_sql), my_sql,
-                                        sqlite3_str_value(from_clause), from_data + strlen("data"))
-                             : asprintf(&data.sql_dynamic, "select %s from %s", sqlite3_str_value(select_clause),
-                                        sqlite3_str_value(from_clause))) < 0)
-                data.sql_dynamic = NULL;
-
-              free(old_sql_dynamic);
-              my_sql = data.sql_dynamic;
-              if (!my_sql)
+                  asprintf(&join_sql, "select %s from %s", sqlite3_str_value(select_clause),
+                           sqlite3_str_value(from_clause)) < 0)
                 fprintf(stderr, "Out of memory!\n"), err = 1;
-              else if (opts->verbose)
-                fprintf(stderr, "Join sql:\n%s\n", my_sql);
+              else {
+                if (opts->verbose)
+                  fprintf(stderr, "Join sql:\n%s\n", join_sql);
+                if (my_sql) {
+                  err = zsv_sql_create_join_view(zdb->db, join_sql);
+                  free(join_sql);
+                } else
+                  my_sql = data.sql_dynamic = join_sql;
+              }
               sqlite3_free(sqlite3_str_finish(select_clause));
               sqlite3_free(sqlite3_str_finish(from_clause));
               sqlite3_free(sqlite3_str_finish(group_by_clause));
@@ -542,6 +570,12 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
           if (stmt)
             sqlite3_finalize(stmt);
         }
+
+        // Input tables, and any view that joins them, now exist; constrain every
+        // statement prepared hereafter to read-only operations so uncontrolled
+        // SQL cannot escape read semantics.
+        if (zdb->rc == SQLITE_OK)
+          sqlite3_set_authorizer(zdb->db, zsv_sql_authorizer, NULL);
 
         if (zdb->rc == SQLITE_OK && !err && my_sql)
           zsv_sql_allow_csv_lookups(zdb->db, my_sql, opts->verbose);
