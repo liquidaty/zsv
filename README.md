@@ -44,7 +44,7 @@ drill down, and that supports custom extensions:
   - `brew install zsv`
 - `winget` (Windows):
   - `winget.exe install zsv`
-- `npm` (parser only), `nuget`, `yum`, `apt`, `choco` and more
+- `npm` (parser only), `nuget`, `yum`, `apt`, `choco`, `vcpkg` and more
   - See [INSTALL.md](INSTALL.md)
 - Download
   - Pre-built binaries and packages for macOS, Windows, Linux and BSD can be

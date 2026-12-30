@@ -164,6 +164,44 @@ Please note:
 - If you'd like to use additional parser features, or use the CLI as a Node
   package, please feel free to post a request in an issue here.
 
+## vcpkg
+
+You can download and install the `libzsv` C library using
+[vcpkg](https://github.com/microsoft/vcpkg):
+
+```bash
+git clone https://github.com/microsoft/vcpkg
+cd vcpkg && ./bootstrap-vcpkg.sh   # or bootstrap-vcpkg.bat on Windows
+./vcpkg install zsv
+```
+
+*(Note: The `zsv` port in vcpkg provides the `libzsv` C library and headers.
+For the `zsv` CLI executable, use Homebrew, Winget, Debian/Ubuntu packages, or
+GitHub Releases.)*
+
+### vcpkg: Using `libzsv` in CMake
+
+Configure your project with
+`-DCMAKE_TOOLCHAIN_FILE=<path-to-vcpkg>/scripts/buildsystems/vcpkg.cmake` and
+link `zsv` via `pkg-config` or `find_path`/`find_library`:
+
+```cmake
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ZSV REQUIRED IMPORTED_TARGET zsv)
+
+target_link_libraries(your_target PRIVATE PkgConfig::ZSV)
+```
+
+or, without `pkg-config`:
+
+```cmake
+find_path(ZSV_INCLUDE_DIR NAMES zsv/zsv.h REQUIRED)
+find_library(ZSV_LIBRARY NAMES zsv REQUIRED)
+
+target_include_directories(your_target PRIVATE \${ZSV_INCLUDE_DIR})
+target_link_libraries(your_target PRIVATE \${ZSV_LIBRARY})
+```
+
 ## GHCR (GitHub Container Registry)
 
 `zsv` CLI is also available as a container image from
