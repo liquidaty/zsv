@@ -199,7 +199,7 @@ static void zsvCursor_free(struct zsvCursor *cur);
  * table whose copy does not fit.
  *
  * A scan that no constraint can serve keeps reading the file. zsv_csv_cache_warn() tells
- * the user once such scans have cost about a second.
+ * the user once such scans have read a lot again (ZSV_CSV_CACHE_WARN_REREAD_BYTES or _ROWS).
  *
  * zsv_csv_cache_best_index() reads planner structures of sqlite3.c, which is why this file
  * is compiled in its translation unit.
@@ -247,10 +247,11 @@ static void zsvCursor_free(struct zsvCursor *cur);
 #define ZSV_CSV_CACHE_LOOKUP_COST 950000
 #define ZSV_CSV_CACHE_LOOKUP_ROWS 23
 
-/* Bytes that the scans of an unconstrained slot parse again, after the slot's first scan,
-** before zsv_csv_cache_warn() reports them: about a second of parsing, so that a statement
-** that is fast gets no warning */
+/* Bytes, or rows, that the scans of an unconstrained slot parse again, after the slot's first
+** scan, before zsv_csv_cache_warn() reports them. Either takes from a few tenths of a second to
+** about two seconds: long rows take most of their time to parse, and short ones in SQLite */
 #define ZSV_CSV_CACHE_WARN_REREAD_BYTES ((sqlite3_int64)1 << 30)
+#define ZSV_CSV_CACHE_WARN_REREAD_ROWS 10000000
 
 extern sqlite3_module CsvModule;
 
@@ -309,6 +310,7 @@ struct zsv_csv_cache_slot {
   unsigned char fileOnly;    /* its index does not fit in memory: its scans read the file */
   sqlite3_int64 nScan;     /* its scans of the file */
   sqlite3_int64 nStreamed; /* bytes that those scans parsed */
+  sqlite3_int64 nReread;   /* rows that those scans, after the first, read */
   sqlite3_int64 nLookup;
   sqlite3_int64 nRepeat;    /* its lookups that the memo answered */
   sqlite3_int64 nLookupRow; /* rows that its lookups returned */
@@ -351,7 +353,7 @@ struct zsv_csv_cache {
  *   i     the build of an index fails
  *   r<n>  the read of the n-th row that lookups return fails
  *   c     a statement prepared after the build uses other columns
- *   w     zsv_csv_cache_warn() does not wait for ZSV_CSV_CACHE_WARN_REREAD_BYTES
+ *   w     zsv_csv_cache_warn() does not wait for ZSV_CSV_CACHE_WARN_REREAD_BYTES or _ROWS
  */
 static const char *zsv_csv_cache_test_points;
 
@@ -628,14 +630,15 @@ static int zsv_csv_cache_rescanned(const struct zsv_csv_cache *c, const struct z
 
 /*
  * A scan of slot, which has no constraint, starts. Warn on stderr, once per process, if the
- * slot's earlier scans have parsed ZSV_CSV_CACHE_WARN_REREAD_BYTES after its first: a loop
+ * slot's earlier scans have parsed ZSV_CSV_CACHE_WARN_REREAD_BYTES or _ROWS after its first: a loop
  * runs the scan once per row, and a slot with a constraint would now look its rows up.
  */
 static void zsv_csv_cache_warn(const struct zsv_csv_cache *c, const struct zsv_csv_cache_slot *slot) {
   static unsigned char warned;
   char *warning;
   if (warned || !zsv_csv_cache_rescanned(c, slot) ||
-      slot->nStreamed - c->nFileBytes < (zsv_csv_cache_test_point('w') ? 0 : ZSV_CSV_CACHE_WARN_REREAD_BYTES))
+      (slot->nStreamed - c->nFileBytes < ZSV_CSV_CACHE_WARN_REREAD_BYTES &&
+       slot->nReread < ZSV_CSV_CACHE_WARN_REREAD_ROWS && !zsv_csv_cache_test_point('w')))
     return;
   warning = sqlite3_mprintf("Warning: table %s has been read %lld times, once for each row of an outer query or join.\n"
                             "A join on column = column is faster, and so is a window function such as\n"
@@ -1173,7 +1176,8 @@ static void zsv_csv_cache_column(const struct zsvCursor *cur, sqlite3_context *c
 static void zsv_csv_cache_scan_end(struct zsvCursor *cur) {
   struct zsv_csv_cache_slot *slot = cur->slot;
   if (cur->parser) {
-    slot->nScan++;
+    if (slot->nScan++)
+      slot->nReread += cur->rowCount;
     slot->nStreamed += (sqlite3_int64)zsv_cum_scanned_length(cur->parser);
   }
   if (cur->lookup) {
