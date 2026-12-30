@@ -218,6 +218,8 @@ static int zsv_sql_parse_size(const char *name, const char *s, sqlite3_int64 *ou
  * Create the view `data`, which hides the table of that name, as the select statement `join_sql`. Repeats of a column
  * name x are named x:1, x:2 and so on, starting after any x:n that an input already has: the names that SQLite chooses
  * for repeats differ from run to run after the fourth.
+ * Hidden columns give the first file's row number under SQLite's names for it. An input's own column of such a name
+ * comes first.
  * Returns non-zero, after printing an error, on failure
  */
 static int zsv_sql_create_join_view(sqlite3 *db, const char *join_sql) {
@@ -225,12 +227,13 @@ static int zsv_sql_create_join_view(sqlite3 *db, const char *join_sql) {
   int rc = sqlite3_prepare_v2(db, join_sql, -1, &stmt, NULL);
   if (rc == SQLITE_OK) {
     sqlite3_str *str = sqlite3_str_new(db);
+    const int col_count = sqlite3_column_count(stmt);
     sqlite3_str_appendall(str, "create temp view data");
-    for (int i = 0; i < sqlite3_column_count(stmt); i++) {
+    for (int i = 0; i < col_count; i++) {
       const char *name = sqlite3_column_name(stmt, i);
       size_t len = strlen(name);
       unsigned long repeat = 0, used = 0; // used: the greatest n for which an input has its own column x:n
-      for (int j = 0; j < sqlite3_column_count(stmt); j++) {
+      for (int j = 0; j < col_count; j++) {
         const char *other = sqlite3_column_name(stmt, j);
         if (!sqlite3_strnicmp(name, other, (int)len)) {
           if (!other[len])
@@ -241,9 +244,12 @@ static int zsv_sql_create_join_view(sqlite3 *db, const char *join_sql) {
       }
       sqlite3_str_appendf(str, repeat ? "%c\"%w:%lu\"" : "%c\"%w\"", i ? ',' : '(', name, used + repeat);
     }
-    sqlite3_str_appendf(str, ") as %s", join_sql);
+    sqlite3_str_appendf(str, ",rowid,_rowid_,oid) as select *, data.rowid, data._rowid_, data.oid%s",
+                        join_sql + strlen("select *"));
     char *view_sql = sqlite3_str_finish(str);
     rc = view_sql ? sqlite3_exec(db, view_sql, NULL, NULL, NULL) : SQLITE_NOMEM;
+    if (rc == SQLITE_OK)
+      rc = zsv_sql_hide_view_columns(db, col_count);
     sqlite3_free(view_sql);
   }
   if (rc != SQLITE_OK)

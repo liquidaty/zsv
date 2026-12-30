@@ -2064,6 +2064,13 @@ test-sql-join-file-newline: ${BUILD_DIR}/bin/zsv_sql${EXE}
 	@printf 'id,b,b:2,b:1\n1,p,p,r\n' > ${TMP_DIR}/$@.expected
 	@${RC_PREFIX} $< $(foreach i,2 2 3,${TMP_DIR}/$@-$i.csv) 'select * from data where id=1' --join-indexes 1 > ${TMP_DIR}/$@.out && \
 	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'rowid,_rowid_,oid,id,a,b\n2,2,2,2,y,q\n1,1,1,1,x,p\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv 'select rowid, data._rowid_, data.oid, * from data order by data.rowid desc' --join-indexes 1 > ${TMP_DIR}/$@.out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
+	@printf 'id,rowid\n1,r\n' > ${TMP_DIR}/$@-4.csv
+	@printf 'rowid,_rowid_,id,b,rowid\nr,2,1,p,r\n' > ${TMP_DIR}/$@.expected
+	@${RC_PREFIX} $< $(foreach i,2 4,${TMP_DIR}/$@-$i.csv) 'select data.rowid, 1 + data._rowid_ _rowid_, * from data where id=1' --join-indexes 1 > ${TMP_DIR}/$@.out && \
+	  ${PLAIN_CMP} ${TMP_DIR}/$@.out ${TMP_DIR}/$@.expected && ${TEST_PASS} || ${TEST_FAIL}
 	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv "select name from pragma_table_info('data2')" --join-indexes 1 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
 	  grep -q "no such table: pragma_table_info" ${TMP_DIR}/$@.err && ${EXIT_GRACEFUL_FAIL} && ${TEST_PASS} || ${TEST_FAIL}
 	@${RC_PREFIX} $< ${TMP_DIR}/$@-1.csv ${TMP_DIR}/$@-2.csv 'select * from data' --join-indexes 2 > ${TMP_DIR}/$@.out 2> ${TMP_DIR}/$@.err; rc=$$?; \
