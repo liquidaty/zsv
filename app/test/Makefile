@@ -106,7 +106,7 @@ ifneq ($(ZSV_NO_TOON),1)
 endif
 TARGETS=$(addprefix ${BUILD_DIR}/bin/zsv_,$(addsuffix ${EXE},${SOURCES}))
 
-TESTS=$(addprefix test-,${SOURCES}) test-blank-leading-rows test-rm test-mv test-mv-utf8 test-2json-help test-paste test-flatten-2 test-flatten-dupcol test-flatten-dupcol-nul test-scaling-flatten
+TESTS=$(addprefix test-,${SOURCES}) test-blank-leading-rows test-rm test-mv test-mv-utf8 test-2json-help test-paste test-flatten-2 test-flatten-file test-flatten-dupcol test-flatten-dupcol-nul test-scaling-flatten
 ifneq ($(ZSV_NO_TOON),1)
   TESTS+=test-2toon-help
 endif
@@ -1918,6 +1918,13 @@ test-flatten-2 : test-%-2: ${BUILD_DIR}/bin/zsv_%${EXE}
 	@( ( ! [ -s "${TEST_DATA_DIR}/test/$*.csv" ] ) && echo "No test input for $*") || \
 	(${PREFIX} $< --row-id 'Loan Number' -- 'Current Loan Amount'=array 'Current Interest Rate=json' < "${TEST_DATA_DIR}/test/$*-2.csv" ${REDIRECT1} ${TMP_DIR}/$@.out && \
 	${CMP} ${TMP_DIR}/$@.out expected/$@.out && ${TEST_PASS} || ${TEST_FAIL})
+
+# one pass (aggregates without --col-name) over a named file: every resource is closed
+# once, so the exit code is 0 (glibc aborts on a second fclose; other platforms may not)
+test-flatten-file: ${BUILD_DIR}/bin/zsv_flatten${EXE}
+	@${TEST_INIT}
+	@(${PREFIX} $< --row-id 'Loan Number' "${TEST_DATA_DIR}/test/flatten-2.csv" -- 'Current Loan Amount'=array 'Current Interest Rate=json' ${REDIRECT1} ${TMP_DIR}/$@.out && \
+	${CMP} ${TMP_DIR}/$@.out expected/test-flatten-2.out && ${TEST_PASS} || ${TEST_FAIL})
 
 # flatten is a producer: when the row-id column name also occurs as an output value
 # it would otherwise emit a duplicate header (a,a,b). Ensure it disambiguates to
