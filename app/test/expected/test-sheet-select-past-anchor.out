@@ -1,0 +1,8 @@
+Row #               A                   B                   C
+1                   p                   1,234.56            12%
+2                   q                                       1e-5
+3                   r                   $10                 x
+4                   s                   (4)                 7
+
+
+count: 1 avg: 10 sum: 10 min: 10 max: 10

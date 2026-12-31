@@ -193,6 +193,7 @@ ifneq ($(WIN)-$(CROSS_COMPILING),1-yes)
   # the overlay reaches curses through sheet/terminal.h, so it is built only where sheet is
   ifeq ($(ZSVSHEET_BUILD),1)
     TESTS+=test-sheet-cell-overlay # host-compiled unit test of the sheet whole-cell overlay
+    TESTS+=test-sheet-stats # host-compiled unit test of sheet numeric values and selection statistics
     TESTS+=test-sheet-status-message # host-compiled unit test of the sheet status message lifetime
     ifeq ($(WIN),0)
       TESTS+=test-sheet-clipboard # host-compiled unit test of the sheet clipboard module
@@ -1584,6 +1585,17 @@ endif
 ${TMP_DIR}/test_sheet_status_message${HOST_EXE}: ${STATUS_MESSAGE_SRC} ../sheet/status-message.h
 	@mkdir -p ${TMP_DIR}
 	@${STATUS_MESSAGE_CC} ${CFLAGS} ${CFLAGS_AUTO} ${STATUS_MESSAGE_SRC} -o $@
+
+test-sheet-stats: ${TMP_DIR}/test_sheet_stats${HOST_EXE}
+	@${TEST_INIT}
+	@$< && ${TEST_PASS} || ${TEST_FAIL}
+
+# number.c converts through string.c, which is built here as test-strcasestr builds it
+SHEET_STATS_SRC=test_sheet_stats.c ../sheet/number.c ../sheet/stats.c ../utils/string.c ${UTF8PROC_SRC}/utf8proc.c
+${TMP_DIR}/test_sheet_stats${HOST_EXE}: ${SHEET_STATS_SRC} ../sheet/number.h ../sheet/stats.h
+	@mkdir -p ${TMP_DIR}
+	@${STATUS_MESSAGE_CC} ${CFLAGS} ${CFLAGS_AUTO} -I../../include -I${UTF8PROC_SRC} -I../external/sglib \
+	  -DUTF8PROC_STATIC -DZSV_UTILS_STRING_STANDALONE -DZSV_STRING_LIB_ONLY ${SHEET_STATS_SRC} -o $@ -lm
 
 test-sheet-clipboard: ${TMP_DIR}/test_sheet_clipboard${HOST_EXE}
 	@${TEST_INIT}
@@ -3258,6 +3270,14 @@ else
   SHEET_ONLY_CRLF_TESTS=
 endif
 
+# a host may lack the locale that the test switches to
+SHEET_TEST_LOCALE:=$(shell locale -a 2>/dev/null | grep -i '^de_DE\.utf-*8$$' | head -1)
+ifneq ($(SHEET_TEST_LOCALE),)
+  SHEET_LOCALE_TESTS=test-sheet-select-locale
+else
+  SHEET_LOCALE_TESTS=
+endif
+
 test-sheet-all: \
 	test-sheet-1 test-sheet-2 test-sheet-3 test-sheet-4 test-sheet-5 test-sheet-6 test-sheet-7 test-sheet-8 test-sheet-9 \
 	test-sheet-10 test-sheet-11 test-sheet-12 test-sheet-13 test-sheet-14 test-sheet-15 test-sheet-16 test-sheet-17 \
@@ -3275,6 +3295,10 @@ test-sheet-all: \
 	test-sheet-pivot-rownum \
 	test-sheet-pivot-example \
 	test-sheet-tab-nav \
+	test-sheet-select \
+	test-sheet-select-edit \
+	test-sheet-select-large \
+	${SHEET_LOCALE_TESTS} \
 	test-sheet-pivot-rowid \
 	test-sheet-sqlfilter-1 \
 	test-sheet-sqlfilter-dupcol \
@@ -3758,7 +3782,7 @@ test-sheet-hide-8: ${BUILD_DIR}/bin/zsv_sheet${EXE} worldcitiespop_mil.csv ${TIM
 	@${TEST_INIT}
 	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
 	@(tmux -L $@ kill-server 2>/dev/null; rm -f ${TMP_DIR}/tmux-$$(id -u)/$@ 2>/dev/null; \
-	tmux -L $@ new-session -x 80 -y 12 -d -s $@ "${PREFIX} $< worldcitiespop_mil.csv" && \
+	tmux -L $@ new-session -x 80 -y 14 -d -s $@ "${PREFIX} $< worldcitiespop_mil.csv" && \
 	${EXPECT} $@ indexed && \
 	tmux -L $@ send-keys -t $@ "?" && \
 	${EXPECT} $@ help && \
@@ -4059,6 +4083,106 @@ test-sheet-tab-nav: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
 	tmux -L $@ send-keys -t $@ BTab && \
 	${EXPECT} $@ right && \
 	tmux -L $@ send-keys -t $@ BTab BTab && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# shift with an arrow selects cells and the footer shows their statistics: blank cells, text,
+# the header, hidden columns and the row numbers are left out of what they do not belong to. Any other
+# key ends the selection, and <esc> does only that. A resize keeps it
+test-sheet-select: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B,C\np,"1,234.56",12%%\nq,,1e-5\nr,$$10,x\ns,(4),7\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ S-Down && \
+	${EXPECT} $@ rownum && \
+	tmux -L $@ send-keys -t $@ S-Right S-Right && \
+	${EXPECT} $@ from-rownum && \
+	tmux -L $@ send-keys -t $@ Down S-Down S-Right S-Right S-Right && \
+	${EXPECT} $@ corner && \
+	tmux -L $@ send-keys -t $@ S-Left S-Up S-Up && \
+	${EXPECT} $@ past-anchor && \
+	tmux -L $@ resize-window -t $@ -x 90 -y 9 && \
+	${EXPECT} $@ resized && \
+	tmux -L $@ send-keys -t $@ S-Up S-Up S-Up && \
+	${EXPECT} $@ header && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ ended && \
+	tmux -L $@ send-keys -t $@ S-Right S-Left && \
+	${EXPECT} $@ ended && \
+	tmux -L $@ send-keys -t $@ S-Down S-Right BTab && \
+	${EXPECT} $@ shift-tab && \
+	tmux -L $@ send-keys -t $@ S-Left Tab Up && \
+	${EXPECT} $@ ended && \
+	tmux -L $@ send-keys -t $@ ":hide-column B" Enter ":select-left" Enter ":select-down" Enter && \
+	${EXPECT} $@ command && \
+	tmux -L $@ send-keys -t $@ "^" "l" S-Down S-Right S-Right && \
+	${EXPECT} $@ hidden && \
+	tmux -L $@ send-keys -t $@ "?" && \
+	${EXPECT} $@ help && \
+	tmux -L $@ send-keys -t $@ S-Down S-Right && \
+	${EXPECT} $@ help-select && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ help-ended && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
+
+# in edit mode shift with an arrow selects, also as the key that ends typing, from the cell typed
+# into; <shift><tab> moves left. Typing ends a selection and changes one cell. The statistics
+# include values not yet saved
+test-sheet-select-edit: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A,B\n1,2\n3,4\n5,6\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ ":editmode" Enter Right S-Down S-Right && \
+	${EXPECT} $@ selected && \
+	tmux -L $@ send-keys -t $@ "7" "0" && \
+	${EXPECT} $@ typing && \
+	tmux -L $@ send-keys -t $@ S-Down && \
+	${EXPECT} $@ typed && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	${EXPECT} $@ ended && \
+	tmux -L $@ send-keys -t $@ S-Up BTab && \
+	${EXPECT} $@ shift-tab && \
+	tmux -L $@ send-keys -t $@ Escape ":q!" Enter && \
+	${TEST_PASS} || ${TEST_FAIL})
+
+# a selection longer than the screen buffer is read from the file, with the edits pending on it
+# (row 5 is 5000, row 7's missing cell is 1) and without its hidden column
+test-sheet-select-large: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@awk 'BEGIN{print "A,B,C"; for(i=1;i<=3000;i++) print i (i==7 ? "" : ",9,.5")}' > ${TMP_DIR}/$@.csv
+	@(export EXPECT_TIMEOUT=20 && \
+	tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ ":hide-column B" Enter "5G" Right ":cell 5000" Enter Down Down Right ":cell 1" Enter && \
+	${EXPECT} $@ edited && \
+	tmux -L $@ send-keys -t $@ "gg" S-Left && \
+	tmux -L $@ send-keys -t $@ -N 1200 S-Down && \
+	${EXPECT} $@ down && \
+	tmux -L $@ send-keys -t $@ S-Up && \
+	${EXPECT} $@ up && \
+	tmux -L $@ send-keys -t $@ Escape && \
+	tmux -L $@ send-keys -t $@ -N 1200 S-Up && \
+	${EXPECT} $@ header && \
+	tmux -L $@ send-keys -t $@ Escape ":q!" Enter && \
+	${TEST_PASS} || ${TEST_FAIL})
+
+# numbers are read and shown as the user's locale writes them
+test-sheet-select-locale: ${BUILD_DIR}/bin/zsv_sheet${EXE} ${TIMINGS_CSV}
+	@${TEST_INIT}
+	@echo 'set-option default-terminal "${TMUX_TERM}"' > ~/.tmux.conf
+	@printf 'A\n"1.234,56"\n"0,5"\n"1,234.56"\n' > ${TMP_DIR}/$@.csv
+	@(tmux -L $@ kill-server 2>/dev/null; \
+	tmux -L $@ new-session -x 80 -y 8 -d -s $@ "env LC_ALL=${SHEET_TEST_LOCALE} ${PREFIX} $< ${TMP_DIR}/$@.csv" && \
+	${EXPECT} $@ open && \
+	tmux -L $@ send-keys -t $@ Right S-Down S-Down && \
 	${EXPECT} $@ && ${TEST_PASS} || ${TEST_FAIL})
 
 test-sheet-sqlfilter: test-sheet-sqlfilter-1 test-sheet-sqlfilter-dupcol test-sheet-sqlfilter-rowid
