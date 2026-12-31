@@ -1,5 +1,5 @@
 Key(s)                    Action                    Description
-:save-rownum              save-rownum               As :w, keeping a Row # co
-u                         undo                      Undo the last cell edit,
 <ctrl>r                   redo                      Redo what was last undone
-<esc> to exit help <ctrl>r
+<shift><up>               select-up                 Select cells: extend up o
+<shift><down>             select-down               Select cells: extend down
+<esc> to exit help <shift><down>

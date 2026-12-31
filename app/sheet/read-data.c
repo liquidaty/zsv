@@ -347,6 +347,7 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
   }
 
   size_t rows_read = header_span;
+  const char scan_only = zsvsheet_opts->find || zsvsheet_opts->on_row; // leaves the screen buffer's rows alone
 
   size_t rows_searched = 0;
   size_t find_col = zsvsheet_opts->find ? zsvsheet_opts->find_start_colnum : 0;
@@ -422,10 +423,14 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
       continue;
     }
 
-    if (zsvsheet_opts->find) { // find the next occurrence
+    if (scan_only) { // find the next occurrence, or pass the row on
       const size_t rownum = ++rows_searched + start_row;
       if (zsvsheet_opts->find_stop_rownum && rownum > zsvsheet_opts->find_stop_rownum)
         break; // past the range: the last match, if any, is already recorded
+      if (zsvsheet_opts->on_row) {
+        zsvsheet_opts->on_row(zsvsheet_opts->on_row_ctx, parser, rownum);
+        continue;
+      }
       // the screen column this pass maps parser column 0 to, for the hidden-column check
       const size_t find_col_offset = zsvsheet_find_col_offset(uibuff);
       const size_t col_stop = zsvsheet_opts->find_stop_rownum && rownum == zsvsheet_opts->find_stop_rownum
@@ -470,7 +475,7 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
     rc = EIO;
     goto done;
   }
-  if (uibuff && !zsvsheet_opts->find && zsvsheet_ui_buffer_apply_edits(uibuff, start_row, rows_read)) {
+  if (uibuff && !scan_only && zsvsheet_ui_buffer_apply_edits(uibuff, start_row, rows_read)) {
     rc = -1;
     goto done;
   }
@@ -501,7 +506,7 @@ static int read_data(struct zsvsheet_ui_buffer **uibufferp,   // a new zsvsheet_
       opts.stream = NULL;
       get_data_index_async(uibuff, filename, &opts, custom_prop_handler, old_ui_status);
     }
-  } else if (!zsvsheet_opts->find) { // a find loads nothing into the buffer
+  } else if (!scan_only) { // a scan loads nothing into the buffer
     // exact, so rows a delete took away are not shown. The row count only grows here, to the
     // rows seen so far; an index's count (zsvsheet_check_buffer_updates()) is never less
     uibuff->buff_used_rows = rows_read;

@@ -64,6 +64,10 @@ struct zsvsheet_opts {
   char find_last;                      // report the last match in the range rather than the first
   size_t found_rownum;
   size_t found_colnum;
+  // if set, called with each data row and its raw row number, through row find_stop_rownum, and
+  // the screen buffer is left as it is
+  void (*on_row)(void *ctx, zsv_parser parser, size_t rownum);
+  void *on_row_ctx;
 };
 
 #define ZSVSHEET_COMPARE_DIFF_COLOR_PAIR 1
@@ -126,6 +130,8 @@ static int zsvsheet_parse_compare(const char *spec, struct zsvsheet_compare_opts
 #include "sheet/cell-overlay.c"
 #include "sheet/status-message.c"
 #include "sheet/clipboard.c"
+#include "sheet/number.c"
+#include "sheet/stats.c"
 #include "sheet/edits.c"
 #include "sheet/hidden-columns.c"
 #include "sheet/undo.c"
@@ -301,6 +307,13 @@ struct zsvsheet_display_info {
   } ui_buffers;
 };
 
+// The selected cells: the rectangle from the anchor to the cursor (see selection.c)
+struct zsvsheet_selection {
+  struct zsvsheet_rowcol anchor; // raw row and screen column where it started
+  size_t keypress;               // the select key it is up to date with (0: none)
+  struct zsvsheet_stats stats;
+};
+
 struct zsvsheet_sheet_context {
   struct zsvsheet_display_info display_info;
   struct zsvsheet_pattern find;
@@ -314,6 +327,8 @@ struct zsvsheet_sheet_context {
   size_t discard_offer_keypress; // the <esc> that offered to discard a modified buffer (0: none);
                                  // only the next key can accept, so it is on the same buffer
   size_t idle_ticks;             // input timeouts since the last key, the cell overlay's idle clock
+  struct zsvsheet_selection selection;
+  struct zsvsheet_number_format number_format; // how the user's locale writes numbers
   // a <ctrl>o sequence waiting for its next key
   enum zsvsheet_struct_prefix struct_prefix;
 };
@@ -399,7 +414,7 @@ static int zsvsheet_key_is_backspace(int ch) {
   return ch == KEY_BACKSPACE || ch == 127 || ch == '\b';
 }
 
-// The move procedure an edit-mode navigation key runs, or ZSVSHEET_PROC_INVALID if it is not one. The same
+// The move or select procedure an edit-mode navigation key runs, or ZSVSHEET_PROC_INVALID if it is not one. The same
 // keys end typing in edit mode, which then stores the value and makes the move
 static zsvsheet_proc_id_t zsvsheet_edit_nav_proc(int ch) {
   if (zsvsheet_key_is_enter(ch))
@@ -415,6 +430,14 @@ static zsvsheet_proc_id_t zsvsheet_edit_nav_proc(int ch) {
   case KEY_BTAB:
   case KEY_LEFT:
     return zsvsheet_builtin_proc_move_left;
+  case ZSVSHEET_KEY_SHIFT_UP:
+    return zsvsheet_builtin_proc_select_up;
+  case ZSVSHEET_KEY_SHIFT_DOWN:
+    return zsvsheet_builtin_proc_select_down;
+  case KEY_SLEFT:
+    return zsvsheet_builtin_proc_select_left;
+  case KEY_SRIGHT:
+    return zsvsheet_builtin_proc_select_right;
   default:
     return ZSVSHEET_PROC_INVALID;
   }
@@ -705,6 +728,7 @@ static void zsvsheet_priv_set_status(const struct zsvsheet_display_dimensions *d
 #include "sheet/terminfo.c"
 #include "sheet/handlers_internal.h"
 #include "sheet/handlers.c"
+#include "sheet/selection.c"
 #include "sheet/edit.c"
 #include "sheet/file.c"
 #include "sheet/usage.c"
@@ -1380,6 +1404,8 @@ zsvsheet_status zsvsheet_builtin_proc_handler(struct zsvsheet_proc_context *ctx)
     *(state->display_info.dimensions) = get_display_dimensions(1, 1);
     // the new width holds fewer cells, so the window may no longer show the cursor at all
     zsvsheet_settle_view_cols(current_ui_buffer, state->display_info.dimensions);
+    if (zsvsheet_selection_was_live(state)) // a resize is not a key the user pressed
+      state->selection.keypress = state->keypress_count;
     break;
 
   case zsvsheet_builtin_proc_move_up:
@@ -1390,6 +1416,15 @@ zsvsheet_status zsvsheet_builtin_proc_handler(struct zsvsheet_proc_context *ctx)
     return zsvsheet_move_hor(&state->display_info, true);
   case zsvsheet_builtin_proc_move_left:
     return zsvsheet_move_hor(&state->display_info, false);
+
+  case zsvsheet_builtin_proc_select_up:
+    return zsvsheet_selection_extend(state, zsvsheet_move_ver, true);
+  case zsvsheet_builtin_proc_select_down:
+    return zsvsheet_selection_extend(state, zsvsheet_move_ver, false);
+  case zsvsheet_builtin_proc_select_right:
+    return zsvsheet_selection_extend(state, zsvsheet_move_hor, true);
+  case zsvsheet_builtin_proc_select_left:
+    return zsvsheet_selection_extend(state, zsvsheet_move_hor, false);
 
   case zsvsheet_builtin_proc_pg_up:
     return zsvsheet_move_page(&state->display_info, true);
@@ -1411,6 +1446,8 @@ zsvsheet_status zsvsheet_builtin_proc_handler(struct zsvsheet_proc_context *ctx)
     return zsvsheet_move_hor_end(&state->display_info, false);
 
   case zsvsheet_builtin_proc_escape:
+    if (zsvsheet_selection_was_live(state))
+      return zsvsheet_status_ok; // this key ends the selection, and only that
     // never drop to the blank base by closing the last buffer the user opened;
     // a transient view (help, errors) closes regardless. :q quits
     if (current_ui_buffer->prior &&
@@ -1463,6 +1500,10 @@ struct builtin_proc_desc {
   { zsvsheet_builtin_proc_move_down,        "down",           NULL, "Move down one row",                                               zsvsheet_builtin_proc_handler },
   { zsvsheet_builtin_proc_move_left,        "left",           NULL, "Move left one column",                                            zsvsheet_builtin_proc_handler },
   { zsvsheet_builtin_proc_move_right,       "right",          NULL, "Move right one column",                                           zsvsheet_builtin_proc_handler },
+  { zsvsheet_builtin_proc_select_up,        "select-up",      NULL, "Select cells: extend up one row",                                 zsvsheet_builtin_proc_handler },
+  { zsvsheet_builtin_proc_select_down,      "select-down",    NULL, "Select cells: extend down one row",                               zsvsheet_builtin_proc_handler },
+  { zsvsheet_builtin_proc_select_left,      "select-left",    NULL, "Select cells: extend left one column",                            zsvsheet_builtin_proc_handler },
+  { zsvsheet_builtin_proc_select_right,     "select-right",   NULL, "Select cells: extend right one column",                           zsvsheet_builtin_proc_handler },
   { zsvsheet_builtin_proc_find,             "find",           NULL, "Find a cell (any case); /re = regex; /re/i = regex, any case",    zsvsheet_builtin_proc_handler },
   { zsvsheet_builtin_proc_find_next,        "next",           NULL, "Find the next match",                                             zsvsheet_builtin_proc_handler },
   { zsvsheet_builtin_proc_find_prev,        "prev",           NULL, "Find the previous match",                                         zsvsheet_builtin_proc_handler },
@@ -1562,6 +1603,10 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     fprintf(stderr, "Warning: unable to unset TERM env var\n");
 #endif
 
+  struct zsvsheet_number_format number_format;
+  setlocale(LC_NUMERIC, "");
+  zsvsheet_number_format_set(&number_format, localeconv()->decimal_point, localeconv()->thousands_sep);
+
   const char *locale = setlocale(LC_ALL, "C.UTF-8");
   if (!locale || strstr(locale, "UTF-8") == NULL)
     locale = setlocale(LC_ALL, "");
@@ -1571,6 +1616,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     return 1; // TO DO: option to continue
   }
 #endif
+  // number.c reads and writes the user's format itself. This call may free the string locale points to
+  setlocale(LC_NUMERIC, "C");
 
   if (!terminfo_ok()) {
     fprintf(stderr, "Warning: unable to set or detect TERMINFO\n");
@@ -1632,6 +1679,11 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   noecho();
   keypad(stdscr, TRUE);
   cbreak();
+  // as xterm and most other terminals send them, for a terminal description without them
+  ZSVSHEET_DEFINE_KEY("\033[1;2A", ZSVSHEET_KEY_SHIFT_UP);
+  ZSVSHEET_DEFINE_KEY("\033[1;2B", ZSVSHEET_KEY_SHIFT_DOWN);
+  ZSVSHEET_DEFINE_KEY("\033[1;2C", KEY_SRIGHT);
+  ZSVSHEET_DEFINE_KEY("\033[1;2D", KEY_SLEFT);
   set_escdelay(30);
 
   if (has_colors()) {
@@ -1660,6 +1712,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     .goto_column = NULL,
     .custom_prop_handler = custom_prop_handler,
     .compare = compare_opts,
+    .number_format = number_format,
   };
 
   if (handler_state.compare.active)
@@ -1724,11 +1777,14 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
       if (read_data(&ub, NULL, current_ui_buffer->input_offset.row, current_ui_buffer->input_offset.col, header_span,
                     &zsvsheet_opts, custom_prop_handler)) {
         zsvsheet_ui_buffer_set_status(ub, "Unexpected error!"); // to do: better error message
+        handler_state.selection.keypress = 0;                   // its statistics would hide the message
         continue;
       }
       if (handler_state.compare.active)
         zsvsheet_apply_compare_attrs(ub, &handler_state.compare);
     }
+    if (ch != ERR && zsvsheet_selection_is_live(&handler_state))
+      zsvsheet_selection_update_stats(&handler_state, ub);
 
     display_buffer_subtable(&handler_state, ub, header_span);
   }
@@ -1856,6 +1912,7 @@ static void display_buffer_subtable(struct zsvsheet_sheet_context *state, struct
   size_t cell_display_width = zsvsheet_cell_display_width(ui_buffer, ddims);
   size_t slots = zsvsheet_display_slots(ui_buffer, ddims); // cells the screen draws at once
 
+  const struct zsvsheet_cell_range selected = zsvsheet_selection_range(state, ui_buffer);
   const char *cursor_value = NULL;
   size_t cursor_data_row = 0; // buffer row of cursor cell (set when cursor is on data)
   size_t cursor_buf_col = 0;  // buffer column of cursor cell
@@ -1866,12 +1923,15 @@ static void display_buffer_subtable(struct zsvsheet_sheet_context *state, struct
   for (size_t j = start_col, slot = 0; j < max_col_count && slot < slots; j++) {
     if (zsvsheet_ui_buffer_col_hidden(ui_buffer, j))
       continue;
-    if (cursor_row == 0 && cursor_col + start_col == j) {
+    const char is_cursor = cursor_row == 0 && cursor_col + start_col == j;
+    const char marked = is_cursor || zsvsheet_cell_range_has(&selected, 0, j);
+    if (marked)
       attroff(A_REVERSE);
-      cursor_value = display_cell(buffer, 0, j, 0, (int)slot, cell_display_width);
+    const char *value = display_cell(buffer, 0, j, 0, (int)slot, cell_display_width);
+    if (marked)
       attron(A_REVERSE);
-    } else
-      display_cell(buffer, 0, j, 0, (int)slot, cell_display_width);
+    if (is_cursor)
+      cursor_value = value;
     slot++;
   }
   attroff(A_REVERSE);
@@ -1882,14 +1942,17 @@ static void display_buffer_subtable(struct zsvsheet_sheet_context *state, struct
     for (size_t j = start_col, slot = 0; j < max_col_count && slot < slots; j++) {
       if (zsvsheet_ui_buffer_col_hidden(ui_buffer, j))
         continue;
-      if (screen_row == cursor_row && j == cursor_col + start_col) {
+      const char is_cursor = screen_row == cursor_row && j == cursor_col + start_col;
+      const char marked = is_cursor || zsvsheet_cell_range_has(&selected, ui_buffer->input_offset.row + i, j);
+      if (marked)
         attron(A_REVERSE);
-        cursor_value = display_cell(buffer, i, j, screen_row, (int)slot, cell_display_width);
+      const char *value = display_cell(buffer, i, j, screen_row, (int)slot, cell_display_width);
+      if (marked)
         attroff(A_REVERSE);
+      if (is_cursor) {
+        cursor_value = value;
         cursor_data_row = i;
         cursor_buf_col = j;
-      } else {
-        display_cell(buffer, i, j, screen_row, (int)slot, cell_display_width);
       }
       slot++;
     }
@@ -1901,6 +1964,12 @@ static void display_buffer_subtable(struct zsvsheet_sheet_context *state, struct
   const char *struct_hint = zsvsheet_struct_prefix_hint(state->struct_prefix);
   if (struct_hint)
     zsvsheet_priv_set_status(ddims, 1, "%s", struct_hint);
+  if (zsvsheet_selection_is_live(state)) { // its statistics take the place of a message and the cursor's value
+    char stats[ZSVSHEET_STATS_TEXT_SIZE];
+    zsvsheet_stats_text(&state->selection.stats, &state->number_format, stats);
+    zsvsheet_priv_set_status(ddims, 1, "%s", stats);
+    cursor_value = NULL;
+  }
   if (edit_mode) { // '?' and ':' type into cells here
     zsvsheet_priv_set_status(ddims, 0,
                              zsvsheet_ui_buffer_modified(ui_buffer) ? zsvsheet_modified_text(1)

@@ -3,8 +3,8 @@ Key(s)                    Action                    Description
 <esc>                     escape                    Leave the current view or
 ^                         first                     Jump to the first column
 $                         last                      Jump to the last column
-<shift><left>             first                     Jump to the first column
-<shift><right>            last                      Jump to the last column
+<shift><left>             select-left               Select cells: extend left
+<shift><right>            select-right              Select cells: extend righ
 k                         up                        Move up one row
 j                         down                      Move down one row
 <esc> to exit help Key(s)

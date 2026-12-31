@@ -154,8 +154,8 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
   },
   { .ch = '^',                 .proc_id = zsvsheet_builtin_proc_move_first_col,},
   { .ch = '$',                 .proc_id = zsvsheet_builtin_proc_move_last_col, },
-  { .ch = KEY_SLEFT,           .proc_id = zsvsheet_builtin_proc_move_first_col,},
-  { .ch = KEY_SRIGHT,          .proc_id = zsvsheet_builtin_proc_move_last_col, },
+  { .ch = KEY_SLEFT,           .proc_id = zsvsheet_builtin_proc_select_left,   },
+  { .ch = KEY_SRIGHT,          .proc_id = zsvsheet_builtin_proc_select_right,  },
 
   { .ch = 'k',                 .proc_id = zsvsheet_builtin_proc_move_up,       },
   { .ch = 'j',                 .proc_id = zsvsheet_builtin_proc_move_down,     },
@@ -180,11 +180,6 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
     .handler = zsvsheet_vim_g_key_binding_dmux_handler
   },
   { .ch = 'G',                 .proc_id = zsvsheet_builtin_proc_move_bottom,   },
-  /* Shift up/down also move you to the top/bottom of the page
-   * TODO: Figure out how to map KEY_SUP and KEY_SDOWN (curses doesn't implement)
-   */
-  // { .ch = KEY_SUP,             .proc_id = zsvsheet_builtin_proc_move_top,      },
-  // { .ch = KEY_SDOWN,           .proc_id = zsvsheet_builtin_proc_move_bottom,   },
 
   { .ch = '/',                 .proc_id = zsvsheet_builtin_proc_find,          },
   { .ch = 'n',                 .proc_id = zsvsheet_builtin_proc_find_next,     },
@@ -297,6 +292,8 @@ struct zsvsheet_key_binding zsvsheet_vim_key_bindings[] = {
   },
   { .ch = 'u',                 .proc_id = zsvsheet_builtin_proc_undo,          },
   { .ch = ZSVSHEET_CTRL('r'),  .proc_id = zsvsheet_builtin_proc_redo,          },
+  { .ch = ZSVSHEET_KEY_SHIFT_UP, .proc_id = zsvsheet_builtin_proc_select_up,   },
+  { .ch = ZSVSHEET_KEY_SHIFT_DOWN, .proc_id = zsvsheet_builtin_proc_select_down, },
   { .ch = -1                                                                   }
 };
 /* clang-format on */
@@ -415,6 +412,8 @@ struct zsvsheet_ch_name zsvsheet_common_ch_names[] = {
   { .ch = ZSVSHEET_KEY_ESC,   .name = "<esc>"           },
   { .ch = KEY_SLEFT,          .name = "<shift><left>"   },
   { .ch = KEY_SRIGHT,         .name = "<shift><right>"  },
+  { .ch = ZSVSHEET_KEY_SHIFT_UP, .name = "<shift><up>"  },
+  { .ch = ZSVSHEET_KEY_SHIFT_DOWN, .name = "<shift><down>" },
   { .ch = KEY_UP,             .name = "<up>"            },
   { .ch = KEY_DOWN,           .name = "<down>"          },
   { .ch = KEY_LEFT,           .name = "<left>"          },

@@ -896,6 +896,8 @@ static zsvsheet_status zsvsheet_edit_mode_key(int ch, struct zsvsheet_sheet_cont
   struct zsvsheet_display_info *di = &state->display_info;
   struct zsvsheet_ui_buffer *uib = *di->ui_buffers.current;
   if (ch == ZSVSHEET_KEY_ESC) {
+    if (zsvsheet_selection_was_live(state))
+      return zsvsheet_status_ok; // this key ends the selection, and only that
     state->edit_mode = 0;
     zsvsheet_modified_status(state, uib);
     if (zsvsheet_suspend_key_set(1))
@@ -929,6 +931,10 @@ static zsvsheet_status zsvsheet_edit_mode_key(int ch, struct zsvsheet_sheet_cont
   const char *current = zsvsheet_cell_value(uib, &pos);
   if (edit_current && !zsvsheet_edit_prompt_fits(state, uib, &pos, current))
     return zsvsheet_status_ok;
+  if (zsvsheet_selection_was_live(state)) { // typing goes into one cell: show that before it starts
+    state->selection.keypress = 0;          // and a select key that ends it starts a new selection there
+    display_buffer_subtable(state, uib, di->header_span);
+  }
   char value[ZSVSHEET_EDIT_PROMPT_SIZE];
   int prompt_footer_row = (int)(di->dimensions->rows - di->dimensions->footer_span);
   int end =

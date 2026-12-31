@@ -1,0 +1,9 @@
+Key(s)                        Action                        Description
+:q                            quit                          Exit the application
+<esc>                         escape                        Leave the current view or can
+^                             first                         Jump to the first column
+$                             last                          Jump to the last column
+<shift><left>                 select-left                   Select cells: extend left one
+<shift><right>                select-right                  Select cells: extend right on
+k                             up                            Move up one row
+<esc> to exit help quit

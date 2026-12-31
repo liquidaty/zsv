@@ -111,8 +111,8 @@ Press `?` to see a list of commands:
 | <esc>          | escape     | Leave the current view or cancel a…                 |
 | ^              | first      | Jump to the first column                            |
 | $              | last       | Jump to the last column                             |
-| <shift><left>  | first      | Jump to the first column                            |
-| <shift><right> | last       | Jump to the last column                             |
+| <shift><left>  | select-left | Select cells: extend left one column               |
+| <shift><right> | select-right | Select cells: extend right one column             |
 | k              | up         | Move up one row                                     |
 | j              | down       | Move down one row                                   |
 | h              | left       | Move left one column                                |
@@ -157,6 +157,8 @@ Press `?` to see a list of commands:
 | :save-rownum   | save-rownum | As :w, keeping a Row # column that…                |
 | u              | undo       | Undo the last cell edit, or row or column…          |
 | <ctrl>r        | redo       | Redo what was last undone                           |
+| <shift><up>    | select-up  | Select cells: extend up one row                     |
+| <shift><down>  | select-down | Select cells: extend down one row                  |
 
 # Quick usage guide
 
@@ -265,13 +267,14 @@ line starts with `-- EDIT --` while it is on.
 | `Enter`             | move down                           | store the value, move down |
 | `Tab`, `Shift-Tab`  | move right, left                    | store the value, move      |
 | arrow keys          | move                                | store the value, move      |
+| `Shift` + arrow     | select cells (see [Selecting cells](#selecting-cells)) | store the value, then select from this cell |
 | `Delete`, `Backspace` | clear the cell                    | (`Backspace`) delete the last character |
 | `Ctrl-S`            | save, as `:w` does                  |                            |
 | `Ctrl-C`            | copy the cell's value               | copy what has been typed   |
 | `Ctrl-V`            | paste into the cell                 | add the copied value       |
 | `Ctrl-Z`, `Ctrl-Y`  | undo, redo (see [Undo and redo](#undo-and-redo)) |               |
 | `Ctrl-O`            | insert or delete a row or column, undo or redo (see below) |     |
-| `Esc`               | leave edit mode                     | cancel; the cell is unchanged |
+| `Esc`               | end a selection, else leave edit mode | cancel; the cell is unchanged |
 
 `Ctrl-C` in edit mode copies the cell (or, while typing, what has been typed)
 both within sheet, for `Ctrl-V` to paste, and to the system clipboard, as it does
@@ -397,9 +400,38 @@ Editing the text restarts the cycle from the new prefix.
 ## Navigation
 
 Use arrow keys to move one row or column at a time, `Tab` or `Shift-Tab` to
-move one column right or left, or `Shift-right`,
-`Shirt-left`, `G` or `g g` to move to the last column, the first column, the
-last row or the first row, respectively
+move one column right or left, or `$`, `^`, `G` or `g g` to move to the last column,
+the first column, the last row or the first row, respectively.
+
+## Selecting cells
+
+Hold `Shift` and press an arrow key to select several cells: the selection is the
+rectangle from the cell you started on to the cursor. While more than one cell is selected, the status line shows:
+
+| Value        | Meaning                                                              |
+| ------------ | -------------------------------------------------------------------- |
+| `count`      | number of selected cells that are not blank                          |
+| `avg`        | average of the numeric cells (as in Excel, text is left out, so this is not `sum` / `count` when the selection includes text) |
+| `sum`        | sum of the numeric cells                                             |
+| `min`, `max` | smallest and largest numeric value                                   |
+
+When no selected cell is numeric, only `count` is shown. The row-number column and
+hidden columns are not part of a selection. The header row is, if you extend over it.
+
+Values are shown with up to 5 decimal places. A value between -0.001 and 0.001, other
+than 0, is shown in scientific notation with 3 significant digits (`1.23E-04`), and a
+value of 1E+15 or more with up to 5 decimal places in the same notation.
+
+Any other key ends the selection and then does what it usually does, on the cursor's cell
+alone: `Ctrl-C` copies one cell, and `Tab` and `Shift-Tab` move right and left from it. `Esc` only ends the selection.
+
+A cell is numeric if Excel would read its text as a number: `1234.5`, `1,234.56`,
+`1.5E-3`, `(5)` (which is -5), `12%` (0.12), `$5` or `€5`, with or without spaces around
+it. Dates, times and fractions such as `1/2` are text here. The decimal and thousands
+separators are those of your locale (`LC_ALL`, `LC_NUMERIC` or `LANG`; the system
+settings on Windows), so with `de_DE.UTF-8` the value `1.234,56` is numeric and
+`1,234.56` is text, and the status line shows `1234,56`. A thousands separator must have
+at least three digits after it: `1,23` is text.
 
 ## Hiding columns
 
