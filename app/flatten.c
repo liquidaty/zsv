@@ -877,6 +877,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   const char *input_path = NULL;
   FILE *in = NULL;
   char *tmp_fn = NULL;
+  FILE *tmp_f = NULL;
   zsv_handle_ctrl_c_signal();
   if (passes == 1)
     in = data.in;
@@ -884,7 +885,7 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
     tmp_fn = zsv_get_temp_filename("zfl");
     // without these checks a temp file that cannot be created or opened skips
     // the whole first pass, emitting nothing and exiting 0
-    FILE *tmp_f = tmp_fn ? fopen(tmp_fn, "w+b") : NULL;
+    tmp_f = tmp_fn ? fopen(tmp_fn, "w+b") : NULL;
     if (!tmp_f) {
       err = data.cancelled = tmp_fn ? zsv_printerr(1, "Unable to open temporary file %s", tmp_fn)
                                     : zsv_printerr(1, "Unable to create temporary file");
@@ -947,8 +948,8 @@ int ZSV_MAIN_FUNC(ZSV_COMMAND)(int argc, const char *argv[], struct zsv_opts *op
   if (flatten_cleanup(&data) == zsv_writer_status_error && data.output_filename && !err)
     err = zsv_printerr(1, "Error writing %s", data.output_filename);
 
-  if (in && in != stdin)
-    fclose(in);
+  if (tmp_f)
+    fclose(tmp_f);
 
   if (tmp_fn) {
     unlink(tmp_fn);
